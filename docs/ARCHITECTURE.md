@@ -71,7 +71,7 @@ bootstrap idempotent and index generation reproducible for the same key and cloc
 | `core3/clusters.py` | Learned y/z sections | Pure-Python k-means over `build_vectors`; deterministic centroid pick (sorted addresses, evenly spaced indices); default `k=max(2, round(sqrt(n)))`, `seed=0`, `iterations=25`; empty entries -> empty model; labels may cross numeric `y` boundaries. |
 | `core3/workflow.py` | AWM-style induction | Trajectory steps with `ok=False` are dropped; consecutive identical `(op, tool)` merged; first non-empty description wins; output truncated to `max_steps`; signature is `("op:tool", ...)`; similarity is Jaccard. |
 | `core3/preconstruct.py` | Crystallized discovery | `PreConstruct` carries R, need graph, hash-pinned context, acceptance, primary/tags, budget, checkpoint, retry cap and `AGENTS_md`; `p0_hash` derives from loop text, not time; `render_agents_md` is deterministic and includes the 8-step loop, JIT fallback and registry-recording instruction; `content_hash` hashes `to_dict()`. |
-| `src/core3/bootstrap.py` | Seed -> registry -> index | `load_seed` validates `core3.seed/1`; bootstrap fills timestamps and empty knowledge hashes, seals, signs and puts entries; identical address+version is skipped, so a second run with the same key and clock adds no events and yields the same snapshot hash; `write_index` emits `CORE3_INDEX.json` and `.md`. Seed resolution: `--seed` > bundled `src/core3/seed.json` > `<cwd>/examples/seed/entries.json` > workspace-compat `data/seed/entries.json`. |
+| `src/core3/bootstrap.py` | Seed -> registry -> index | `load_seed` validates `core3.seed/1`; bootstrap fills timestamps and empty knowledge hashes, seals, signs and puts entries; identical address+version is skipped, so a second run with the same key and clock adds no events and yields the same snapshot hash; `write_index` emits `CORE3_INDEX.json` and `.md`. |
 | `core3/cli.py`, `core3/__main__.py` | Operator surface | Canonical JSON plus newline on stdout; handled errors to stderr as `error: ...`; exit 0/1/2; default root is the current working directory; UTF-8 stdio. |
 
 ## Invariants in detail
@@ -124,12 +124,13 @@ the HMAC signature does **not** authenticate them: reputation statistics and
 provenance stamps are advisory bookkeeping, not signed facts. Treat a polite
 `by` or padded hit counts as untrusted until independently corroborated.
 
-**Known limits (fixed in 1.0.0).** Duplicate keys are rejected and NFC-normalized: `strict_loads`
+**Known limits (fixed in 1.0.0).** Duplicate keys are rejected: `strict_loads`
 fails closed on duplicate keys (including NFC collisions), so a key duplicated
 in hand-authored input is an error, never a silent twin. (Historical note: the pre-fix documented limit
 read "JSON loaders use last-wins semantics for duplicate keys"; that
-behavior is retired by the strict loader, which also NFC-normalizes
-decoded strings recursively so composed/decomposed twins hash alike.)
+behavior is retired by the strict loader.) Remaining limit: canonical hashing does not
+NFC-normalize strings, so a decomposed Unicode spelling still hashes
+differently from its composed twin.
 
 ### Retrieval
 

@@ -40,6 +40,7 @@ Do NOT build the H200 burst, GPU economics, networking, web servers, or any exte
 
 ```
 (workspace root)
+
   docs\CORE3_CONTRACT.md         routed by lead (this file)
   ORCHESTRATION.md               routed by lead
   core3\errors.py                registry-core
@@ -437,7 +438,9 @@ python -m core3 train BLOCK NEED... [--root PATH] [--tags A,B] [--json]
 python -m core3 measure --predicted A,B --consumed A,B [--json]
 python -m core3 measure --records FILE [--json]
 python -m core3 verify [--root PATH] [--json]
-python -m core3 index [--root PATH] [--out DIR] [--json]
+python -m core3 index [--root PATH] [--out DIR] [--incremental] [--json]
+python -m core3 repl [--root PATH] [--allow-scripted] [--json]
+python -m core3 completion [SHELL] [--json]
 python -m core3 stats [--root PATH] [--json]
 python -m core3 stale [--root PATH] [--now ISO] [--within-days N] [--json]
 python -m core3 sign FILE [--root PATH] [--key-file PATH] [--method {hmac-sha256,ed25519}] [--by NAME] [--out PATH] [--json]
@@ -447,7 +450,7 @@ python -m core3 import FILE [--root PATH] [--json]
 python -m core3 workflow FILE [--json]
 python -m core3 preconstruct --result TEXT --address A [--tags A,B] [--out PATH] [--root PATH] [--json]
 ```
-Exit 0 success, 1 handled error (message to stderr as `error: ...`), argparse usage errors exit 2. Default `--root` is the current working directory. `verify` loads `core3.key` when present. `index` must also rewrite `CORE3_INDEX.md`. JSON output uses canonical JSON + newline. Reconfigure stdout/stderr to UTF-8 in `main`. `bootstrap --seed PATH` overrides seed resolution (explicit arg > bundled package `seed.json` > cwd `examples/seed/entries.json` > workspace-compat `data/seed/entries.json`). `sign` mints `<root>/core3.key` when `--key-file` is absent and always prints the signed entry JSON; `--method ed25519` signs with an ed25519 seed/keypair and never silently downgrades to HMAC. `export` writes a zip that never contains the private key; `import` re-verifies the archive before installing under `--root`.
+Exit 0 success, 1 handled error (message to stderr as `error: ...`), argparse usage errors exit 2. Default `--root` is the current working directory. `verify` loads `core3.key` when present. `index` must also rewrite `CORE3_INDEX.md`. JSON output uses canonical JSON + newline. Reconfigure stdout/stderr to UTF-8 in `main`. `bootstrap --seed PATH` overrides seed resolution (explicit arg > package `data/seed/entries.json` > cwd `examples/seed/entries.json`). `sign` mints `<root>/core3.key` when `--key-file` is absent and always prints the signed entry JSON; `--method ed25519` signs with an ed25519 seed/keypair and never silently downgrades to HMAC. `export` writes a zip that never contains the private key; `import` re-verifies the archive before installing under `--root`.
 
 ## 16. Tests and acceptance
 
@@ -464,7 +467,7 @@ Global acceptance (verifier re-runs independently):
 7. A second bootstrap with the same key+clock adds no events and produces the same registry sha.
 8. No non-stdlib imports anywhere in `core3/` or `tests/`; no network calls.
 
-Test roots: tests create plain temporary directories (`tempfile.TemporaryDirectory` / `mkdtemp`) via `tests/helpers.tmp_root`, use best-effort `shutil.rmtree(..., ignore_errors=True)` cleanup, and tolerate leftover empty directories.
+Test roots: tests create plain temporary directories (`tempfile.TemporaryDirectory` / `mkdtemp`) via `tests/helpers.tmp_root`, use best-effort `shutil.rmtree(..., ignore_errors=True)` cleanup, and never write outside the temporary root. (Sandbox note: in the DSH Windows sandbox, `tempfile.mkdtemp()` / `TemporaryDirectory()` roots can fail with a protected-DACL `PermissionError`; tests there fall back to plain directories under a scratch tree.)
 
 ## 17. Reporting protocol for subagents
 
