@@ -1,0 +1,1950 @@
+{
+  "schema": "core3.seed/1",
+  "thesis": "The address routes, the registry remembers, the router retrieves, and the predictor compounds: CORE3 is the local routing and memory layer whose generated index makes the next similar block shorter than this one.",
+  "index_meta": {
+    "how": [
+      "Read CORE3_INDEX.md first: thesis, loop, handoff.read_first, then the domain tables. Treat the index as the entry point, not README prose.",
+      "Turn RESULT-PERCEIVE into a plain-language NEED, then run `python -m core3 get NEED --k 3 --json`. Add --address or --tags only as hints after the text query.",
+      "Pick the top entry whose gate matches the block domain; inspect the score components and reject a hit that only shares numerically adjacent addresses.",
+      "Reuse the entry's tools, knowledge refs and workflow as the routine, then run its acceptance command or gather the gate evidence before any write.",
+      "Execute the workflow, capture evidence refs, and record predicted versus consumed needs so d can be measured for the block.",
+      "If new knowledge is real, author a contract-shaped entry, keep or bump semver, set a ttl, run `python -m core3 sign FILE --out signed.json`, then `python -m core3 put signed.json`.",
+      "Run `python -m core3 index` to regenerate CORE3_INDEX.json and CORE3_INDEX.md, leaving the registry and index as the only durable handoff."
+    ],
+    "what": [
+      {
+        "component": "canonical",
+        "path": "core3/canonical.py",
+        "api": "canonical_json, canonical_bytes, sha256_hex, hash_obj, hash_file, utc_now, is_expired",
+        "why": "Deterministic serialization and lowercase sha256 are the base of every pin, seal and gate."
+      },
+      {
+        "component": "address",
+        "path": "core3/address.py",
+        "api": "Address, parse_address, normalize_tags, domain_name, DOMAINS",
+        "why": "x.y.z primary plus cross-domain tags are the routing key; invalid or non-canonical addresses are rejected."
+      },
+      {
+        "component": "models",
+        "path": "core3/models.py",
+        "api": "Entry, ToolRef, KnowledgeRef, WorkflowStep, Acceptance, Confidence, VerifiedBy, GATE_KINDS",
+        "why": "Strict dataclasses keep seed and runtime entries contract-shaped and reject unknown keys."
+      },
+      {
+        "component": "store",
+        "path": "core3/store.py",
+        "api": "RegistryStore.initialize, append, read_events, verify_chain, replay, read_snapshot, write_snapshot",
+        "why": "Append-only hash chain plus a canonical snapshot sidecar; tamper fails integrity before an entry is served."
+      },
+      {
+        "component": "registry",
+        "path": "core3/registry.py",
+        "api": "Registry.init, open, get, put, verify_integrity, stats, sign_entry, generate_key",
+        "why": "Version, TTL and human-verify write gates; the HMAC signature is a local stand-in for ed25519."
+      },
+      {
+        "component": "retrieval",
+        "path": "core3/retrieval.py",
+        "api": "NeedQuery, Scored, TfidfIndex.search, tokenize, build_vectors, entry_document",
+        "why": "Semantic retrieval by need profile with address and tag boosts; numeric adjacency is not similarity."
+      },
+      {
+        "component": "predictor",
+        "path": "core3/predictor.py",
+        "api": "NeedPredictor.learn, NeedPredictor.predict, Prediction",
+        "why": "Learned P(needs | CORE3, history) with a confidence gate and a predict/search mode."
+      },
+      {
+        "component": "metrics",
+        "path": "core3/metrics.py",
+        "api": "d_score, full_cover, measure, jit_retrievals_per_block",
+        "why": "Objective per-block d KPI and the d-to-JIT-retrievals cost table."
+      },
+      {
+        "component": "clusters",
+        "path": "core3/clusters.py",
+        "api": "ClusterModel, recluster, similar_addresses, learned_sections",
+        "why": "Learned y/z clusters correct taxonomy ossification; labels may cross numeric boundaries."
+      },
+      {
+        "component": "workflow",
+        "path": "core3/workflow.py",
+        "api": "induce_workflow, workflow_signature, workflow_similarity, describe_workflow",
+        "why": "AWM-style reusable routine from a trajectory, not a transcript."
+      },
+      {
+        "component": "preconstruct",
+        "path": "core3/preconstruct.py",
+        "api": "build_preconstruct, render_agents_md, write_preconstruct, BUDGET_DEFAULTS",
+        "why": "Deterministic PRE_CONSTRUCT and AGENTS.md with need graph, budget and the eight-step loop."
+      },
+      {
+        "component": "bootstrap",
+        "path": "core3/bootstrap.py",
+        "api": "load_seed, bootstrap, generate_index, render_index_md, write_index",
+        "why": "Fills and signs seed entries, then writes the compounding CORE3_INDEX."
+      },
+      {
+        "component": "cli",
+        "path": "core3/cli.py, core3/__main__.py",
+        "api": "python -m core3 init|bootstrap|get|show|predict|measure|verify|index|stats|sign|put|workflow|preconstruct",
+        "why": "Operator surface with canonical JSON output, explicit exit codes and UTF-8 stdio."
+      },
+      {
+        "component": "seed",
+        "path": "data/seed/entries.json",
+        "api": "core3.seed/1 with 17 provisional entries across 7 domains",
+        "why": "Provisional registry content; bootstrap fills timestamps, knowledge hashes and signatures."
+      }
+    ],
+    "handoff": {
+      "to": "next-similar-work",
+      "read_first": [
+        "CORE3_INDEX.md",
+        "AGENTS.md",
+        "README.md"
+      ],
+      "acceptance": "python -m unittest discover -s tests -v",
+      "traps": [
+        "numeric adjacency is not semantic similarity",
+        "predictor overconfidence hardens wrong needs",
+        "stale TTL entries must be revalidated before reuse",
+        "unsigned writes are rejected",
+        "TF-IDF is lexical, not embeddings; paraphrase with no shared tokens can miss"
+      ]
+    }
+  },
+  "entries": [
+    {
+      "address": "1.1.1",
+      "title": "Canonical JSON, sha256 and content pinning",
+      "need_profile": [
+        "canonical JSON sorted keys with compact separators and ensure_ascii false",
+        "sha256 pinning of UTF-8 canonical bytes as lowercase 64 hex digests",
+        "hash_obj and hash_file for deterministic entry and knowledge references",
+        "stable content_hash so the registry snapshot and output envelope reproduce exactly",
+        "seal an entry copy before signing and verify_content on every read",
+        "no sha256 prefix and no trailing newline inside pinned snapshot bytes"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.2.1"
+      ],
+      "tools": [
+        {
+          "name": "canonical_json",
+          "signature": "canonical_json(obj) -> str",
+          "kind": "function"
+        },
+        {
+          "name": "canonical_bytes",
+          "signature": "canonical_bytes(obj) -> bytes",
+          "kind": "function"
+        },
+        {
+          "name": "sha256_hex",
+          "signature": "sha256_hex(data: bytes | str) -> str",
+          "kind": "function"
+        },
+        {
+          "name": "hash_obj",
+          "signature": "hash_obj(obj) -> str",
+          "kind": "function"
+        },
+        {
+          "name": "hash_file",
+          "signature": "hash_file(path: pathlib.Path | str) -> str",
+          "kind": "function"
+        },
+        {
+          "name": "Entry.seal",
+          "signature": "seal() -> Entry",
+          "kind": "function"
+        },
+        {
+          "name": "Entry.verify_content",
+          "signature": "verify_content() -> bool",
+          "kind": "function"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/canonical.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "core3/models.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "read",
+          "description": "Load the target entry and confirm the stable payload fields before hashing",
+          "tool": "python -m core3 show 1.1.1 --json"
+        },
+        {
+          "op": "serialize",
+          "description": "Canonicalize with sorted keys, compact separators and UTF-8 bytes",
+          "tool": "canonical_bytes"
+        },
+        {
+          "op": "hash",
+          "description": "Compute the lowercase sha256 digest and compare it with the pinned content_hash",
+          "tool": "sha256_hex"
+        },
+        {
+          "op": "seal",
+          "description": "Seal a copy with content_hash before the entry crosses a write gate",
+          "tool": "Entry.seal"
+        },
+        {
+          "op": "verify",
+          "description": "Recompute and confirm the pin after every load or transfer",
+          "tool": "Entry.verify_content"
+        }
+      ],
+      "acceptance": {
+        "gate": "custom",
+        "spec": "Canonical output is byte-identical across runs and equals the pinned sha256; any byte change is detected by verify_content.",
+        "command": "python -m unittest discover -s tests -v",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 3,
+        "misses": 0,
+        "score": 0.92,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "1.1.2",
+      "title": "x.y.z addresses with cross-domain tags",
+      "need_profile": [
+        "x.y.z address scheme with domain x big section y and specific section z",
+        "primary address plus cross-domain tags for blocks that span domains",
+        "Address.parse and parse_address validate the regex and reject zero or leading-zero parts",
+        "normalize_tags returns sorted unique canonical address strings",
+        "DOMAINS maps 1 coding 2 art 3 research 4 data 5 refactor 6 ops 7 meta",
+        "section_key x.y groups entries for router address boosts and learned clusters"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.2.2",
+        "7.1.1"
+      ],
+      "tools": [
+        {
+          "name": "Address.parse",
+          "signature": "parse(value: Address | str | tuple[int, int, int]) -> Address",
+          "kind": "function"
+        },
+        {
+          "name": "parse_address",
+          "signature": "parse_address(value: \"Address | str | tuple[int, int, int]\") -> Address",
+          "kind": "function"
+        },
+        {
+          "name": "normalize_tags",
+          "signature": "normalize_tags(values: Iterable[str | Address] | str | None) -> list[str]",
+          "kind": "function"
+        },
+        {
+          "name": "domain_name",
+          "signature": "domain_name(x: int) -> str",
+          "kind": "function"
+        },
+        {
+          "name": "Address.section_key",
+          "signature": "section_key -> str",
+          "kind": "function"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/address.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "core3/models.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "assign",
+          "description": "Pick one primary x.y.z that owns the capability",
+          "tool": "Address.parse"
+        },
+        {
+          "op": "tag",
+          "description": "Add every additional domain address the block genuinely needs",
+          "tool": "normalize_tags"
+        },
+        {
+          "op": "validate",
+          "description": "Reject malformed addresses and zero-valued segments before any write",
+          "tool": "parse_address"
+        },
+        {
+          "op": "record",
+          "description": "Store the primary plus normalized tags on the entry",
+          "tool": "Entry.to_dict"
+        }
+      ],
+      "acceptance": {
+        "gate": "custom",
+        "spec": "Every address matches ^[1-9][0-9]*\\.[1-9][0-9]*\\.[1-9][0-9]*$; tags are sorted unique canonical addresses; domain names resolve for x 1..7.",
+        "command": "python -m unittest discover -s tests -v",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 2,
+        "misses": 0,
+        "score": 0.88,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "1.2.1",
+      "title": "Append-only hash-chained registry with version, TTL and human verify gates",
+      "need_profile": [
+        "append-only registry with version ttl and human verify gates",
+        "hash-chained events.jsonl where each event prev equals the previous event hash",
+        "strict semver version bump on rewrite and ConflictError when it is not greater",
+        "ttl expiry filtering and include_expired only for maintenance inspection",
+        "snapshot registry.json sorted by address with a registry.json.sha256 sidecar",
+        "verify chain and content hashes before trusting any entry",
+        "human verify signature gate on put with signed status and a valid sig"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "6.1.1"
+      ],
+      "tools": [
+        {
+          "name": "Registry.put",
+          "signature": "put(entry: Entry | dict, *, actor: str = \"local_head\") -> Entry",
+          "kind": "function"
+        },
+        {
+          "name": "Registry.get_by_address",
+          "signature": "get_by_address(address) -> Entry | None",
+          "kind": "function"
+        },
+        {
+          "name": "Registry.verify_integrity",
+          "signature": "verify_integrity() -> dict",
+          "kind": "function"
+        },
+        {
+          "name": "RegistryStore.verify_chain",
+          "signature": "verify_chain() -> bool",
+          "kind": "function"
+        },
+        {
+          "name": "RegistryStore.append",
+          "signature": "append(*, op, address, version, entry, actor, at) -> dict",
+          "kind": "function"
+        },
+        {
+          "name": "RegistryStore.write_snapshot",
+          "signature": "write_snapshot(entries: list[dict]) -> str",
+          "kind": "function"
+        },
+        {
+          "name": "Registry.open",
+          "signature": "open(root, *, clock=utc_now, key=None, require_verified=True) -> Registry",
+          "kind": "function"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/store.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "core3/registry.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "validate",
+          "description": "Validate the entry shape, address, semver and gate before opening a write",
+          "tool": "Entry.from_dict"
+        },
+        {
+          "op": "compare",
+          "description": "If the address exists, require a strictly greater semver or stop",
+          "tool": "Registry.get_by_address"
+        },
+        {
+          "op": "gate",
+          "description": "Require signed status and a signature that verifies against the sealed content hash",
+          "tool": "verify_signature"
+        },
+        {
+          "op": "append",
+          "description": "Append one canonical event with seq, at, actor, prev and hash",
+          "tool": "RegistryStore.append"
+        },
+        {
+          "op": "snapshot",
+          "description": "Rewrite the address-sorted snapshot atomically and refresh its sha256 sidecar",
+          "tool": "RegistryStore.write_snapshot"
+        },
+        {
+          "op": "verify",
+          "description": "Run chain, snapshot and entry checks before reporting success",
+          "tool": "Registry.verify_integrity"
+        }
+      ],
+      "acceptance": {
+        "gate": "custom",
+        "spec": "A put without a valid signature is rejected; a reused address with a non-greater version raises ConflictError; expired entries are hidden unless include_expired; verify reports ok true after every write.",
+        "command": "python -m core3 verify --json",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 4,
+        "misses": 0,
+        "score": 0.9,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "1.2.2",
+      "title": "TF-IDF semantic router with address and tag boosts",
+      "need_profile": [
+        "semantic similarity ignores numeric adjacency; rank entries by need-profile text",
+        "TF-IDF cosine over title and need_profile with address and tag boosts",
+        "registry.get NEED returns Scored entries with score and text address tag components",
+        "numeric proximity is not semantic similarity; 1.13.7482 and 1.13.7483 may be unrelated",
+        "same domain plus same x.y plus exact address boosts only after the text match",
+        "filter pending and expired entries before the first query",
+        "tokenize, entry_document and build_vectors keep retrieval deterministic and local"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.3.3",
+        "7.1.1"
+      ],
+      "tools": [
+        {
+          "name": "TfidfIndex",
+          "signature": "TfidfIndex(entries: Iterable[Entry])",
+          "kind": "function"
+        },
+        {
+          "name": "TfidfIndex.search",
+          "signature": "search(query: NeedQuery, *, k: int = 5, include_pending: bool = False, include_expired: bool = False, now: str | None = None) -> list[Scored]",
+          "kind": "function"
+        },
+        {
+          "name": "NeedQuery",
+          "signature": "NeedQuery(need: str = \"\", address: str | None = None, tags: list[str] = field(default_factory=list))",
+          "kind": "function"
+        },
+        {
+          "name": "Scored",
+          "signature": "Scored(entry: Entry, score: float, components: dict[str, float])",
+          "kind": "function"
+        },
+        {
+          "name": "tokenize",
+          "signature": "tokenize(text: str) -> list[str]",
+          "kind": "function"
+        },
+        {
+          "name": "entry_document",
+          "signature": "entry_document(entry: Entry) -> str",
+          "kind": "function"
+        },
+        {
+          "name": "build_vectors",
+          "signature": "build_vectors(entries: Iterable[Entry]) -> tuple[list[str], dict[str, dict[str, float]]]",
+          "kind": "function"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/retrieval.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "need",
+          "description": "Write the capability need as plain text, not as a guessed address",
+          "tool": "NeedQuery"
+        },
+        {
+          "op": "index",
+          "description": "Build the TF-IDF index from the signed entries only",
+          "tool": "TfidfIndex"
+        },
+        {
+          "op": "search",
+          "description": "Search top k with pending and TTL filtering",
+          "tool": "TfidfIndex.search"
+        },
+        {
+          "op": "inspect",
+          "description": "Read the text and address components; reject a hit that only shares adjacent numbers",
+          "tool": "Scored.components"
+        },
+        {
+          "op": "handoff",
+          "description": "Pass the ranked addresses and their workflows to PRE_CONSTRUCT or ACT",
+          "tool": "PreConstruct.need_graph"
+        }
+      ],
+      "acceptance": {
+        "gate": "code.tests",
+        "spec": "A semantic query ranks the text-matching entry above a numerically adjacent entry; boosts never override a zero text match.",
+        "command": "python -m unittest discover -s tests -v",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 4,
+        "misses": 1,
+        "score": 0.86,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "1.3.1",
+      "title": "Need predictor P(needs | CORE3, history)",
+      "need_profile": [
+        "need predictor P(needs | CORE3, history) as a learned cache over need-space",
+        "confidence gate to predict which needs before the burst from address section and tags",
+        "learn consumed needs per block address and update exact section tag and global counts",
+        "predict returns ordered needs with probabilities confidence support and predict or search mode",
+        "cold start falls back to full search when support is below min_support or confidence is below threshold",
+        "save and load predictor state under core3.predictor/1 with capped outcomes"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.3.2"
+      ],
+      "tools": [
+        {
+          "name": "NeedPredictor.learn",
+          "signature": "learn(block_address: str, consumed: Iterable[str], *, tags: Iterable[str] = ()) -> None",
+          "kind": "function"
+        },
+        {
+          "name": "NeedPredictor.predict",
+          "signature": "predict(address: str, *, tags: Iterable[str] = (), top_k: int = 8) -> Prediction",
+          "kind": "function"
+        },
+        {
+          "name": "NeedPredictor.hit_rate",
+          "signature": "hit_rate -> float",
+          "kind": "function"
+        },
+        {
+          "name": "NeedPredictor.mean_d",
+          "signature": "mean_d -> float",
+          "kind": "function"
+        },
+        {
+          "name": "NeedPredictor.save",
+          "signature": "save(path) -> None",
+          "kind": "function"
+        },
+        {
+          "name": "NeedPredictor.load",
+          "signature": "load(path) -> NeedPredictor",
+          "kind": "function"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/predictor.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "observe",
+          "description": "Record the block address, tags and consumed need addresses after ACT",
+          "tool": "NeedPredictor.learn"
+        },
+        {
+          "op": "merge",
+          "description": "Merge exact 1.0, section 0.6, tag 0.4 and global 0.2 counts",
+          "tool": "NeedPredictor.predict"
+        },
+        {
+          "op": "gate",
+          "description": "Emit mode predict only when support and confidence clear the thresholds",
+          "tool": "Prediction.mode"
+        },
+        {
+          "op": "fallback",
+          "description": "Emit mode search with a reason on cold start or weak support",
+          "tool": "Prediction.reason"
+        },
+        {
+          "op": "persist",
+          "description": "Save the learned state so the next prep loop starts warmer",
+          "tool": "NeedPredictor.save"
+        }
+      ],
+      "acceptance": {
+        "gate": "custom",
+        "spec": "A cold-start address predicts mode search with a reason; after min_support observations a confident address predicts mode predict; save then load preserves probabilities.",
+        "command": "python -m unittest discover -s tests -v",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 6,
+        "misses": 1,
+        "score": 0.82,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "1.3.2",
+      "title": "Confidence gate and d metric for prep discovery",
+      "need_profile": [
+        "confidence gate threshold decides predict versus full search before execution",
+        "d metric equals the size of consumed intersect predicted over consumed per block",
+        "full cover hit rate measures consumed needs contained in the predicted set",
+        "measure returns mean d hit rate predicted total consumed total and missing needs",
+        "jit retrievals per block interpolate from the d table 0.50 to 0.95",
+        "never harden a predicted need into AGENTS.md before verify; predictor overconfidence is a failure mode"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "4.1.1"
+      ],
+      "tools": [
+        {
+          "name": "d_score",
+          "signature": "d_score(predicted: Iterable[str], consumed: Iterable[str]) -> float",
+          "kind": "function"
+        },
+        {
+          "name": "full_cover",
+          "signature": "full_cover(predicted, consumed) -> bool",
+          "kind": "function"
+        },
+        {
+          "name": "measure",
+          "signature": "measure(records: Iterable[dict]) -> dict",
+          "kind": "function"
+        },
+        {
+          "name": "jit_retrievals_per_block",
+          "signature": "jit_retrievals_per_block(d: float) -> float",
+          "kind": "function"
+        },
+        {
+          "name": "NeedPredictor.hit_rate",
+          "signature": "hit_rate -> float",
+          "kind": "function"
+        },
+        {
+          "name": "NeedPredictor.mean_d",
+          "signature": "mean_d -> float",
+          "kind": "function"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/metrics.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "core3/predictor.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "collect",
+          "description": "Collect predicted and consumed address lists for one block",
+          "tool": "OUTPUT envelope needs"
+        },
+        {
+          "op": "score",
+          "description": "Compute d and full cover; empty consumed scores 0.0 by contract",
+          "tool": "d_score"
+        },
+        {
+          "op": "aggregate",
+          "description": "Aggregate records into mean d, hit rate and the missing list",
+          "tool": "measure"
+        },
+        {
+          "op": "cost",
+          "description": "Translate d into expected JIT retrievals per block with linear interpolation",
+          "tool": "jit_retrievals_per_block"
+        },
+        {
+          "op": "decide",
+          "description": "Feed the result back into the confidence threshold only after evidence",
+          "tool": "NeedPredictor.to_dict"
+        }
+      ],
+      "acceptance": {
+        "gate": "data.metric",
+        "spec": "Mean d over the recorded blocks is at least 0.90 and the hit rate is reported with the record count; an empty consumed list scores 0.0 rather than raising.",
+        "command": "",
+        "threshold": 0.9
+      },
+      "confidence": {
+        "hits": 3,
+        "misses": 1,
+        "score": 0.78,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "1.3.3",
+      "title": "Learned y/z clusters replace numeric adjacency",
+      "need_profile": [
+        "numeric adjacency is not semantic similarity; re-cluster entries by need-profile vectors",
+        "learned sections may cross numeric y boundaries and must expose labels",
+        "pure Python k-means with deterministic sorted-plus-evenly-spaced centroid init",
+        "recluster default k is max of 2 and round sqrt n with 25 iterations",
+        "similar_addresses finds cluster neighbours instead of arithmetically adjacent addresses",
+        "periodic re-cluster corrects taxonomy ossification from fixed y and z sections"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.2.2"
+      ],
+      "tools": [
+        {
+          "name": "ClusterModel",
+          "signature": "ClusterModel(k: int, assignments: dict[str, int], centroids: list[dict[str, float]], labels: dict[int, list[str]])",
+          "kind": "function"
+        },
+        {
+          "name": "recluster",
+          "signature": "recluster(entries: Iterable[Entry], *, k: int | None = None, seed: int = 0, iterations: int = 25) -> ClusterModel",
+          "kind": "function"
+        },
+        {
+          "name": "similar_addresses",
+          "signature": "similar_addresses(model: ClusterModel, entries, address: str, n: int = 5) -> list[str]",
+          "kind": "function"
+        },
+        {
+          "name": "learned_sections",
+          "signature": "learned_sections(entries: Iterable[Entry]) -> dict[str, list[str]]",
+          "kind": "function"
+        },
+        {
+          "name": "build_vectors",
+          "signature": "build_vectors(entries: Iterable[Entry]) -> tuple[list[str], dict[str, dict[str, float]]]",
+          "kind": "function"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/clusters.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "core3/retrieval.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "vectorize",
+          "description": "Build deterministic TF-IDF vectors for every signed entry",
+          "tool": "build_vectors"
+        },
+        {
+          "op": "cluster",
+          "description": "Run k-means with the default k and deterministic seed",
+          "tool": "recluster"
+        },
+        {
+          "op": "label",
+          "description": "Inspect cluster labels and assignments for cross-boundary sections",
+          "tool": "ClusterModel.labels"
+        },
+        {
+          "op": "neighbor",
+          "description": "Return same-cluster addresses for a novel need instead of adjacent numbers",
+          "tool": "similar_addresses"
+        },
+        {
+          "op": "revisit",
+          "description": "Re-cluster after meaningful registry growth and record learned_sections",
+          "tool": "learned_sections"
+        }
+      ],
+      "acceptance": {
+        "gate": "custom",
+        "spec": "The same seed and entries produce identical assignments; a member of a learned cross-y cluster outranks an unrelated numerically adjacent address.",
+        "command": "python -m unittest discover -s tests -v",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 2,
+        "misses": 1,
+        "score": 0.7,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "1.4.1",
+      "title": "AWM-style workflow induction from trajectories",
+      "need_profile": [
+        "induce a reusable workflow from trajectory steps with op tool description and ok",
+        "skip failed steps and merge consecutive identical op and tool pairs",
+        "workflow_signature and Jaccard workflow_similarity compare induced routines",
+        "describe_workflow renders ordered steps without transcript chatter",
+        "produce a routine not a transcript and truncate at max_steps 12"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.4.2"
+      ],
+      "tools": [
+        {
+          "name": "WorkflowStep",
+          "signature": "WorkflowStep(op: str, description: str = \"\", tool: str = \"\")",
+          "kind": "function"
+        },
+        {
+          "name": "induce_workflow",
+          "signature": "induce_workflow(trajectory: Iterable[dict], *, max_steps: int = 12) -> list[WorkflowStep]",
+          "kind": "function"
+        },
+        {
+          "name": "workflow_signature",
+          "signature": "workflow_signature(steps: Iterable[WorkflowStep]) -> tuple[str, ...]",
+          "kind": "function"
+        },
+        {
+          "name": "workflow_similarity",
+          "signature": "workflow_similarity(a: Iterable[WorkflowStep], b: Iterable[WorkflowStep]) -> float",
+          "kind": "function"
+        },
+        {
+          "name": "describe_workflow",
+          "signature": "describe_workflow(steps) -> list[str]",
+          "kind": "function"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/workflow.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "capture",
+          "description": "Capture trajectory step dicts while ACT runs",
+          "tool": "OUTPUT envelope trajectory_ref"
+        },
+        {
+          "op": "filter",
+          "description": "Drop steps with ok false and keep the first non-empty description",
+          "tool": "induce_workflow"
+        },
+        {
+          "op": "merge",
+          "description": "Merge consecutive identical op and tool pairs into one meaningful step",
+          "tool": "WorkflowStep"
+        },
+        {
+          "op": "sign",
+          "description": "Compare the induced signature with the registry entry workflow",
+          "tool": "workflow_signature"
+        },
+        {
+          "op": "store",
+          "description": "Attach the durable routine to the matching entry on the next verified write",
+          "tool": "Entry.to_dict"
+        }
+      ],
+      "acceptance": {
+        "gate": "custom",
+        "spec": "Induction is deterministic, drops failed steps, merges adjacent duplicates, and returns at most max_steps steps.",
+        "command": "python -m unittest discover -s tests -v",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 3,
+        "misses": 1,
+        "score": 0.8,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "1.4.2",
+      "title": "PRE_CONSTRUCT and deterministic AGENTS.md rendering",
+      "need_profile": [
+        "build PRE_CONSTRUCT with R need_graph context acceptance primary tags budget checkpoint and retry cap",
+        "render AGENTS.md deterministically with the eight-step loop RESULT PERCEIVE NEED RETRIEVE ACT VERIFY CONVERGE ESCALATE",
+        "p0_hash comes from the loop text and stays stable across runs and clocks",
+        "include the JIT fallback instruction and record the outcome via the registry",
+        "write canonical JSON preconstruct and return its content hash",
+        "context bundles and knowledge refs are hash-pinned before mount"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "7.1.1"
+      ],
+      "tools": [
+        {
+          "name": "build_preconstruct",
+          "signature": "build_preconstruct(*, result: str, address: str, tags=(), needs: Iterable[Entry] = (), acceptance: Acceptance | None = None, context=(), owner_key: str = \"\", verified_by=(\"local_head\", \"deepseek_1214\"), budget: dict | None = None) -> PreConstruct",
+          "kind": "function"
+        },
+        {
+          "name": "render_agents_md",
+          "signature": "render_agents_md(preconstruct: PreConstruct, entries: Iterable[Entry] = ()) -> str",
+          "kind": "function"
+        },
+        {
+          "name": "write_preconstruct",
+          "signature": "write_preconstruct(preconstruct: PreConstruct, path) -> str",
+          "kind": "function"
+        },
+        {
+          "name": "PreConstruct",
+          "signature": "PreConstruct(R: str, need_graph: dict[str, list[str]], context: list[dict], AGENTS_md: str, acceptance: Acceptance, core3_primary: str, core3_tags: list[str], budget: dict, checkpoint: dict, retry_cap: int = 2, owner_key: str = \"\", verified_by: list[str] = field(default_factory=lambda: [\"local_head\", \"deepseek_1214\"]), p0_hash: str = \"\")",
+          "kind": "function"
+        },
+        {
+          "name": "BUDGET_DEFAULTS",
+          "signature": "BUDGET_DEFAULTS: dict",
+          "kind": "function"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/preconstruct.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "AGENTS.md",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "need",
+          "description": "Assemble discovered needs, their dependencies and the acceptance gate",
+          "tool": "build_preconstruct"
+        },
+        {
+          "op": "render",
+          "description": "Render the loop, R, gate, budget and need entries deterministically",
+          "tool": "render_agents_md"
+        },
+        {
+          "op": "pin",
+          "description": "Compute p0_hash from the loop text and content_hash over to_dict",
+          "tool": "PreConstruct.content_hash"
+        },
+        {
+          "op": "write",
+          "description": "Write canonical JSON so the burst reads exact bytes",
+          "tool": "write_preconstruct"
+        },
+        {
+          "op": "handoff",
+          "description": "Give the rendered AGENTS.md to the next execution and keep JIT fallback",
+          "tool": "AGENTS.md"
+        }
+      ],
+      "acceptance": {
+        "gate": "code.tests",
+        "spec": "Rendering twice yields identical bytes; the loop names appear in order; p0_hash ignores clocks; content_hash changes only with content.",
+        "command": "python -m unittest discover -s tests -v",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 4,
+        "misses": 0,
+        "score": 0.88,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "1.5.1",
+      "title": "CLI surface and unittest acceptance gate",
+      "need_profile": [
+        "python -m core3 commands init bootstrap get show predict measure verify index stats sign put workflow preconstruct",
+        "CLI prints canonical JSON plus newline to stdout and error lines to stderr",
+        "exit 0 on success, 1 on handled error, 2 on argparse usage error",
+        "run unittest discover from the workspace root with the standard library only",
+        "acceptance gate reruns an objective command instead of trusting a model claim"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.6.1",
+        "7.1.1"
+      ],
+      "tools": [
+        {
+          "name": "python -m core3 bootstrap",
+          "signature": "python -m core3 bootstrap [--root PATH]",
+          "kind": "command"
+        },
+        {
+          "name": "python -m core3 get",
+          "signature": "python -m core3 get NEED [--root PATH] [--k N] [--address A] [--tags A,B] [--include-pending] [--include-expired] [--json]",
+          "kind": "command"
+        },
+        {
+          "name": "python -m core3 show",
+          "signature": "python -m core3 show ADDRESS [--root PATH] [--json]",
+          "kind": "command"
+        },
+        {
+          "name": "python -m core3 verify",
+          "signature": "python -m core3 verify [--root PATH] [--json]",
+          "kind": "command"
+        },
+        {
+          "name": "python -m core3 sign",
+          "signature": "python -m core3 sign FILE [--key-file PATH] [--by NAME] [--out PATH]",
+          "kind": "command"
+        },
+        {
+          "name": "python -m core3 put",
+          "signature": "python -m core3 put FILE [--root PATH] [--allow-unsigned]",
+          "kind": "command"
+        },
+        {
+          "name": "python -m unittest",
+          "signature": "python -m unittest discover -s tests -v",
+          "kind": "command"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/cli.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "README.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "bootstrap",
+          "description": "Run bootstrap then stats to confirm the registry is signed and counted",
+          "tool": "python -m core3 bootstrap"
+        },
+        {
+          "op": "query",
+          "description": "Query the need and inspect the canonical JSON ranking",
+          "tool": "python -m core3 get"
+        },
+        {
+          "op": "execute",
+          "description": "Run the reused workflow and capture evidence refs",
+          "tool": "python -m core3 show"
+        },
+        {
+          "op": "gate",
+          "description": "Run the acceptance command and read the exit code, not the claim",
+          "tool": "python -m unittest discover -s tests -v"
+        },
+        {
+          "op": "record",
+          "description": "Sign and put the verified entry then regenerate the index",
+          "tool": "python -m core3 put"
+        }
+      ],
+      "acceptance": {
+        "gate": "code.tests",
+        "spec": "The full unittest suite passes and every CLI acceptance command exits 0 with canonical JSON where --json is set.",
+        "command": "python -m unittest discover -s tests -v",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 7,
+        "misses": 0,
+        "score": 0.95,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "1.6.1",
+      "title": "Bootstrap signing and CORE3 index generation",
+      "need_profile": [
+        "bootstrap load_seed validates the core3.seed/1 schema and index_meta before use",
+        "fill empty knowledge sha256 from files on disk then seal sign and put seed entries",
+        "create or load core3.key and sign provisional seed entries for the local registry",
+        "idempotent bootstrap with the same key and clock adds no events and keeps the registry sha",
+        "generate CORE3_INDEX.json and CORE3_INDEX.md from the registry plus seed index_meta",
+        "index contains thesis loop registry sha domains entries how what handoff and stats"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "7.1.1"
+      ],
+      "tools": [
+        {
+          "name": "load_seed",
+          "signature": "load_seed(path) -> dict",
+          "kind": "function"
+        },
+        {
+          "name": "bootstrap",
+          "signature": "bootstrap(root, *, seed_file=None, key: bytes | None = None, clock=utc_now) -> dict",
+          "kind": "function"
+        },
+        {
+          "name": "generate_index",
+          "signature": "generate_index(registry: Registry) -> dict",
+          "kind": "function"
+        },
+        {
+          "name": "render_index_md",
+          "signature": "render_index_md(index: dict) -> str",
+          "kind": "function"
+        },
+        {
+          "name": "write_index",
+          "signature": "write_index(registry: Registry, root, *, out_dir=None) -> dict",
+          "kind": "function"
+        },
+        {
+          "name": "python -m core3 bootstrap",
+          "signature": "python -m core3 bootstrap [--root PATH]",
+          "kind": "command"
+        },
+        {
+          "name": "python -m core3 index",
+          "signature": "python -m core3 index [--root PATH] [--out DIR]",
+          "kind": "command"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/bootstrap.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "data/seed/entries.json",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "README.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "seed",
+          "description": "Load and validate the seed entries and index metadata",
+          "tool": "load_seed"
+        },
+        {
+          "op": "key",
+          "description": "Load core3.key or create it once per local workspace",
+          "tool": "generate_key"
+        },
+        {
+          "op": "seal",
+          "description": "Fill timestamps and empty knowledge hashes, seal and sign each provisional entry",
+          "tool": "sign_entry"
+        },
+        {
+          "op": "write",
+          "description": "Put every signed entry, skipping an identical address and version",
+          "tool": "bootstrap"
+        },
+        {
+          "op": "index",
+          "description": "Generate and write CORE3_INDEX.json plus the human-readable CORE3_INDEX.md",
+          "tool": "write_index"
+        },
+        {
+          "op": "verify",
+          "description": "Check registry sha and signed counts reported by bootstrap",
+          "tool": "python -m core3 verify --json"
+        }
+      ],
+      "acceptance": {
+        "gate": "custom",
+        "spec": "A fresh workspace bootstraps every seed entry as signed, a second bootstrap with the same key and clock adds no events, and the generated index carries all required keys.",
+        "command": "python -m core3 bootstrap",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 5,
+        "misses": 0,
+        "score": 0.9,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "2.1.1",
+      "title": "Art acceptance via rubric threshold and human critic",
+      "need_profile": [
+        "art acceptance gate rubric score at or above threshold or a human critic PASS",
+        "human-in-the-loop critic backstop because a gamed rubric can pass hollow work",
+        "subjective review over intent composition craft and constraint fit",
+        "record rubric_score evidence as an artifact reference rather than prose in the envelope",
+        "escalate when the rubric passes but the critic judges the artifact hollow"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.4.2",
+        "7.1.1"
+      ],
+      "tools": [
+        {
+          "name": "Acceptance",
+          "signature": "Acceptance(gate=\"art.rubric\", spec=\"...\", command=\"\", threshold=0.8)",
+          "kind": "function"
+        },
+        {
+          "name": "VerifiedBy",
+          "signature": "VerifiedBy(by=\"human_critic\", method=\"hmac-sha256\", status=\"pending\")",
+          "kind": "function"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "AGENTS.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "define",
+          "description": "Pick rubric dimensions and the threshold before generating art",
+          "tool": "Acceptance"
+        },
+        {
+          "op": "produce",
+          "description": "Generate or edit the artifact with minimal changes",
+          "tool": "python -m core3 show 2.1.1 --json"
+        },
+        {
+          "op": "score",
+          "description": "Score independently and capture the rubric number with evidence refs",
+          "tool": "Acceptance"
+        },
+        {
+          "op": "critic",
+          "description": "Have a human critic review the artifact, not only the score",
+          "tool": "VerifiedBy"
+        },
+        {
+          "op": "verdict",
+          "description": "PASS only when threshold and critic agree; otherwise record the failed dimension",
+          "tool": "OUTPUT envelope acceptance"
+        }
+      ],
+      "acceptance": {
+        "gate": "art.rubric",
+        "spec": "Rubric score is at least 0.8 on the declared dimensions and a human critic confirms PASS; a score alone is insufficient.",
+        "command": "",
+        "threshold": 0.8
+      },
+      "confidence": {
+        "hits": 2,
+        "misses": 1,
+        "score": 0.6,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "3.1.1",
+      "title": "Research acceptance via claim-to-source citations",
+      "need_profile": [
+        "research acceptance gate requires every factual claim to cite a valid source",
+        "citation set maps claim ids to source ids and locators with access dates",
+        "reject unsupported claims dead links and invented citations before the gate",
+        "semi-automatic citation checker plus human review of source relevance",
+        "record citation_set evidence with observed coverage instead of prose summaries"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.4.2"
+      ],
+      "tools": [
+        {
+          "name": "Acceptance",
+          "signature": "Acceptance(gate=\"research.citations\", spec=\"...\", command=\"\", threshold=None)",
+          "kind": "function"
+        },
+        {
+          "name": "KnowledgeRef",
+          "signature": "KnowledgeRef(ref: str, sha256: str = \"\", kind: str = \"file\")",
+          "kind": "function"
+        },
+        {
+          "name": "VerifiedBy",
+          "signature": "VerifiedBy(by=\"human_reviewer\", method=\"hmac-sha256\", status=\"pending\")",
+          "kind": "function"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "AGENTS.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "claim",
+          "description": "Enumerate atomic factual claims as claim ids",
+          "tool": "OUTPUT envelope"
+        },
+        {
+          "op": "source",
+          "description": "Attach at least one resolvable source with a locator to every claim",
+          "tool": "KnowledgeRef"
+        },
+        {
+          "op": "check",
+          "description": "Verify links, dates and that the source actually supports the claim",
+          "tool": "Acceptance"
+        },
+        {
+          "op": "cover",
+          "description": "Require full claim coverage and list unsupported claims explicitly",
+          "tool": "Acceptance"
+        },
+        {
+          "op": "verdict",
+          "description": "PASS only on full coverage; escalate fabricated or unreachable sources",
+          "tool": "VerifiedBy"
+        }
+      ],
+      "acceptance": {
+        "gate": "research.citations",
+        "spec": "Every factual claim maps to at least one resolvable source; fabricated or unreachable citations fail the gate; coverage is 100%.",
+        "command": "",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 3,
+        "misses": 1,
+        "score": 0.75,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "4.1.1",
+      "title": "Data acceptance via target metric threshold",
+      "need_profile": [
+        "data acceptance gate passes only when the measured metric meets or exceeds the target",
+        "declare metric target and a reproducible measurement command before execution",
+        "objective automatic evaluation on a held-out split with fixed seeds",
+        "record metric_run evidence with the observed value and threshold",
+        "guard against metric gaming with a second invariant or smoke check"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.3.2"
+      ],
+      "tools": [
+        {
+          "name": "Acceptance",
+          "signature": "Acceptance(gate=\"data.metric\", spec=\"...\", command=\"\", threshold=0.9)",
+          "kind": "function"
+        },
+        {
+          "name": "d_score",
+          "signature": "d_score(predicted: Iterable[str], consumed: Iterable[str]) -> float",
+          "kind": "function"
+        },
+        {
+          "name": "python -m core3 measure",
+          "signature": "python -m core3 measure --predicted A,B --consumed A,B [--json]",
+          "kind": "command"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/metrics.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "define",
+          "description": "State the metric, target and evaluation split before running anything",
+          "tool": "Acceptance"
+        },
+        {
+          "op": "baseline",
+          "description": "Record the pre-change measurement with fixed seeds",
+          "tool": "python -m core3 measure"
+        },
+        {
+          "op": "change",
+          "description": "Run the minimal change and remeasure on the same split",
+          "tool": "measure"
+        },
+        {
+          "op": "gate",
+          "description": "Compare observed against target; PASS only at or above threshold",
+          "tool": "Acceptance"
+        },
+        {
+          "op": "record",
+          "description": "Attach the metric_run evidence ref and the observed value",
+          "tool": "OUTPUT envelope acceptance"
+        }
+      ],
+      "acceptance": {
+        "gate": "data.metric",
+        "spec": "The observed metric on the declared held-out split is at least 0.90 with a reproducible command and fixed seeds.",
+        "command": "",
+        "threshold": 0.9
+      },
+      "confidence": {
+        "hits": 4,
+        "misses": 0,
+        "score": 0.9,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "5.1.1",
+      "title": "Refactor acceptance via behavior invariant",
+      "need_profile": [
+        "refactor acceptance gate requires the behavior invariant plus the stated constraint",
+        "capture baseline behavior before the change and compare after the minimal diff",
+        "public API and signatures stay stable with no behavior drift",
+        "objective automatic invariant check must fail on a counterexample",
+        "minimal change instead of a whole-file rewrite"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.5.1"
+      ],
+      "tools": [
+        {
+          "name": "Acceptance",
+          "signature": "Acceptance(gate=\"refactor.invariant\", spec=\"...\", command=\"python -m unittest discover -s tests -v\", threshold=None)",
+          "kind": "function"
+        },
+        {
+          "name": "python -m unittest",
+          "signature": "python -m unittest discover -s tests -v",
+          "kind": "command"
+        },
+        {
+          "name": "python -m core3 verify",
+          "signature": "python -m core3 verify [--root PATH] [--json]",
+          "kind": "command"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "AGENTS.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "baseline",
+          "description": "Run the invariant suite and capture the baseline result",
+          "tool": "python -m unittest discover -s tests -v"
+        },
+        {
+          "op": "patch",
+          "description": "Apply the minimal structural change without altering public behavior",
+          "tool": "python -m core3 show 5.1.1 --json"
+        },
+        {
+          "op": "compare",
+          "description": "Rerun the identical invariant suite and diff observable behavior",
+          "tool": "python -m unittest discover -s tests -v"
+        },
+        {
+          "op": "gate",
+          "description": "PASS only if the invariant holds and the constraint is met",
+          "tool": "Acceptance"
+        },
+        {
+          "op": "record",
+          "description": "Record invariant_check evidence and the constraint result",
+          "tool": "OUTPUT envelope acceptance"
+        }
+      ],
+      "acceptance": {
+        "gate": "refactor.invariant",
+        "spec": "Identical behavior under the recorded invariant suite and the stated constraint met; public signatures unchanged; no new test failures.",
+        "command": "python -m unittest discover -s tests -v",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 3,
+        "misses": 0,
+        "score": 0.88,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "6.1.1",
+      "title": "Registry ops: integrity verification and TTL revalidation",
+      "need_profile": [
+        "operate the registry by verifying the event chain snapshot and knowledge hashes",
+        "ttl sweep finds stale entries and revalidates or re-signs them before reuse",
+        "rotate core3.key and keep local hmac signatures verifiable after rotation",
+        "detect a tampered registry.json or a broken event chain and stop writes",
+        "report stats for entries signed domains and expired counts",
+        "escalate integrity failure to the owner before any repair"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.2.1",
+        "1.6.1"
+      ],
+      "tools": [
+        {
+          "name": "python -m core3 verify",
+          "signature": "python -m core3 verify [--root PATH] [--json]",
+          "kind": "command"
+        },
+        {
+          "name": "Registry.verify_integrity",
+          "signature": "verify_integrity() -> dict",
+          "kind": "function"
+        },
+        {
+          "name": "Registry.stats",
+          "signature": "stats() -> dict",
+          "kind": "function"
+        },
+        {
+          "name": "RegistryStore.verify_chain",
+          "signature": "verify_chain() -> bool",
+          "kind": "function"
+        },
+        {
+          "name": "RegistryStore.read_snapshot",
+          "signature": "read_snapshot() -> dict | None",
+          "kind": "function"
+        },
+        {
+          "name": "sign_entry",
+          "signature": "sign_entry(entry: Entry, key: bytes, *, by: str = \"local_head\", method: str = \"hmac-sha256\", at: str) -> Entry",
+          "kind": "function"
+        },
+        {
+          "name": "python -m core3 index",
+          "signature": "python -m core3 index [--root PATH] [--out DIR]",
+          "kind": "command"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "core3/registry.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "core3/store.py",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "verify",
+          "description": "Run integrity checks on the chain snapshot and entry hashes",
+          "tool": "python -m core3 verify --json"
+        },
+        {
+          "op": "sweep",
+          "description": "List expired entries and decide revalidate or retire",
+          "tool": "Registry.stats"
+        },
+        {
+          "op": "revalidate",
+          "description": "Verify the underlying knowledge files and re-sign with a current key",
+          "tool": "sign_entry"
+        },
+        {
+          "op": "repair",
+          "description": "Never hand-edit events; if the chain is broken stop and escalate",
+          "tool": "Registry.verify_integrity"
+        },
+        {
+          "op": "index",
+          "description": "Regenerate the index after a successful maintenance pass",
+          "tool": "python -m core3 index"
+        }
+      ],
+      "acceptance": {
+        "gate": "custom",
+        "spec": "verify reports ok true on a healthy registry and fails on either a tampered snapshot or a broken event chain; expired entries are reported, not silently served.",
+        "command": "python -m core3 verify --json",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 4,
+        "misses": 0,
+        "score": 0.86,
+        "updated_at": ""
+      },
+      "ttl": "2028-01-01T00:00:00Z",
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    },
+    {
+      "address": "7.1.1",
+      "title": "Next similar-work handoff through CORE3_INDEX",
+      "need_profile": [
+        "how does the next agent use the core3 index to find a matching entry",
+        "read CORE3_INDEX.md handoff first then query registry.get NEED with k 3 and json",
+        "reuse the matching entry tools workflow and acceptance gate before inventing a new approach",
+        "handoff read_first is CORE3_INDEX.md AGENTS.md and README.md with the unittest acceptance command",
+        "record the new entry with sign and put then regenerate the index",
+        "the generated index is the compounding asset for the next similar-work subagent"
+      ],
+      "version": "1.0.0",
+      "tags": [
+        "1.4.2",
+        "1.6.1"
+      ],
+      "tools": [
+        {
+          "name": "python -m core3 get",
+          "signature": "python -m core3 get NEED [--root PATH] [--k N] [--address A] [--tags A,B] [--json]",
+          "kind": "command"
+        },
+        {
+          "name": "python -m core3 show",
+          "signature": "python -m core3 show ADDRESS [--root PATH] [--json]",
+          "kind": "command"
+        },
+        {
+          "name": "python -m core3 sign",
+          "signature": "python -m core3 sign FILE [--key-file PATH] [--by NAME] [--out PATH]",
+          "kind": "command"
+        },
+        {
+          "name": "python -m core3 put",
+          "signature": "python -m core3 put FILE [--root PATH] [--allow-unsigned]",
+          "kind": "command"
+        },
+        {
+          "name": "python -m core3 index",
+          "signature": "python -m core3 index [--root PATH] [--out DIR]",
+          "kind": "command"
+        },
+        {
+          "name": "generate_index",
+          "signature": "generate_index(registry: Registry) -> dict",
+          "kind": "function"
+        },
+        {
+          "name": "write_index",
+          "signature": "write_index(registry: Registry, root, *, out_dir=None) -> dict",
+          "kind": "function"
+        }
+      ],
+      "knowledge": [
+        {
+          "ref": "README.md",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "AGENTS.md",
+          "sha256": "",
+          "kind": "file"
+        },
+        {
+          "ref": "docs/CORE3_CONTRACT.md",
+          "sha256": "",
+          "kind": "file"
+        }
+      ],
+      "workflow": [
+        {
+          "op": "read",
+          "description": "Open CORE3_INDEX.md and follow handoff.read_first before any query",
+          "tool": "CORE3_INDEX.md"
+        },
+        {
+          "op": "retrieve",
+          "description": "Query the block need and inspect score components and gate",
+          "tool": "python -m core3 get"
+        },
+        {
+          "op": "reuse",
+          "description": "Adopt the entry workflow as the routine and run its acceptance command",
+          "tool": "Entry.workflow"
+        },
+        {
+          "op": "execute",
+          "description": "Run the block, capture evidence and measure predicted versus consumed",
+          "tool": "OUTPUT envelope needs"
+        },
+        {
+          "op": "record",
+          "description": "Sign and put any new or updated entry with a version bump and ttl",
+          "tool": "python -m core3 put"
+        },
+        {
+          "op": "handoff",
+          "description": "Regenerate CORE3_INDEX.json and .md so the next agent starts here",
+          "tool": "python -m core3 index"
+        }
+      ],
+      "acceptance": {
+        "gate": "custom",
+        "spec": "A fresh agent reading only CORE3_INDEX.md and AGENTS.md reaches the right entry and the correct acceptance command for a need drawn from this registry.",
+        "command": "python -m unittest discover -s tests -v",
+        "threshold": null
+      },
+      "confidence": {
+        "hits": 2,
+        "misses": 0,
+        "score": 0.8,
+        "updated_at": ""
+      },
+      "ttl": null,
+      "verified_by": {
+        "by": "",
+        "method": "hmac-sha256",
+        "status": "pending",
+        "sig": "",
+        "at": ""
+      }
+    }
+  ]
+}
