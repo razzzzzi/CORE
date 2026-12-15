@@ -24,6 +24,7 @@ from .address import address_sort_key, normalize_tags, parse_address
 from .canonical import canonical_bytes, canonical_json, hash_obj, sha256_hex, strict_loads
 from .errors import IntegrityError, ValidationError
 from .models import Acceptance, Entry, KnowledgeRef
+from .store import atomic_write_bytes
 
 BUDGET_DEFAULTS: dict[str, int] = {
     "U_max_tokens": 10000,
@@ -674,8 +675,9 @@ def write_preconstruct(preconstruct: PreConstruct, path: pathlib.Path | str) -> 
     payload = preconstruct.to_dict()
     raw = canonical_bytes(payload)
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(raw)
+    # Crash-atomic write (temp + fsync + os.replace) before the re-read
+    # round-trip check; bytes and verification semantics are unchanged.
+    atomic_write_bytes(target, raw)
 
     reloaded_bytes = target.read_bytes()
     if reloaded_bytes != raw:

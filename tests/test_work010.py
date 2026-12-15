@@ -8,8 +8,8 @@ dup-key probe writes a raw dup-key file and asserts the strict loader path
 used by the reload rejects it; a monkeypatched bad-write simulation covers
 the reload branch itself.)
 
-CLI e2e cases run ``python -m core3 ... --root <scratch>`` subprocesses on
-temporary-directory roots via ``helpers.tmp_root``.
+CLI e2e cases run ``python -m core3 ... --root <temp-root>`` subprocesses on
+plain temporary roots via helpers.
 """
 
 from __future__ import annotations
@@ -22,18 +22,19 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.canonical import canonical_bytes, strict_loads
 from core3.errors import IntegrityError, ValidationError
 from core3.preconstruct import build_preconstruct, write_preconstruct
 from core3.registry import Registry
-from helpers import FIXED_KEY, REPO_ROOT, cleanup, make_entry, signed, tmp_root
+from helpers import FIXED_KEY, WORKSPACE_ROOT, cleanup, make_entry, signed, tmp_root
 
 
 def _run_cli(*argv: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-m", "core3", *argv],
-        cwd=str(REPO_ROOT),
+        cwd=str(WORKSPACE_ROOT),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -63,27 +64,32 @@ class PreconstructStrictReloadTests(unittest.TestCase):
 
     def test_write_preconstruct_rejects_noncanonical_reload(self):
         # Simulate a torn/corrupt write: duplicate keys appear on reload and
-        # strict_loads must fail closed as IntegrityError, not silently pass.
+        # the re-read must fail closed as IntegrityError, not silently pass.
+        # WORK021 reroute: write_preconstruct now lands bytes via
+        # store.atomic_write_bytes (temp + os.replace), so inject at that
+        # seam -- the atomic writer "succeeds" but leaves non-canonical
+        # (duplicate-key) bytes at the target path.
         import core3.preconstruct as pc
 
         root = tmp_root("work010-pc2")
-        original_write = pathlib.Path.write_bytes
+        original_atomic = pc.atomic_write_bytes
         try:
             built = build_preconstruct(result="strict probe two", address="7.1.1")
             target = root / "preconstruct.json"
 
-            def fake_write(self, data):
-                if str(self) == str(target):
-                    self.write_text('{"a":1,"a":2}', encoding="utf-8")
-                    return len(data)
-                return original_write(self, data)
+            def fake_atomic(path, data):
+                dest = pathlib.Path(path)
+                if str(dest) == str(target):
+                    dest.write_text('{"a":1,"a":2}', encoding="utf-8")
+                    return None
+                return original_atomic(path, data)
 
-            pathlib.Path.write_bytes = fake_write  # type: ignore[misc]
+            pc.atomic_write_bytes = fake_atomic  # type: ignore[misc]
             try:
                 with self.assertRaises(IntegrityError):
                     write_preconstruct(built, target)
             finally:
-                pathlib.Path.write_bytes = original_write  # type: ignore[misc]
+                pc.atomic_write_bytes = original_atomic  # type: ignore[misc]
         finally:
             cleanup(root)
 

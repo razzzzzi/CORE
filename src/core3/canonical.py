@@ -5,12 +5,17 @@ produce the same bytes.  Canonical JSON is therefore
 ``json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)``
 encoded as UTF-8, and every hash is a lowercase SHA-256 hex string with no
 ``sha256:`` prefix inside the data.
+
+Two number modes exist.  ``"python"`` (the default, and what every registry
+hash uses) is :mod:`json`'s own float repr.  ``"jcs"`` is the RFC 8785
+(I-JSON) float form for peers that need ECMAScript-compatible numbers.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import pathlib
 import unicodedata
 from datetime import datetime, timezone
@@ -20,27 +25,122 @@ from .errors import ValidationError
 
 TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _READ_CHUNK = 1 << 16
+NUMBER_MODES = ("python", "jcs")
 
 
-def canonical_json(obj: Any) -> str:
+def _jcs_number(value: float) -> str:
+    """Render ``value`` the way ECMAScript ``Number.prototype.toString`` does.
+
+    This is the RFC 8785 (I-JSON) float form: shortest round-tripping digits,
+    plain decimal notation while the decimal exponent stays in ``(-6, 21]`` and
+    ``e+``/``e-`` notation outside it, no zero padding in the exponent, and
+    ``-0`` collapsed to ``0``.
+    """
+    if not math.isfinite(value):
+        raise ValidationError(
+            f"canonical_json: non-finite number {value!r} has no canonical JSON form"
+        )
+    if value == 0.0:
+        return "0"
+    sign = "-" if value < 0 else ""
+    mantissa, _, exponent = repr(abs(value)).partition("e")
+    exponent_value = int(exponent) if exponent else 0
+    integer, _, fraction = mantissa.partition(".")
+    digits = (integer + fraction).lstrip("0")
+    trailing = len(digits) - len(digits.rstrip("0"))
+    digits = digits.rstrip("0")
+    count = len(digits)
+    point = count + exponent_value - len(fraction) + trailing
+    if count <= point <= 21:
+        body = digits + "0" * (point - count)
+    elif 0 < point <= 21:
+        body = digits[:point] + "." + digits[point:]
+    elif -6 < point <= 0:
+        body = "0." + "0" * (-point) + digits
+    else:
+        head = digits if count == 1 else digits[0] + "." + digits[1:]
+        body = head + "e" + ("+" if point - 1 >= 0 else "-") + str(abs(point - 1))
+    return sign + body
+
+
+def _jcs_encode(obj: Any, parts: list[str]) -> None:
+    """Append the canonical JCS text of ``obj`` to ``parts``."""
+    if obj is None:
+        parts.append("null")
+    elif obj is True:
+        parts.append("true")
+    elif obj is False:
+        parts.append("false")
+    elif isinstance(obj, str):
+        parts.append(json.encoder.encode_basestring(obj))
+    elif isinstance(obj, int):
+        parts.append(str(obj))
+    elif isinstance(obj, float):
+        parts.append(_jcs_number(obj))
+    elif isinstance(obj, (list, tuple)):
+        parts.append("[")
+        for index, item in enumerate(obj):
+            if index:
+                parts.append(",")
+            _jcs_encode(item, parts)
+        parts.append("]")
+    elif isinstance(obj, dict):
+        for key in obj:
+            if not isinstance(key, str):
+                raise ValidationError(
+                    f"canonical_json: object key {key!r} is not a string"
+                )
+        parts.append("{")
+        for index, key in enumerate(sorted(obj)):
+            if index:
+                parts.append(",")
+            parts.append(json.encoder.encode_basestring(key))
+            parts.append(":")
+            _jcs_encode(obj[key], parts)
+        parts.append("}")
+    else:
+        raise ValidationError(
+            f"canonical_json: {type(obj).__name__} is not JSON-serializable"
+        )
+
+
+def canonical_json(obj: Any, *, number_mode: str = "python") -> str:
     """Return the canonical JSON text for ``obj``.
 
     Keys are sorted, separators are compact, and non-ASCII characters are kept
     as-is so the UTF-8 encoding is stable.  ``NaN`` and ``inf`` are rejected
     because they have no canonical JSON representation.
+
+    ``number_mode="python"`` (the default, used for every registry hash) keeps
+    :mod:`json`'s float repr and is byte-identical to earlier releases, so
+    already-pinned hashes do not move.  ``number_mode="jcs"`` switches to the
+    RFC 8785 ECMAScript float form (see :func:`_jcs_number`); it is opt-in for
+    interoperating with external canonicalizers.  Two deliberate deviations
+    from a fully conformant RFC 8785 serializer: integers are emitted exactly
+    rather than rounded to IEEE-754 doubles, and object keys sort by Unicode
+    code point rather than by UTF-16 code unit (the two orders only differ for
+    keys mixing non-BMP characters with the BMP range from U+E000).
     """
-    return json.dumps(
-        obj,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
+    if number_mode == "python":
+        return json.dumps(
+            obj,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    if number_mode == "jcs":
+        parts: list[str] = []
+        _jcs_encode(obj, parts)
+        return "".join(parts)
+    raise ValidationError(
+        f"canonical_json: number_mode must be one of {NUMBER_MODES}, got {number_mode!r}"
     )
 
 
-def canonical_bytes(obj: Any) -> bytes:
+def canonical_bytes(obj: Any, *, number_mode: str = "python") -> bytes:
     """Return the canonical UTF-8 bytes for ``obj``."""
-    return canonical_json(obj).encode("utf-8")
+    return canonical_json(obj, number_mode=number_mode).encode("utf-8")
 
 
 def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

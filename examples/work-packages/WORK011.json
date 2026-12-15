@@ -1,0 +1,89 @@
+{
+  "id": "WORK011",
+  "title": "Single-writer lock, CAS and fsynced durable appends",
+  "R": "Two live Registry writers on one root can never interleave a corrupt chain: every registry/store write holds an exclusive single-writer lock, re-reads the head after acquiring it and aborts on CAS mismatch, fsyncs the event append, and predictor/preconstruct artifacts are written temp+fsync+os.replace; the two-writer barrier stress and kill-during-append probes pass and the full suite stays green (audit F-01 + F-14: status local = open for lock/CAS/event-fsync, partial for artifact atomicity - store snapshot already atomic, predictor.save (predictor.py:527-534) and write_preconstruct (preconstruct.py:659-706) still direct write_bytes).",
+  "kind": "code",
+  "core3_primary": "1.2.1",
+  "core3_tags": [
+    "6.1.1",
+    "1.3.1",
+    "1.4.2"
+  ],
+  "acceptance": {
+    "command": "python -m unittest discover -s tests -v",
+    "gate": "code.tests",
+    "spec": "Executor runs tests/test_work011.py (2-writer barrier stress must yield a verifiable chain every run; kill/interrupt during append leaves old-or-new event, never a half line; predictor/preconstruct crash-write leaves prior artifact intact); integrator re-runs acceptance.command full discover.",
+    "threshold": null
+  },
+  "needs": {
+    "description": "Append-only store writer discipline. Observed live via get 'append-only event log hash chain snapshot atomic fsync lock writer registry store' -> top 1.2.1 (text 0.4448). Reuse store/registry snapshot atomic-write pattern; do not invent a second store.",
+    "hints_address": "1.2.1",
+    "hints_tags": [
+      "6.1.1"
+    ],
+    "query": "append-only event log hash chain snapshot atomic fsync lock writer registry store"
+  },
+  "deliverables": [
+    {
+      "action": "update",
+      "path": "core3/store.py",
+      "description": "Add cross-platform single-writer lock helper (O_EXCL lock dir or msvcrt/fcntl, pid+timeout, stale-lock handling) around append+snapshot; re-read last event/seq after lock and abort if head changed (CAS); flush+os.fsync the events.jsonl handle and fsync the registry dir after append; keep EVENT_OPS/SCHEMA and public signatures; never update in-memory registry map before durable snapshot (coordinate with registry.put - see depends_on note)."
+    },
+    {
+      "action": "update",
+      "path": "core3/predictor.py",
+      "description": "NeedPredictor.save: write via temp file in same dir + flush/fsync + os.replace (reuse store atomic pattern or a shared helper in canonical/store - pick one, no duplicate fsync logic per module); keep canonical bytes (no newline) and ValidationError on OSError."
+    },
+    {
+      "action": "update",
+      "path": "core3/preconstruct.py",
+      "description": "write_preconstruct: write via temp+fsync+os.replace before the existing re-read/round-trip hash check; keep content_hash verification semantics unchanged."
+    },
+    {
+      "action": "create",
+      "path": "tests/test_work011.py",
+      "description": "Executor tests: (a) two Registry instances, barrier-synchronized puts of different addresses, reopen+verify_integrity ok every run (loop >=5); (b) crashed/interrupted append leaves no half line (old-or-new); (c) predictor.save crash-simulation leaves prior predictor.json intact; (d) write_preconstruct crash-simulation leaves prior artifact intact. Stdlib unittest only; scratch under .scratch/work011/ plain dirs; no live registry writes."
+    }
+  ],
+  "ownership": {
+    "write": [
+      "core3/store.py",
+      "core3/predictor.py",
+      "core3/preconstruct.py",
+      "tests/test_work011.py"
+    ],
+    "read_only": [
+      "core3/registry.py",
+      "core3/canonical.py",
+      "CORE3_INDEX.md",
+      "registry/registry.json"
+    ]
+  },
+  "verify": {
+    "commands": [
+      "python -m unittest tests.test_work011 -v",
+      "python -m unittest discover -s tests -v",
+      "python -m core3 verify --json"
+    ],
+    "evidence": "test_log Ran/OK + exit codes; 2-writer stress observed values; verify ok:true with unchanged live registry sha (executor must not write registry)"
+  },
+  "recording": {
+    "outcome_address": "7.4.1",
+    "record_outcome": true,
+    "title": "WORK011 outcome: single-writer lock+CAS, fsynced event append, atomic predictor/preconstruct writes (F-01,F-14; U-02)"
+  },
+  "constraints": [
+    "stdlib-only, no network, .scratch plain dirs (tempfile broken), minimal diff, preserve public APIs",
+    "WORK012 provenance work touches registry/models signatures; this block owns store/predictor/preconstruct write paths only - registry.put in-memory ordering fix is listed in deliverable 1 but must land via store lock/CAS contract first (depends_on WORK012 only for the registry.py line if routed there; see INDEX parallel groups)"
+  ],
+  "depends_on": [],
+  "fallback": "JIT retrieval if get() thin; escalate only on gate failure/blocked write/conflict",
+  "budget": {
+    "U_max_tokens": 10000,
+    "live_ctx_max_tokens": 60000,
+    "output_max_tokens": 200000,
+    "retry_cap": 2,
+    "total_max_tokens": 2000000
+  },
+  "status": "done"
+}

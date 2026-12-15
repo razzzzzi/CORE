@@ -1,0 +1,99 @@
+{
+  "id": "WORK013",
+  "title": "Path policy, tag/address policy, timestamps and eligibility",
+  "R": "One workspace-path policy governs KnowledgeRef, workpackage paths and verify pins (symlink escapes fail verify), tags sort numerically with self-tags rejected and bounded address segments, every timestamp is validated at the model boundary (duration TTL resolves against the injected clock), and eligibility/pending counting is unified so stats and verify agree (audit F-04+F-08+F-09+F-15+F-17: status local = open for verify symlink (registry.py:504 hash_file without resolve/containment - bootstrap _knowledge_digest at bootstrap.py:300-306 already resolves correctly), F-08 open (address.py:109 sorted(tags) lexicographic), F-09 open (models.py:577-579 string-only checks; Confidence.updated_at and VerifiedBy.at likewise), F-15 partial (rejected put already refused when require_verified=True at registry.py:420-424 but allowed with require_verified=False, and Registry._eligible at registry.py:350-361 hides all non-signed while TfidfIndex._eligible at retrieval.py:175-183 always hides rejected - unify), F-17 open (ADDRESS_PATTERN unbounded at address.py:16, no self-tag exclusion at models.py:564)). Covers U-08+U-09 plus the F-11 half of U-11.",
+  "kind": "code",
+  "core3_primary": "1.2.1",
+  "core3_tags": [
+    "1.1.2",
+    "1.2.2"
+  ],
+  "acceptance": {
+    "command": "python -m unittest discover -s tests -v",
+    "gate": "code.tests",
+    "spec": "Executor runs tests/test_work013.py: symlink pin escape fails verify; same backslash/traversal ref judged identically by KnowledgeRef and workpackage._check_path; normalize_tags(['1.10.1','1.2.1','1.2.10']) numeric order; self-tag and >6-digit segment rejected; invalid created_at/VerifiedBy.at rejected; duration TTL expires once under injected clock; rejected entry handling identical via Registry and TfidfIndex; stats.pending == verify_integrity.pending definition (or documented single definition asserted); integrator re-runs full discover.",
+    "threshold": null
+  },
+  "needs": {
+    "description": "Address/model boundary discipline. Observed live via get 'address segments canonical tags sorted unique domains' -> top 1.1.2 (text 0.3462). Reuse address.py Address/parse_address and models.py strict loaders; one path helper, not three.",
+    "hints_address": "1.1.2",
+    "hints_tags": [
+      "1.2.1"
+    ],
+    "query": "address segments canonical tags sorted unique domains"
+  },
+  "deliverables": [
+    {
+      "action": "update",
+      "path": "core3/address.py",
+      "description": "normalize_tags sorts by address_sort_key (numeric); cap segment length per Address (document bound, e.g. digits per segment - executor states chosen bound in docstring and tests it); keep canonical string form."
+    },
+    {
+      "action": "update",
+      "path": "core3/models.py",
+      "description": "Validate created_at/updated_at (Entry), Confidence.updated_at, VerifiedBy.at with parse_iso/TIMESTAMP rules (empty allowed only where bootstrap fills - document); accept ISO-8601 duration TTL (e.g. P30D) resolved against injected clock storing resolved instant; reject self-tags in Entry.__post_init__; KnowledgeRef path rule delegates to the shared workspace-path helper (separator-normalizing, no backslash disagreement)."
+    },
+    {
+      "action": "update",
+      "path": "core3/registry.py",
+      "description": "verify_integrity knowledge pins: resolve target and require containment under root (mirror bootstrap _knowledge_digest) before hashing - symlink escape fails entries check; unify pending definition between stats() (registry.py:579) and verify_integrity (registry.py:558-562) - ONE definition, both surfaces, documented; _eligible unified with retrieval (single helper or identical gates incl. rejected)."
+    },
+    {
+      "action": "update",
+      "path": "core3/retrieval.py",
+      "description": "Align TfidfIndex._eligible with registry eligibility (shared helper import or byte-identical gates); rejected always hidden regardless of include_pending unless explicitly documented otherwise."
+    },
+    {
+      "action": "update",
+      "path": "core3/workpackage.py",
+      "description": "_check_path delegates to the same shared workspace-path helper as KnowledgeRef (resolve/containment semantics for file refs; syntactic checks for package paths documented)."
+    },
+    {
+      "action": "create",
+      "path": "tests/test_work013.py",
+      "description": "Executor tests for every R clause incl. symlink-escape verify failure (create symlink under .scratch/work013/, stdlib only) and stats/verify pending agreement fixture."
+    }
+  ],
+  "ownership": {
+    "write": [
+      "core3/address.py",
+      "core3/models.py",
+      "core3/registry.py",
+      "core3/retrieval.py",
+      "core3/workpackage.py",
+      "tests/test_work013.py"
+    ],
+    "read_only": [
+      "core3/bootstrap.py",
+      "core3/canonical.py",
+      "CORE3_INDEX.md"
+    ]
+  },
+  "verify": {
+    "commands": [
+      "python -m unittest tests.test_work013 -v",
+      "python -m unittest discover -s tests -v",
+      "python -m core3 verify --json"
+    ],
+    "evidence": "test_log Ran/OK; symlink-escape and pending-agreement observed values; verify ok:true on live registry (tag-order change must not invalidate live hashes - executor proves or escalates with exact affected entries)"
+  },
+  "recording": {
+    "outcome_address": "7.4.3",
+    "record_outcome": true,
+    "title": "WORK013 outcome: unified path/tag/address/timestamp/eligibility policy, symlink-safe pins (F-04,F-08,F-09,F-11,F-15,F-17; U-08,U-09)"
+  },
+  "constraints": [
+    "stdlib-only, no network, .scratch plain dirs (tempfile broken), minimal diff, preserve public APIs",
+    "HASH STABILITY: numeric tag sort changes Entry.tags order -> content_hash inputs for affected entries; executor MUST prove live-registry impact (count entries whose tags reorder) and either keep hashes stable via documented migration or escalate BEFORE landing"
+  ],
+  "depends_on": [],
+  "fallback": "JIT retrieval if get() thin; escalate only on gate failure/blocked write/conflict",
+  "budget": {
+    "U_max_tokens": 10000,
+    "live_ctx_max_tokens": 60000,
+    "output_max_tokens": 200000,
+    "retry_cap": 2,
+    "total_max_tokens": 2000000
+  },
+  "status": "done"
+}

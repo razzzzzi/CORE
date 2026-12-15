@@ -1,0 +1,102 @@
+{
+  "id": "WORK020",
+  "title": "Publishing hygiene verify, docs alignment and JCS number canonicalization",
+  "R": "The pushed repo's promised CI/.gitignore are proven present in GITHUB/ and the workspace gaps are closed honestly: GITHUB/.github/workflows (ci.yml+publish.yml) and GITHUB/.gitignore (core3.key, registry/, indexes) exist and run green (py3.11/3.12, ruff, unittest, virgin-bootstrap smoke), subprocess-CLI coverage is measured (not understated), docs/contract/Python-version/semver/CLI claims match shipped code with a docs test that fails on drift, and canonical numbers have a JCS story that keeps v1 hashes verifying (audit F-12: status local = FIXED in GITHUB/ - verified GITHUB/.github/workflows/{ci,publish}.yml + GITHUB/.gitignore listing core3.key/registry/CORE3_INDEX.*; root workspace has NO .github/.gitignore/pyproject - this block is VERIFY+close the root gap by decision, not recreate GITHUB; F-13: status local = partial - root docs/CORE3_CONTRACT.md:27,32 still says Python 3.12 + loose semver ^\\d+\\.\\d+\\.\\d+$ and GITHUB/pyproject.toml:11 requires >=3.11, README (root) lines 10/20 say 3.12 - pick ONE floor (recommend >=3.11 shipped, docs aligned to it) and pin strict semver in text; F-20: status local = open - no coverage subprocess config in GITHUB/pyproject.toml, cli.py coverage understated; F-21: status local = partial - canonical.py:37 allow_nan=False already rejects non-finite, JCS cross-language encoding is the gap). Covers U-15+U-17+U-21.",
+  "kind": "ops",
+  "core3_primary": "6.1.1",
+  "core3_tags": [
+    "1.1.1",
+    "1.6.1"
+  ],
+  "acceptance": {
+    "command": "python -m unittest discover -s tests -v",
+    "gate": "custom",
+    "spec": "VERIFY-FIRST (kind=ops, deliverable=evidence note): executor re-runs GITHUB CI steps locally in a scratch copy (pip-free PYTHONPATH=src unittest + virgin bootstrap+get+verify smoke), confirms gitignore contents, and records results in docs/WORK020_EVIDENCE.md; root-repo decision executed in-block: either root gains .gitignore+.github mirror OR a docs note records GITHUB/ as the publishing tree (executor states which, with evidence). Docs test fails when README/contract mention a flag/version the code does not ship; JCS fixtures: Python vs independent-vector bytes identical for fixture set, legacy v1 hashes still verify. Integrator re-runs acceptance.command full discover.",
+    "threshold": null
+  },
+  "needs": {
+    "description": "Ops/docs/interop capability. Observed live via get 'verify integrity chain snapshot signatures pending counts stats' -> tops 7.3.2/6.1.1; via get 'canonical JSON schema version migration loaders unknown keys' -> 1.1.1/7.3.1. Publishing truth lives in GITHUB/ (GITHUB_PRODUCTION.md) - verify there, do not assume root mirrors it.",
+    "hints_address": "6.1.1",
+    "hints_tags": [
+      "1.1.1"
+    ],
+    "query": "verify integrity chain snapshot signatures pending counts stats"
+  },
+  "deliverables": [
+    {
+      "action": "create",
+      "path": "docs/WORK020_EVIDENCE.md",
+      "description": "Evidence note (primary deliverable): GITHUB/.github/workflows listing + local CI-step re-run results (commands, exit codes, test counts), GITHUB/.gitignore contents vs F-12 claims, root-gap decision (mirror-to-root vs GITHUB-as-publishing-tree) with rationale, coverage measurement method+result, docs-drift findings. No prose-only PASS - hashes/counts/exit codes."
+    },
+    {
+      "action": "update",
+      "path": "docs/CORE3_CONTRACT.md",
+      "description": "Align Python floor + strict semver regex text with shipped code (single chosen floor; executor states it); align --seed/CLI claims with WORK014 outcome. Root contract only - GITHUB copy synced by integrator at batch end, not hand-edited here beyond noting the sync need."
+    },
+    {
+      "action": "update",
+      "path": "README.md",
+      "description": "Align Python version + bootstrap/CLI claims with code (no --seed claim unless WORK014 landed; if pending, correct the claim). Minimal diff."
+    },
+    {
+      "action": "update",
+      "path": "core3/canonical.py",
+      "description": "JCS (RFC 8785) number serialization path: shortest round-trip doubles, lowercase exponent, -0 handling, non-finite rejected (allow_nan=False already); gate behind schema/version so v1 hashes keep verifying under legacy encoder; conformance fixtures in tests. If full JCS proves too large, executor escalates with fixture failures rather than shipping a partial encoder silently."
+    },
+    {
+      "action": "update",
+      "path": "GITHUB/pyproject.toml",
+      "description": "Coverage config for subprocess CLI tests (COVERAGE_PROCESS_START / in-process note) so cli.py coverage is measurable; NO other GITHUB behavior change. If lead rules GITHUB/ read-only for executors, this deliverable moves to docs/WORK020_EVIDENCE.md as a filed change request - executor states which path taken."
+    },
+    {
+      "action": "create",
+      "path": "tests/test_work020.py",
+      "description": "Executor tests: docs-drift checks (flags mentioned in README/contract exist in parser; version floor consistent across contract/pyproject/README; semver examples match strict pattern), JCS fixture byte-equality + legacy-hash verification."
+    }
+  ],
+  "ownership": {
+    "write": [
+      "docs/WORK020_EVIDENCE.md",
+      "docs/CORE3_CONTRACT.md",
+      "README.md",
+      "core3/canonical.py",
+      "tests/test_work020.py"
+    ],
+    "read_only": [
+      "GITHUB/.gitignore",
+      "GITHUB/.github/workflows/ci.yml",
+      "GITHUB/pyproject.toml",
+      "core3/address.py",
+      "core3/cli.py"
+    ]
+  },
+  "verify": {
+    "commands": [
+      "python -m unittest tests.test_work020 -v",
+      "python -m unittest discover -s tests -v",
+      "python -m core3 verify --json"
+    ],
+    "evidence": "WORK020_EVIDENCE.md with commands/exit codes/counts; docs-test observed values; JCS fixture hashes; verify ok:true"
+  },
+  "recording": {
+    "outcome_address": "7.4.10",
+    "record_outcome": true,
+    "title": "WORK020 outcome: GITHUB publishing hygiene verified, docs aligned, JCS numbers gated (F-12,F-13,F-20,F-21; U-15,U-17,U-21)"
+  },
+  "constraints": [
+    "stdlib-only, no network, .scratch plain dirs (tempfile broken), minimal diff, preserve public APIs",
+    "F-12 is VERIFY-only for GITHUB/ (already fixed locally) - do NOT recreate CI/gitignore inside GITHUB/; root decision + GITHUB/pyproject coverage tweak only if lead allows GITHUB writes (see deliverable 5)"
+  ],
+  "depends_on": [
+    "WORK014"
+  ],
+  "fallback": "JIT retrieval if get() thin; escalate only on gate failure/blocked write/conflict",
+  "budget": {
+    "U_max_tokens": 10000,
+    "live_ctx_max_tokens": 60000,
+    "output_max_tokens": 200000,
+    "retry_cap": 2,
+    "total_max_tokens": 2000000
+  },
+  "status": "done"
+}

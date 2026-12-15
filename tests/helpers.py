@@ -1,17 +1,14 @@
 """Shared test helpers.
 
-Every writable test root is a fresh ``tempfile.TemporaryDirectory`` under the
-system temp area.  Roots are removed by registered finalizers (and explicitly
-via :func:`cleanup` where a test wants early removal); leftover directories
-are tolerated, never required.  Nothing here assumes a working directory or
-a repository layout: the seed fixture ships with the suite and is located
-relative to this file.
+Writable roots are plain ``tempfile`` roots (stdlib); ``tmp_root``
+returns a fresh directory path and ``cleanup`` removes it best-effort.
+Leftover directories are tolerated.
 """
 
 from __future__ import annotations
 
-import atexit
 import itertools
+import os
 import pathlib
 import shutil
 import tempfile
@@ -26,33 +23,12 @@ from core3.models import (
 )
 from core3.registry import sign_entry
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+WORKSPACE_ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXED_TIME = "2026-01-15T12:00:00Z"
 FIXED_KEY = bytes(range(32))
 ALT_KEY = bytes(range(32, 64))
 
 _counter = itertools.count()
-# Strong set of live roots: pathlib objects are not weak-referenceable, and
-# the set holds only path strings (no file handles), so retention is cheap.
-_live_roots: set[pathlib.Path] = set()
-
-
-def _remove_root(path: pathlib.Path) -> None:
-    """Remove a temporary root tree, ignoring errors (leftovers tolerated)."""
-    shutil.rmtree(path, ignore_errors=True)
-    try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
-def _cleanup_all_roots() -> None:
-    """Finalizer-registered cleanup for every tmp_root handed out this run."""
-    for path in list(_live_roots):
-        _remove_root(path)
-
-
-atexit.register(_cleanup_all_roots)
 
 
 def fixed_clock() -> str:
@@ -61,52 +37,35 @@ def fixed_clock() -> str:
 
 
 def tmp_root(label: str = "t") -> pathlib.Path:
-    """Create a fresh temporary directory root for one test.
-
-    The root is created with the stdlib :mod:`tempfile` module and removed
-    when the process exits (finalizer) or when the test calls :func:`cleanup`.
-    ``label`` is only a debugging aid folded into the directory name.
-    """
-    safe_label = "".join(char if char.isalnum() or char in "-_" else "-" for char in label)
-    name = f"core3-it-{safe_label or 't'}-{next(_counter)}"
-    created = tempfile.mkdtemp(prefix=name + "-")
-    root = pathlib.Path(created)
-    _live_roots.add(root)
-    return root
+    """Create a fresh temporary directory root under the system temp dir."""
+    pid = os.getpid()
+    name = f"core3-it-{label}-{next(_counter)}-{pid}"
+    return pathlib.Path(tempfile.mkdtemp(prefix=name + "-"))
 
 
 def cleanup(path: pathlib.Path) -> None:
     """Best-effort removal; leftovers are harmless."""
-    _live_roots.discard(path)
-    _remove_root(path)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def seed_path() -> pathlib.Path:
-    """Return the shipped seed fixture path (tests/fixtures/seed.json)."""
-    return pathlib.Path(__file__).resolve().parent / "fixtures" / "seed.json"
+    """Return the shipped test-fixture seed file path."""
+    return WORKSPACE_ROOT / "tests" / "fixtures" / "seed.json"
 
 
 def virgin_root(label: str = "virgin") -> pathlib.Path:
-    """Return a fresh temporary root bootstrapped from the shipped seed.
+    """Bootstrap a fresh registry root from the bundled seed (virgin boot).
 
-    This is the clean-room replacement for every live-root assert: the root
-    holds its own ``registry/``, ``core3.key``, and ``CORE3_INDEX.*``, built
-    by :func:`core3.bootstrap.bootstrap` from ``tests/fixtures/seed.json``
-    with the pinned test key and clock.
-
-    Pin semantics inside a virgin root: bootstrap fills an empty
-    ``knowledge[].sha256`` pin only for a ref whose file exists under the
-    root.  Seed refs point at repository files (``core3/*.py``, ``docs/...``,
-    ``AGENTS.md`` ...), none of which exist under a bare temp root, so virgin
-    pins stay empty by design.  Tests assert pin-vs-disk only for refs that
-    exist under the temp root, and assert content hash / signature / chain
-    on the temp registry itself (the real integrity gates).  No test ever
-    asserts against a live registry or a repo-root index.
+    Uses the pinned test key and clock so results are deterministic.
+    Knowledge refs in the seed point at workspace files; bootstrap pins
+    only refs that exist under the root, so a virgin root boots cleanly
+    with empty pins for missing refs and ``verify_integrity`` still
+    passes (missing refs warn, never fail).
     """
     from core3.bootstrap import bootstrap
 
     root = tmp_root(label)
-    bootstrap(root, seed_file=seed_path(), key=FIXED_KEY, clock=fixed_clock)
+    bootstrap(root, key=FIXED_KEY, clock=fixed_clock)
     return root
 
 

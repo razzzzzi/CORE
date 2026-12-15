@@ -1,6 +1,7 @@
 """WORK003 end-to-end tests: ``train`` persists predictor state, ``predict`` reads it.
 
-Subprocess tests run ``python -m core3 ...`` against temporary-directory roots via ``helpers.tmp_root``.  A cold root honestly
+Subprocess tests run ``python -m core3 ...`` against plain ``the temporary tree``
+roots (no tempfile, per workspace sandbox rules).  A cold root honestly
 predicts ``search``; after two distinct ``train`` observations for the same
 sector the same root flips to ``predict``; a tampered ``predictor.json``
 (d_sum bound) exits 1 with ``error: ...`` and no traceback on both paths.
@@ -16,6 +17,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3 import cli
 from core3.canonical import canonical_bytes, canonical_json
@@ -23,13 +25,13 @@ from core3.predictor import NeedPredictor
 from helpers import cleanup, tmp_root
 
 PY = sys.executable or "python"
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+WORKSPACE_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def run_cli(*args, cwd=None):
     return subprocess.run(
         [PY, "-m", "core3", *args],
-        cwd=str(cwd or REPO_ROOT),
+        cwd=str(cwd or WORKSPACE_ROOT),
         capture_output=True,
         text=True,
         encoding="utf-8",

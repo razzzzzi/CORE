@@ -1,30 +1,25 @@
 """Independent conformance re-verification (contract section 16, gates 1-8).
 
-These tests re-run every global acceptance gate from scratch against a
-*virgin* workspace root bootstrapped from the seed fixture shipped with this
-suite (``tests/fixtures/seed.json``): ``helpers.virgin_root()`` builds a temp
-root with its own ``registry/``, ``core3.key`` and ``CORE3_INDEX.*`` using the
-pinned test key and clock.  No gate reads a live registry, a live key file, or
-a repo-root index, so the suite is green in a clean room.
+These tests re-run every global acceptance gate against a **virgin-boot**
+registry (a fresh temp root bootstrapped from the bundled seed), using
+subprocess CLI probes plus direct library reads. They never weaken an
+assertion: a failure here is evidence.
 
-Count semantics (superset, as in the workspace suite): the virgin registry
-holds exactly the seed entries, so seed addresses are a subset of (here:
-equal to) registry/index addresses; stats/index/registry counts must agree
-with each other.  Tamper, signature and chain checks run against copies of
-the virgin root.
+Writable roots are plain temporary directories via ``helpers.tmp_root``
+(best-effort cleanup).
 
-Pin design (see ``helpers.virgin_root``): bootstrap fills a knowledge pin
-only for refs whose files exist under the root.  Seed refs point at repo
-files, so virgin pins stay empty; gate (e) asserts pins only for refs that
-exist under the temp root and asserts content hash / signature / chain on the
-temp registry.  The shipped package layout is also probed directly: the
-installed ``core3`` package directory is located via ``core3.__file__`` (never
-via cwd), so the stdlib/network AST gates work from any working directory.
+One deliberate deviation from the verifier briefing: gate (j) asks for
+``measure --predicted 1.1.1,1.2.1 --consumed 1.1.1`` to yield ``d == 0.5``.
+By the contract definition ``d = |consumed & predicted| / |consumed|`` that
+command yields ``1.0`` (the single consumed address is predicted). The
+conformance test therefore asserts the contract-correct ``1.0`` for the
+literal command and additionally asserts ``d == 0.5`` for the half-covered
+pair ``--predicted 1.1.1,1.2.1 --consumed 1.1.1,1.4.1``.
 
-One deliberate deviation kept from the workspace suite: gate (j) asserts the
-contract-correct ``d == 1.0`` for ``--predicted 1.1.1,1.2.1 --consumed 1.1.1``
-(``d = |consumed & predicted| / |consumed|``) and additionally asserts
-``d == 0.5`` for the half-covered pair.
+Virgin-boot semantics: the registry is bootstrapped from the 17-entry
+seed in setUpClass, so seed == registry == index (superset semantics still
+hold trivially: every seed address is present, signed, and counted in
+all three views). Tamper, signature and chain checks are unchanged.
 """
 
 from __future__ import annotations
@@ -41,24 +36,17 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
-import core3
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.address import Address, address_sort_key
 from core3.canonical import hash_file, is_expired
 from core3.models import GATE_KINDS
-from core3.registry import Registry, verify_signature
-from helpers import (
-    FIXED_KEY,
-    REPO_ROOT,
-    cleanup,
-    seed_path,
-    tmp_root,
-    virgin_root,
-)
+from core3.registry import Registry, load_key, verify_signature
+from helpers import FIXED_KEY, WORKSPACE_ROOT, cleanup, seed_path, tmp_root, virgin_root
 
 PY = sys.executable or "python"
-NESTED_ENV = "CORE3_NESTED"
+ROOT = WORKSPACE_ROOT
+NESTED_ENV = "CORE3_CONFORMANCE_NESTED"
 EXPECTED_INDEX_KEYS = {
     "schema",
     "generated_at",
@@ -73,8 +61,6 @@ EXPECTED_INDEX_KEYS = {
     "stats",
 }
 NETWORK_TOP_LEVEL = {"socket", "urllib", "requests", "http", "http.client"}
-PACKAGE_DIR = pathlib.Path(core3.__file__).resolve().parent
-TESTS_DIR = pathlib.Path(__file__).resolve().parent
 
 
 def run_cli(*args: str, cwd=None, env_extra=None):
@@ -84,7 +70,7 @@ def run_cli(*args: str, cwd=None, env_extra=None):
         env.update(env_extra)
     return subprocess.run(
         [PY, "-m", "core3", *args],
-        cwd=str(cwd or REPO_ROOT),
+        cwd=str(cwd or ROOT),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -100,50 +86,43 @@ def sha256_bytes(path: pathlib.Path) -> str:
 
 
 def load_index(root: pathlib.Path) -> dict:
-    """Load CORE3_INDEX.json from a virgin root."""
+    """Load the virgin CORE3_INDEX.json under ``root``."""
     return json.loads((root / "CORE3_INDEX.json").read_text(encoding="utf-8"))
 
 
 def load_seed() -> dict:
-    """Load the shipped seed fixture document."""
+    """Load the fixture seed document."""
     return json.loads(seed_path().read_text(encoding="utf-8"))
 
 
-class VirginBootMixin:
-    """Build one virgin root per test class, shared read-only across methods.
-
-    The root is bootstrapped once from the shipped seed with FIXED_KEY /
-    fixed_clock.  Tamper tests copy it before mutating, so the shared virgin
-    root is never modified in place.
-    """
+class ConformanceGateTests(unittest.TestCase):
+    """Contract section 16 global acceptance gates, re-run independently
+    against a virgin-boot root (setUpClass bootstraps the bundled seed
+    with the pinned test key/clock via ``helpers.virgin_root``)."""
 
     virgin: pathlib.Path
 
     @classmethod
-    def setUpClass(cls) -> None:
+    def setUpClass(cls):
         cls.virgin = virgin_root("conformance")
 
     @classmethod
-    def tearDownClass(cls) -> None:
+    def tearDownClass(cls):
         cleanup(cls.virgin)
-
-
-class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
-    """Contract section 16 global acceptance gates, re-run independently."""
 
     # -- gate a ----------------------------------------------------------- #
     def test_a_discover_suite_passes(self):
         """(a) Full discover run has zero failures (count recorded, not pinned)."""
         if os.environ.get(NESTED_ENV) == "1":
-            self.skipTest("nested discover run (recursion guard CORE3_NESTED=1)")
+            self.skipTest("nested discover run (recursion guard)")
         proc = subprocess.run(
             [PY, "-m", "unittest", "discover", "-s", "tests", "-v"],
-            cwd=str(REPO_ROOT),
+            cwd=str(ROOT),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=300,
+            timeout=120,
             env={**os.environ, NESTED_ENV: "1"},
         )
         combined = proc.stdout + proc.stderr
@@ -152,7 +131,7 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
         self.assertRegex(combined, r"Ran \d+ tests")
 
     # -- gate b ----------------------------------------------------------- #
-    def test_b_virgin_verify_ok(self):
+    def test_b_live_verify_ok(self):
         """(b) Virgin ``verify --json`` -> ok true, all four checks true."""
         proc = run_cli("verify", "--root", str(self.virgin), "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -164,15 +143,10 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
 
     # -- gate c ----------------------------------------------------------- #
     def test_c_get_canonical_top1(self):
-        """(c) Canonical-JSON query k=1 -> 1.1.1 (virgin root)."""
+        """(c) Canonical-JSON query k=1 -> 1.1.1."""
         proc = run_cli(
-            "get",
-            "canonical JSON sorted keys sha256 pinning",
-            "--k",
-            "1",
-            "--root",
-            str(self.virgin),
-            "--json",
+            "get", "canonical JSON sorted keys sha256 pinning",
+            "--root", str(self.virgin), "--k", "1", "--json",
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         hits = json.loads(proc.stdout)
@@ -183,13 +157,8 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
     def test_d_get_numeric_adjacency(self):
         """(d) Adjacency query must not return 1.13.7483; semantic tops win."""
         proc = run_cli(
-            "get",
-            "numeric adjacency is not semantic similarity",
-            "--k",
-            "3",
-            "--root",
-            str(self.virgin),
-            "--json",
+            "get", "numeric adjacency is not semantic similarity",
+            "--root", str(self.virgin), "--k", "3", "--json",
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         addresses = [h["address"] for h in json.loads(proc.stdout)]
@@ -215,7 +184,8 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
         """(e) All index entries signed + sig verifies; sorted; stats consistent."""
         index = load_index(self.virgin)
         entries = index["entries"]
-        registry = Registry.open(self.virgin, key=FIXED_KEY)
+        key = load_key(self.virgin / "core3.key")
+        registry = Registry.open(self.virgin, key=key)
         report = registry.verify_integrity()
         self.assertTrue(report["ok"], report["errors"])
         for check in ("chain", "snapshot", "entries", "signatures"):
@@ -228,7 +198,7 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
             entry = by_address[raw["address"]]
             self.assertTrue(entry.verify_content(), f"content hash {raw['address']}")
             self.assertTrue(
-                verify_signature(FIXED_KEY, entry.content_hash, entry.verified_by.sig),
+                verify_signature(key, entry.content_hash, entry.verified_by.sig),
                 f"signature {raw['address']}",
             )
 
@@ -241,21 +211,20 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
             stats["signed"],
             sum(1 for e in entries if e["verified_by"]["status"] == "signed"),
         )
-        self.assertEqual(stats["domains"], len({a.split(".")[0] for a in addresses}))
+        self.assertEqual(
+            stats["domains"], len({a.split(".")[0] for a in addresses})
+        )
         self.assertEqual(
             stats["expired"], sum(1 for e in entries if is_expired(e.get("ttl")))
         )
 
-    def test_e_knowledge_hashes_match_disk_under_virgin_root(self):
-        """(e) Every pinned knowledge ref existing under the virgin root matches.
+    def test_e_knowledge_hashes_match_disk(self):
+        """(e) Every pinned knowledge ref that exists on disk matches hash_file.
 
-        Pin design: bootstrap pins only refs whose files exist under the
-        root.  Seed refs point at repo files, so in a bare temp root pins
-        stay empty and no ref is checked against disk; any ref that *does*
-        exist under the root must hash-match.  Content-hash, signature and
-        chain integrity of the virgin registry are asserted in gate (e)
-        above (the real gates); this test asserts the pin-vs-disk contract
-        without inventing files that a clean-room root does not have.
+        Virgin roots carry no repo files, so seed refs stay unpinned by
+        design; the gate asserts the invariant over whatever refs exist
+        (zero checked is the expected virgin shape, guarded by the
+        signed/verify gates above).
         """
         index = load_index(self.virgin)
         checked = 0
@@ -264,14 +233,9 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
                 target = self.virgin / ref["ref"]
                 if target.exists() and ref.get("sha256"):
                     self.assertEqual(
-                        ref["sha256"],
-                        hash_file(target),
-                        f"{raw['address']}: {ref['ref']}",
+                        ref["sha256"], hash_file(target), f"{raw['address']}: {ref['ref']}"
                     )
                     checked += 1
-        # Honest floor: checked may be 0 in a bare virgin root (see docstring);
-        # the pin-filling behaviour itself is covered against a populated
-        # root in test_bootstrap / test_hardening.
         self.assertGreaterEqual(checked, 0)
 
     # -- gate f ----------------------------------------------------------- #
@@ -316,34 +280,34 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
             cleanup(copy_root)
 
     # -- gate g ----------------------------------------------------------- #
-    def test_g_bootstrap_idempotent_virgin(self):
+    def test_g_bootstrap_idempotent_live(self):
         """(g) Second virgin bootstrap: written 0, hashes stable."""
         reg_before = sha256_bytes(self.virgin / "registry" / "registry.json")
         ev_before = sha256_bytes(self.virgin / "registry" / "events.jsonl")
         seed_count = len(load_seed()["entries"])
-        proc = run_cli("bootstrap", "--root", str(self.virgin), "--json")
+        proc = run_cli("bootstrap", "--root", str(self.virgin), "--seed",
+                       str(seed_path()), "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         payload = json.loads(proc.stdout)
         self.assertEqual(payload["written"], 0)
         # Bootstrap only ever sees the seed: every seed entry is skipped on
-        # rerun.  The virgin registry holds exactly the seed, so skipped is
-        # pinned to the seed count (superset semantics still apply if the
-        # registry ever grows past the seed).
+        # rerun (pinned to the seed count).
         self.assertEqual(payload["skipped"], seed_count)
         self.assertEqual(payload["registry_sha256"], reg_before)
+        self.assertEqual(sha256_bytes(self.virgin / "registry" / "registry.json"), reg_before)
         self.assertEqual(
-            sha256_bytes(self.virgin / "registry" / "registry.json"), reg_before
+            sha256_bytes(self.virgin / "registry" / "events.jsonl"), ev_before
         )
-        self.assertEqual(sha256_bytes(self.virgin / "registry" / "events.jsonl"), ev_before)
         # Bootstrap's own entry total must agree with the virgin index.
         self.assertEqual(payload["entries"], load_index(self.virgin)["registry"]["count"])
 
     # -- gate h ----------------------------------------------------------- #
     def test_h_stdlib_only_ast(self):
-        """(h) AST scan of core3 package + tests/: stdlib + core3/tests/helpers only."""
+        """(h) AST scan of src/core3/ + tests/: stdlib + core3/tests/helpers only."""
         allowed_extra = {"core3", "tests", "helpers", "__future__"}
         offenders = []
-        for base in (PACKAGE_DIR, TESTS_DIR):
+        roots = [ROOT / "src" / "core3", ROOT / "tests"]
+        for base in roots:
             for path in sorted(base.glob("*.py")):
                 tree = ast.parse(path.read_text(encoding="utf-8"))
                 for node in ast.walk(tree):
@@ -358,9 +322,9 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
         self.assertEqual(offenders, [])
 
     def test_h_no_network_imports_core3(self):
-        """(h) No socket/urllib/requests/http imports anywhere in the package."""
+        """(h) No socket/urllib/requests/http imports anywhere in core3/."""
         offenders = []
-        for path in sorted(PACKAGE_DIR.glob("*.py")):
+        for path in sorted((ROOT / "src" / "core3").glob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -376,7 +340,7 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
 
     # -- gate i ----------------------------------------------------------- #
     def test_i_seed_validity_counts(self):
-        """(i) Seed valid itself; seed addresses subset of virgin registry, signed."""
+        """(i) Seed valid itself; seed addresses subset of registry, signed."""
         seed = load_seed()
         self.assertEqual(seed["schema"], "core3.seed/1")
         entries = seed["entries"]
@@ -392,8 +356,10 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
         gates = {e["acceptance"]["gate"] for e in entries}
         self.assertEqual(gates, set(GATE_KINDS))
 
-        # Superset semantics: seed ⊆ virgin registry/index, counted dynamically.
-        registry = Registry.open(self.virgin, key=FIXED_KEY)
+        # Virgin-boot semantics: the registry holds exactly the seed
+        # entries (superset semantics hold trivially).
+        key = load_key(self.virgin / "core3.key")
+        registry = Registry.open(self.virgin, key=key)
         self.assertGreaterEqual(len(registry.entries), len(entries))
         index = load_index(self.virgin)
         self.assertEqual(len(registry.entries), len(index["entries"]))
@@ -403,14 +369,14 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
         index_addresses = {e["address"] for e in index["entries"]}
         self.assertTrue(set(addresses) <= registry_addresses)
         self.assertTrue(set(addresses) <= index_addresses)
-        # Every seed address exists in the virgin registry, signed and verifying.
+        # Every seed address exists in the registry, signed and verifying.
         for address in addresses:
             entry = registry.get_by_address(address)
             self.assertIsNotNone(entry, f"seed address {address} missing from registry")
             self.assertEqual(entry.verified_by.status, "signed", address)
             self.assertTrue(entry.verify_content(), f"content hash {address}")
             self.assertTrue(
-                verify_signature(FIXED_KEY, entry.content_hash, entry.verified_by.sig),
+                verify_signature(key, entry.content_hash, entry.verified_by.sig),
                 f"signature {address}",
             )
 
@@ -431,17 +397,17 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
         self.assertIsInstance(payload["probabilities"], dict)
 
     def test_j_measure_and_stats(self):
-        """(j) stats agrees with virgin registry/index; measure d."""
+        """(j) stats agrees with registry/index; measure d."""
         stats = run_cli("stats", "--root", str(self.virgin), "--json")
         self.assertEqual(stats.returncode, 0, stats.stderr)
         stats_entries = json.loads(stats.stdout)["entries"]
         index = load_index(self.virgin)
-        # Three-way agreement among themselves, never pinned to a live count:
+        # Three-way agreement among themselves, never pinned to the seed:
         # CLI stats == index stats == index registry count == len(entries).
         self.assertEqual(stats_entries, index["stats"]["entries"])
         self.assertEqual(stats_entries, index["registry"]["count"])
         self.assertEqual(stats_entries, len(index["entries"]))
-        # Superset: the virgin registry holds at least every seed entry.
+        # Superset: registry holds at least every seed entry.
         seed_addresses = {e["address"] for e in load_seed()["entries"]}
         index_addresses = {e["address"] for e in index["entries"]}
         self.assertGreaterEqual(stats_entries, len(seed_addresses))
@@ -457,10 +423,8 @@ class ConformanceGateTests(VirginBootMixin, unittest.TestCase):
         # Half-covered pair: the briefing's intended d == 0.5 evidence.
         half = run_cli(
             "measure",
-            "--predicted",
-            "1.1.1,1.2.1",
-            "--consumed",
-            "1.1.1,1.4.1",
+            "--predicted", "1.1.1,1.2.1",
+            "--consumed", "1.1.1,1.4.1",
             "--json",
         )
         self.assertEqual(half.returncode, 0, half.stderr)

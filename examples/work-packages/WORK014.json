@@ -1,0 +1,83 @@
+{
+  "id": "WORK014",
+  "title": "CLI gaps: --seed, sign --root, put --json honesty, export/import, batch measure",
+  "R": "The CLI matches its docs: bootstrap accepts --seed (idempotent, index metadata resolves the same seed), sign honors --root for the key file, put's JSON printing is honest about --json, measure can batch-score a records file, and export/import round-trips a verified registry without ever exporting the private key by default (audit F-07+F-16: status local = open for both - bootstrap parser at cli.py:493-495 has only --root/--json while bootstrap() already accepts seed_file at bootstrap.py:442-462 (function exists, CLI gap only); cmd_sign at cli.py:375 defaults key to cwd/core3.key ignoring --root; cmd_put at cli.py:391-401 always prints JSON with help text admitting it; measure has no --records). Covers U-07. F-13's --seed half closes here; docs half is WORK020.",
+  "kind": "code",
+  "core3_primary": "1.6.1",
+  "core3_tags": [
+    "1.2.1",
+    "1.5.1"
+  ],
+  "acceptance": {
+    "command": "python -m unittest discover -s tests -v",
+    "gate": "code.tests",
+    "spec": "Executor runs tests/test_work014.py: bootstrap --seed works and is idempotent; sign --root uses <root>/core3.key; put honors --json consistently (documented behavior asserted); measure --records aggregates a file identically to per-pair calls; export/import round-trips with verify ok:true and export contains no private key; integrator re-runs full discover.",
+    "threshold": null
+  },
+  "needs": {
+    "description": "CLI/bootstrap surface capability. Observed live via get 'bootstrap seed entries index handoff regenerate trusted' -> top 1.6.1 (text 0.6069). Reuse bootstrap() seed_file param verbatim; do not duplicate seed resolution.",
+    "hints_address": "1.6.1",
+    "hints_tags": [
+      "1.2.1"
+    ],
+    "query": "bootstrap seed entries index handoff regenerate trusted"
+  },
+  "deliverables": [
+    {
+      "action": "update",
+      "path": "core3/cli.py",
+      "description": "bootstrap: add --seed PATH -> bootstrap(seed_file=...); cmd_sign: add --root handling, default key <root>/core3.key (keep --key-file override); cmd_put/cmd_sign: make --json behavior consistent and help text truthful; measure: add --records FILE batch mode; add export/import subcommands (export = registry snapshot+index+key fingerprint only; import = verify-then-install, refuses invalid archives without touching target). Canonical JSON stdout, exit codes 0/1/2 preserved."
+    },
+    {
+      "action": "update",
+      "path": "core3/bootstrap.py",
+      "description": "Only if needed for --seed index-meta consistency: ensure write_index/generate_index seed_file param matches the seed actually bootstrapped (bootstrap.py:486-490 already threads seed_path; fix any cwd/import-time DEFAULT_SEED_PATH surprise and document resolution order (flag > cwd examples/seed > package data/seed)). Minimal."
+    },
+    {
+      "action": "create",
+      "path": "tests/test_work014.py",
+      "description": "Executor tests for every R clause; CLI tests may use in-process main() calls (prefer) or subprocess with .scratch roots; never touch live registry."
+    }
+  ],
+  "ownership": {
+    "write": [
+      "core3/cli.py",
+      "core3/bootstrap.py",
+      "tests/test_work014.py"
+    ],
+    "read_only": [
+      "core3/registry.py",
+      "core3/canonical.py",
+      "CORE3_INDEX.md",
+      "README.md"
+    ]
+  },
+  "verify": {
+    "commands": [
+      "python -m unittest tests.test_work014 -v",
+      "python -m unittest discover -s tests -v",
+      "python -m core3 verify --json",
+      "python -m core3 bootstrap --help"
+    ],
+    "evidence": "test_log Ran/OK; bootstrap --help shows --seed; export/import round-trip observed values; verify ok:true unchanged live sha"
+  },
+  "recording": {
+    "outcome_address": "7.4.4",
+    "record_outcome": true,
+    "title": "WORK014 outcome: CLI --seed/--root/batch-measure/export-import closure (F-07,F-16; U-07)"
+  },
+  "constraints": [
+    "stdlib-only, no network, .scratch plain dirs (tempfile broken), minimal diff, preserve public APIs",
+    "Export must never include the private key by default; import must verify before touching target; exit codes 0/1/2 and canonical-JSON stdout preserved"
+  ],
+  "depends_on": [],
+  "fallback": "JIT retrieval if get() thin; escalate only on gate failure/blocked write/conflict",
+  "budget": {
+    "U_max_tokens": 10000,
+    "live_ctx_max_tokens": 60000,
+    "output_max_tokens": 200000,
+    "retry_cap": 2,
+    "total_max_tokens": 2000000
+  },
+  "status": "done"
+}

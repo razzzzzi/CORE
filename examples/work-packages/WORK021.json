@@ -1,0 +1,101 @@
+{
+  "id": "WORK021",
+  "title": "Batch integration, observability audit log and knowledge indexing prep",
+  "R": "The WORK011-WORK020 batch closes as one verified whole: every gate re-runs green by the integrator, CLI seams from WORK014/WORK019 are exercised end-to-end, an opt-in structured audit log records write/verify/train/index events without changing registry hashes, knowledge-file content indexing is assessed and either shipped behind caps/allowlist or filed as a scoped follow-up with evidence, outcomes 7.4.1-7.4.11 are signed+put, stale pins re-pinned once, index regenerated once, result envelopes written and packages archived under work/ (audit U-16 observability + U-19 knowledge indexing: status local = open for both - no audit-log emission in store/registry/cli beyond actor strings (store.py:158), knowledge pinned by hash but never content-searched (bootstrap _knowledge_digest hashes only)). No F-id: integration + U-16/U-19 only.",
+  "kind": "meta",
+  "core3_primary": "7.1.1",
+  "core3_tags": [
+    "1.6.1",
+    "1.2.1"
+  ],
+  "acceptance": {
+    "command": "python -m unittest discover -s tests -v",
+    "gate": "custom",
+    "spec": "Integrator batch gate: full discover exits 0, verify ok:true, outcomes 7.4.1-7.4.11 present+signed, index sha/count matches stats, every WORK011..021.result.json exists, audit-log records emitted for write/verify/train/index with registry hash unchanged, U-19 either shipped+tested or deferred-with-evidence in result notes. Claim != verdict.",
+    "threshold": null
+  },
+  "needs": {
+    "description": "Batch integration + observability capability. Observed live via get 'CLI surface unittest acceptance gate discover tests batch outcomes index' -> top 7.3.10 (text 0.5757). This block IS the WORKFLOW steps 6-8 integrator role; run last, alone.",
+    "hints_address": "7.1.1",
+    "hints_tags": [
+      "1.5.1",
+      "1.6.1"
+    ],
+    "query": "CLI surface unittest acceptance gate discover tests batch outcomes index"
+  },
+  "deliverables": [
+    {
+      "action": "update",
+      "path": "core3/registry.py",
+      "description": "Opt-in JSON-lines audit log (off by default): write/verify/train/index events with actor/address/version/snapshot/result + counters (puts, conflicts, signature failures, retrieval hits); local stdlib only; logging never alters registry snapshot hash (assert in tests)."
+    },
+    {
+      "action": "update",
+      "path": "core3/retrieval.py",
+      "description": "Knowledge-content indexing EITHER shipped (extract text/plain+md+py from pinned refs at bootstrap/index time, size-capped, content-hash pinned, lower-weight term index in entry_document) OR explicit no-ship note in result citing leak/size evidence - executor chooses one and tests it; silent omission = FAIL."
+    },
+    {
+      "action": "update",
+      "path": "VERIFICATION.md",
+      "description": "Append WORK011-021 batch-integration section: commands re-run, suite counts, registry/index shas before/after, outcome entries, per-block integrator verdicts, U-19 decision evidence. Append-only."
+    },
+    {
+      "action": "create",
+      "path": "tests/test_work021.py",
+      "description": "Integrator tests: audit-log emission shape + hash-invariance, knowledge-index retrieval fixture (or deferral-evidence assertions), batch outcome presence checks."
+    }
+  ],
+  "ownership": {
+    "write": [
+      "core3/registry.py",
+      "core3/retrieval.py",
+      "VERIFICATION.md",
+      "tests/test_work021.py"
+    ],
+    "read_only": [
+      "core3/store.py",
+      "core3/canonical.py",
+      "core3/workpackage.py",
+      "WORKFLOW.json"
+    ]
+  },
+  "verify": {
+    "commands": [
+      "python -m unittest discover -s tests -v",
+      "python -m core3 verify --json",
+      "python -m core3 stats --json"
+    ],
+    "evidence": "test_log Ran/OK exit 0; verify ok:true; outcomes 7.4.1-7.4.11 after recording; audit-log record counts; index regenerated ONCE"
+  },
+  "recording": {
+    "outcome_address": "7.4.11",
+    "record_outcome": true,
+    "title": "WORK021 outcome: WORK011-020 batch integration + observability audit log (U-16,U-19)"
+  },
+  "constraints": [
+    "stdlib-only, no network, .scratch plain dirs (tempfile broken), minimal diff, preserve public APIs",
+    "Integrator-owned at batch end: result files (WORK011..021.result.json) + package status updates are integrator duties per WORKFLOW step 8 (not executor-parallel deliverables listed here) - executor of THIS block is the integrator; registry writes ONLY via sign+put with live core3.key; re-pin patch+1 from CURRENT live version (check show first)",
+    "Audit log must document redaction (titles may be sensitive); never log secrets/keys"
+  ],
+  "depends_on": [
+    "WORK011",
+    "WORK012",
+    "WORK013",
+    "WORK014",
+    "WORK015",
+    "WORK016",
+    "WORK017",
+    "WORK018",
+    "WORK019",
+    "WORK020"
+  ],
+  "fallback": "JIT retrieval if get() thin; escalate only on gate failure/blocked write/conflict",
+  "budget": {
+    "U_max_tokens": 10000,
+    "live_ctx_max_tokens": 60000,
+    "output_max_tokens": 200000,
+    "retry_cap": 2,
+    "total_max_tokens": 2000000
+  },
+  "status": "done"
+}

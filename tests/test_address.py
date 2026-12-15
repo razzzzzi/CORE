@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.address import Address, address_sort_key, domain_name, normalize_tags, parse_address
 from core3.canonical import canonical_bytes, canonical_json, hash_obj, sha256_hex
@@ -36,9 +37,11 @@ class AddressTests(unittest.TestCase):
             Address(0, 1, 1)
 
     def test_normalize_tags_sorted_unique(self):
+        # WORK013/F-08: tags sort numerically (address_sort_key), so 1.2.3
+        # precedes 1.10.1 -- not lexicographic order.
         self.assertEqual(
             normalize_tags(["1.10.1", "1.2.3", "1.10.1", Address(1, 2, 3)]),
-            ["1.10.1", "1.2.3"],
+            ["1.2.3", "1.10.1"],
         )
         self.assertEqual(normalize_tags(None), [])
         self.assertEqual(normalize_tags("3.3.3"), ["3.3.3"])

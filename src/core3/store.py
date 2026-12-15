@@ -15,23 +15,208 @@ is detected on the next read.
 
 Snapshots are written atomically (temp file plus :func:`os.replace`), contain
 exactly the canonical bytes with no trailing newline, and are sorted by address.
+
+WORK016 (F-05/F-23, U-04/U-14): tombstones, segments, compaction, and
+incremental snapshots.  ``delete`` events (``entry=None``, ``version`` = the
+deleted entry's version) are tombstones: replay pops the address, so the live
+view loses the entry while the append-only chain stays valid; a later
+``put`` at a strictly greater version resurrects it.  ``checkpoint`` events
+(``address="0.0.0"``, ``version="0.0.0"``, ``entry=None``) close a log
+segment.  The optional ``registry/log-manifest.json`` (schema
+``core3.logmanifest/1``) is a *derived* index of those segments::
+
+    {"schema": "core3.logmanifest/1", "events": N, "head": <hash>,
+     "segments": [{"index", "first_seq", "last_seq", "events", "head",
+                   "prev_head", "checkpoint_hash", "merkle_root"}]}
+
+A segment is a maximal run of events ending at a ``checkpoint`` event (the
+trailing run after the last checkpoint is an open segment); ``merkle_root``
+is the pairwise SHA-256 tree over the segment's event hashes (a lone leaf
+promotes unchanged; the empty root is :data:`GENESIS_PREV`).  Absence of the
+manifest means one implicit open segment, so pre-WORK016 logs (``put`` /
+``sign`` only) open unchanged; the manifest is refreshed by compaction and
+:meth:`RegistryStore.write_manifest`, is advisory (a stale manifest never
+fails verification -- it is rewritten, never trusted), and its schema is
+versioned separately from :data:`SCHEMA`.
+
+Snapshots are incremental: ``registry.json`` may carry a ``seq`` key naming
+how many log events it incorporates (absent on legacy snapshots, which are
+treated as incorporating the whole log and are never rewritten by a flush).
+``put`` appends the event and defers the full rewrite; the effective snapshot
+is the checkpoint file plus the applied tail, and
+:meth:`RegistryStore.flush_snapshot` rewrites the full snapshot (under the
+writer lock, replaying the checksum-verified log) before the snapshot hash
+is reported.  Compaction rewrites the log to ``[checkpoint anchor] + live
+events`` renumbered from seq 1: the anchor's ``prev`` is the genesis hash
+(the genesis-prev trick -- pruning interior events makes the old head
+unreachable as a chain value, so it is *carried* in the anchor's
+``compacted_head`` field instead), the candidate is verified in full before
+the old log is archived to ``events.pre-compact.<n>.jsonl`` and the candidate
+``os.replace``d into place, and the snapshot is rewritten as the new
+checkpoint.  Old binaries cannot open logs containing ``delete`` /
+``checkpoint`` events (unknown ops) -- the additive-op cost, documented here.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import pathlib
 import tempfile
-from typing import Any
+import threading
+import time
+from typing import Any, Iterator
 
 from .address import address_sort_key, parse_address
 from .canonical import canonical_bytes, hash_obj, sha256_hex, strict_loads
-from .errors import IntegrityError, ValidationError
+from .errors import ConflictError, IntegrityError, ValidationError
 
 SCHEMA = "core3.registry/1"
+EVENT_SCHEMA = "core3.events/1"
+LOG_MANIFEST_SCHEMA = "core3.logmanifest/1"
 GENESIS_PREV = "0" * 64
-EVENT_OPS = ("put", "sign")
+EVENT_OPS = ("put", "sign", "delete", "checkpoint")
 EVENT_KEYS = ("seq", "op", "at", "actor", "address", "version", "entry", "prev", "hash")
+CHECKPOINT_ADDRESS = "0.0.0"
+CHECKPOINT_VERSION = "0.0.0"
+
+# -- WORK019/F-22+U-06 schema ladder (registry snapshot) --------------------- #
+#: Documented version ladder for the ``registry.json`` snapshot document.
+#: v1 = ``{"schema", "entries"}`` (+ optional ``seq`` incremental key);
+#: v2 = same keys with the ``core3.registry/2`` stamp.  The stamp is the only
+#: difference -- entries are byte-identical between versions, so every
+#: entry ``content_hash`` (which covers the stable payload only, never the
+#: snapshot schema) is identical across a v1<->v2 round-trip.  Reads are
+#: tolerant: v1 and v2 snapshots both open (see ``read_snapshot`` +
+#: ``_READABLE_SCHEMAS``); writes keep emitting the pinned v1 ``SCHEMA``
+#: string until a deliberate ``migrate_registry(..., apply=True)`` stamps v2.
+#: ``SCHEMA_V1``/``SCHEMA_V2``/``SCHEMA_LADDER`` name the ladder explicitly.
+SCHEMA_V1 = "core3.registry/1"
+SCHEMA_V2 = "core3.registry/2"
+SCHEMA_LADDER = (SCHEMA_V1, SCHEMA_V2)
+_READABLE_SCHEMAS = SCHEMA_LADDER
+
+#: WORK019: ``migrate_registry`` report schema (see ``core3.migrate``).
+MIGRATE_REPORT_SCHEMA = "core3.migrate-report/1"
+
+#: WORK016/F-05: op-shaped extra fields an event may carry; only "checkpoint"
+#: uses one ("compacted_head").  ``_verify_events`` tolerates these keys on
+#: any event so old logs (which carry none) verify unchanged, while every
+#: other key stays strict (an unexpected key breaks the hash anyway).
+EVENT_EXTRA_KEYS = ("compacted_head",)
+
+#: WORK016/U-14: generous bound on lines ``chain_head`` scans when the head
+#: hash is not already known from the tail cache or the manifest.
+_TAIL_SCAN_MAX = 512
+
+#: WORK016/U-14: the snapshot is rewritten in full at most once per this many
+#: deferred tail events (and always on flush / read), keeping sequential
+#: puts O(1) amortized instead of O(N) snapshots.
+SNAPSHOT_FLUSH_EVERY = 64
+
+# -- F-01 single-writer discipline (WORK011) -------------------------------- #
+# One RLock per resolved registry dir serializes writers in this process;
+# a cross-process flock (msvcrt on win32, fcntl elsewhere) serializes
+# writers across processes.  Both are held around the read-head/CAS/check
+# and the append+snapshot critical sections.  Lock acquisition is bounded
+# and failing loudly is preferred to a silent corrupt chain.
+
+_LOCK_TIMEOUT_SECONDS = 30.0
+_LOCK_POLL_SECONDS = 0.02
+_PROCESS_LOCKS: dict[str, threading.RLock] = {}
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCK_OWNED: dict[str, int] = {}
+
+
+def _lock_key(path: pathlib.Path) -> str:
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path.absolute())
+
+
+def _process_lock_for(key: str) -> threading.RLock:
+    with _PROCESS_LOCKS_GUARD:
+        lock = _PROCESS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PROCESS_LOCKS[key] = lock
+        return lock
+
+
+def _flock_exclusive(handle) -> None:  # type: ignore[no-untyped-def]
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+
+
+def _funlock(handle) -> None:  # type: ignore[no-untyped-def]
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except (OSError, ImportError):
+        pass
+
+
+def _fsync_dir(directory: pathlib.Path) -> None:
+    """Best-effort directory fsync (not available on win32; a no-op there)."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def atomic_write_bytes(path: pathlib.Path | str, data: bytes) -> None:
+    """Write ``data`` to ``path`` via temp file + flush/fsync + os.replace.
+
+    Shared by the store snapshot, ``NeedPredictor.save`` and
+    ``write_preconstruct`` so the crash-atomic pattern lives in exactly one
+    place.  The temp file sits in the target's directory (same filesystem,
+    so ``os.replace`` is atomic) and the directory is fsynced afterwards
+    where the platform allows it.  Raises :class:`IntegrityError` on OSError.
+    """
+    target = pathlib.Path(path)
+    directory = target.parent
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        descriptor, temp_name = tempfile.mkstemp(
+            dir=str(directory), prefix=f".{target.name}.", suffix=".tmp"
+        )
+    except OSError as exc:
+        raise IntegrityError(f"{target}: cannot create temporary file: {exc}") from exc
+    temp_path = pathlib.Path(temp_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, target)
+    except OSError as exc:
+        temp_path.unlink(missing_ok=True)
+        raise IntegrityError(f"{target}: cannot write file atomically: {exc}") from exc
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+    _fsync_dir(directory)
 
 
 class RegistryStore:
@@ -44,6 +229,21 @@ class RegistryStore:
     def __init__(self, root: pathlib.Path | str) -> None:
         """Bind the store to ``root`` (the registry directory is ``root/registry``)."""
         self._root = pathlib.Path(root)
+        self._lock_key = _lock_key(self.registry_dir)
+        self._process_lock = _process_lock_for(self._lock_key)
+        # WORK016/U-14: incremental tail state kept across appends on this
+        # one instance.  ``_tail`` maps address -> entry dict for the live
+        # set at ``_tail_seq`` events, ``_tail_head`` is that seq's hash;
+        # the tuple is only trusted under the writer lock together with an
+        # exact ``(path-size, path-mtime_ns, seq, head)`` fingerprint match
+        # on the log file (see ``_fingerprint``).  Any mismatch falls back
+        # to the full replay, so cross-process writers stay correct.
+        self._tail: dict[str, dict] | None = None
+        self._tail_seq: int = 0
+        self._tail_head: str = GENESIS_PREV
+        self._tail_fingerprint: tuple[int, int, int, str] | None = None
+        self._last_flush_seq: int | None = None
+        self._cache_ops: int = 0
 
     @property
     def root(self) -> pathlib.Path:
@@ -69,6 +269,273 @@ class RegistryStore:
     def snapshot_hash_path(self) -> pathlib.Path:
         """Return the path of the snapshot hash sidecar."""
         return self.registry_dir / "registry.json.sha256"
+
+    @property
+    def lock_path(self) -> pathlib.Path:
+        """Return the cross-process single-writer lock file path."""
+        return self.registry_dir / ".lock"
+
+    @property
+    def manifest_path(self) -> pathlib.Path:
+        """Return the versioned segment-manifest path (``log-manifest.json``)."""
+        return self.registry_dir / "log-manifest.json"
+
+    def _fingerprint(self) -> tuple[int, int, int, str]:
+        """Return ``(seq, size, mtime_ns, head)`` for the current log file.
+
+        ``seq``/``head`` come from the last non-blank line (scanned backwards
+        from the tail, bounded by :data:`_TAIL_SCAN_MAX` lines); ``size`` and
+        ``mtime_ns`` come from :func:`os.stat`.  An absent log is
+        ``(0, 0, 0, GENESIS_PREV)``.  This is the WORK016 pin key
+        ``(path, mtime, size)`` plus the chain anchor, used to decide
+        whether the cached tail may be trusted.
+        """
+        path = self.events_path
+        try:
+            stat = path.stat()
+        except OSError:
+            return (0, 0, 0, GENESIS_PREV)
+        size = stat.st_size
+        mtime_ns = int(stat.st_mtime_ns)
+        try:
+            handle = path.open("rb")
+        except OSError:
+            return (0, size, mtime_ns, GENESIS_PREV)
+        seq = 0
+        head = GENESIS_PREV
+        try:
+            # Only the last complete line matters: read the final chunk and
+            # take its last non-blank line (``start > 0`` may truncate the
+            # first line, never the last).  This keeps the fingerprint O(1)
+            # in log size instead of rescanning the whole file.
+            step = min(size, 262144)
+            handle.seek(size - step)
+            chunk = handle.read()
+            for raw_line in reversed(chunk.split(b"\n")):
+                if not raw_line.strip():
+                    continue
+                try:
+                    last = strict_loads(raw_line.decode("utf-8", errors="replace").strip())
+                except ValidationError:
+                    break
+                if isinstance(last, dict) and isinstance(last.get("seq"), int) and isinstance(last.get("hash"), str):
+                    seq = int(last["seq"])
+                    head = str(last["hash"])
+                break
+        except OSError:
+            pass
+        finally:
+            handle.close()
+        return (seq, size, mtime_ns, head)
+
+    def _seed_tail(self, events: list[dict]) -> None:
+        """Seed the cached tail from a verified event list (no re-read)."""
+        entries: dict[str, dict] = {}
+        for event in events:
+            address = str(event.get("address", ""))
+            entry = event.get("entry")
+            if entry is None:
+                entries.pop(address, None)
+            elif isinstance(entry, dict):
+                entries[address] = entry
+        self._tail = entries
+        self._tail_seq = len(events)
+        self._tail_head = events[-1]["hash"] if events else GENESIS_PREV
+        try:
+            self._tail_fingerprint = self._fingerprint()
+        except Exception:  # noqa: BLE001 - a failed stat just forces replay
+            self._tail_fingerprint = None
+
+    # -- snapshot bookkeeping (WORK016/U-14) ------------------------------ #
+
+    def _snapshot_seq(self) -> int | None:
+        """Return the ``seq`` a snapshot incorporates, or ``None`` when legacy.
+
+        ``None`` means the snapshot carries no ``seq`` key (pre-WORK016) and
+        is treated as incorporating the whole log; cached fingerprints key
+        on the file size/mtime of the snapshot plus its hash.
+        """
+        path = self.snapshot_path
+        if not path.exists():
+            return None
+        try:
+            data = strict_loads(path.read_bytes())
+        except (OSError, ValidationError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        seq = data.get("seq")
+        return int(seq) if isinstance(seq, int) and not isinstance(seq, bool) else None
+
+    def _snapshot_bytes(self, entries: list[dict], seq: int | None) -> tuple[bytes, str]:
+        """Return ``(raw, digest)`` for a snapshot payload at ``seq``.
+
+        ``seq=None`` writes the legacy (pre-WORK016) form with no ``seq``
+        key -- byte-identical to the historical snapshot bytes.
+        """
+        payload: dict[str, Any] = {"schema": SCHEMA, "entries": entries}
+        if seq is not None:
+            payload["seq"] = seq
+        raw = canonical_bytes(payload)
+        return raw, sha256_hex(raw)
+
+    # -- checkpoint / manifest (WORK016/U-04) ----------------------------- #
+
+    @staticmethod
+    def _merkle_root(hashes: list[str]) -> str:
+        """Pairwise SHA-256 tree over event hashes (lone leaf promotes)."""
+        if not hashes:
+            return GENESIS_PREV
+        level = list(hashes)
+        while len(level) > 1:
+            nxt: list[str] = []
+            for index in range(0, len(level), 2):
+                left = level[index]
+                right = level[index + 1] if index + 1 < len(level) else left
+                nxt.append(sha256_hex(bytes.fromhex(left) + bytes.fromhex(right)))
+            level = nxt
+        return level[0]
+
+    def segments(self, events: list[dict] | None = None) -> list[dict]:
+        """Return the segment descriptors for ``events`` (this log by default).
+
+        A segment is a maximal run ending at a ``checkpoint`` event; the
+        trailing run after the last checkpoint is an open segment (no
+        checkpoint hash).  Each descriptor carries ``index``, ``first_seq``,
+        ``last_seq``, ``events``, ``head``, ``prev_head``,
+        ``checkpoint_hash`` and ``merkle_root``.
+        """
+        if events is None:
+            events = self.read_events()
+        out: list[dict] = []
+        start = 0
+        prev_head = GENESIS_PREV
+        groups: list[tuple[int, int]] = []
+        for index, event in enumerate(events):
+            if event.get("op") == "checkpoint":
+                groups.append((start, index))
+                start = index + 1
+        if start < len(events):
+            groups.append((start, len(events) - 1))
+        for seg_index, (lo, hi) in enumerate(groups):
+            chunk = events[lo:hi + 1]
+            last = chunk[-1]
+            hashes = [str(item.get("hash") or "") for item in chunk]
+            is_checkpoint = last.get("op") == "checkpoint"
+            out.append(
+                {
+                    "index": seg_index,
+                    "first_seq": int(chunk[0].get("seq") or lo + 1),
+                    "last_seq": int(last.get("seq") or hi + 1),
+                    "events": len(chunk),
+                    "head": str(last.get("hash") or ""),
+                    "prev_head": prev_head,
+                    "checkpoint_hash": str(last.get("hash") or "") if is_checkpoint else None,
+                    "merkle_root": self._merkle_root(hashes),
+                }
+            )
+            prev_head = str(last.get("hash") or prev_head)
+        return out
+
+    def read_manifest(self) -> dict | None:
+        """Read the segment manifest, or ``None`` when absent/unreadable.
+
+        The manifest is a derived cache: a missing, unreadable, or stale
+        manifest is never an error (see :meth:`write_manifest`).
+        """
+        path = self.manifest_path
+        if not path.exists():
+            return None
+        try:
+            data = strict_loads(path.read_bytes())
+        except (OSError, ValidationError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def write_manifest(self, events: list[dict] | None = None) -> dict | None:
+        """Write (or refresh) the segment manifest; return it, or ``None``.
+
+        Best-effort by design: the manifest is advisory, so a write failure
+        never fails the caller -- verification always recomputes segments
+        from the log itself.  Runs under the writer lock.
+        """
+        if events is None:
+            events = self.read_events()
+        if not events and not self.events_path.exists():
+            return None
+        head = str(events[-1]["hash"]) if events else GENESIS_PREV
+        manifest = {
+            "schema": LOG_MANIFEST_SCHEMA,
+            "events": len(events),
+            "head": head,
+            "segments": self.segments(events),
+        }
+        try:
+            with self.locked():
+                self.registry_dir.mkdir(parents=True, exist_ok=True)
+                self._atomic_write(self.manifest_path, canonical_bytes(manifest) + b"\n")
+        except Exception:  # noqa: BLE001 - advisory cache, never load-bearing
+            return None
+        return manifest
+
+    # -- single-writer lock ------------------------------------------------- #
+
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[None]:
+        """Hold the single-writer lock for this store's registry directory.
+
+        Serializes concurrent writers in-process (per-path RLock shared by
+        every ``RegistryStore`` on the same resolved root) and across
+        processes (``msvcrt`` byte lock on win32, ``flock`` elsewhere).
+        Reentrant within one thread/process.  Raises :class:`ConflictError`
+        when the lock cannot be taken within the timeout.
+        """
+        self.registry_dir.mkdir(parents=True, exist_ok=True)
+        ident = threading.get_ident()
+        if _PROCESS_LOCK_OWNED.get(self._lock_key) == ident:
+            # Same thread already holds both locks: the RLock is reentrant,
+            # and re-taking the byte lock would deadlock on win32.
+            with self._process_lock:
+                yield
+            return
+        acquired = self._process_lock.acquire(timeout=_LOCK_TIMEOUT_SECONDS)
+        if not acquired:
+            raise ConflictError(
+                f"{self.registry_dir}: timed out acquiring the single-writer lock"
+            )
+        handle = None
+        try:
+            handle = self.lock_path.open("a+b")
+            handle.write(b"0")
+            handle.flush()
+            deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+            while True:
+                try:
+                    handle.seek(0)
+                    _flock_exclusive(handle)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise ConflictError(
+                            f"{self.registry_dir}: timed out acquiring the "
+                            "cross-process single-writer lock"
+                        )
+                    time.sleep(_LOCK_POLL_SECONDS)
+            try:
+                handle.write(str(os.getpid()).encode("ascii"))
+                handle.flush()
+            except OSError:
+                pass
+            _PROCESS_LOCK_OWNED[self._lock_key] = ident
+            try:
+                yield
+            finally:
+                _PROCESS_LOCK_OWNED.pop(self._lock_key, None)
+        finally:
+            if handle is not None:
+                _funlock(handle)
+                handle.close()
+            self._process_lock.release()
 
     # -- lifecycle -------------------------------------------------------- #
 
@@ -114,10 +581,15 @@ class RegistryStore:
     def verify_chain(self) -> bool:
         """Verify sequence numbers, ``prev`` links, and event hashes.
 
-        Returns ``True`` when the chain is intact and raises
-        :class:`IntegrityError` otherwise.
+        One pass over one read of the log (WORK016): the same event list is
+        hashed, linked, and -- when the caller goes on to :meth:`replay` --
+        applied, instead of the log being read once per check.  Unknown ops
+        raise :class:`IntegrityError`.
         """
-        self._verify_events(self.read_events())
+        events = self.read_events()
+        self._verify_events(events)
+        if self._tail is None or self._tail_seq != len(events):
+            self._seed_tail(events)
         return True
 
     def append(
@@ -126,14 +598,37 @@ class RegistryStore:
         op: str,
         address: str,
         version: str,
-        entry: dict,
+        entry: dict | None = None,
         actor: str,
         at: str,
+        expected_prev: str | None = None,
+        compacted_head: str | None = None,
     ) -> dict:
         """Append one event to the log and return the stored event mapping.
 
         The event is hashed over its canonical JSON without the ``hash`` key,
         and ``prev`` is the previous event's hash (genesis for the first event).
+        The append runs under the single-writer lock: the head is read after
+        acquiring it, so two live writers can never both chain onto the same
+        ``prev``.  When ``expected_prev`` is given (a CAS on the chain head
+        read before the lock was taken), a stale head aborts with
+        :class:`ConflictError` before anything is written; with ``None`` the
+        head is re-read under the lock and used directly.  The line is
+        flushed and fsynced before returning, so a crash leaves the old or
+        the new event, never a half line that reached the file.
+
+        WORK016: ``op="delete"`` writes a tombstone (``entry=None``;
+        ``version`` records the deleted entry's version) and
+        ``op="checkpoint"`` writes a segment-close anchor
+        (``address``/``version`` ``"0.0.0"``, ``entry=None``); the only
+        extra field either may carry is ``compacted_head`` on a checkpoint
+        anchor written by compaction.  Sequential appends on this instance
+        are O(1) amortized: the tail cache (live entries + seq + head) is
+        reused when the log fingerprint still matches, and only a mismatch
+        (or a cold cache) falls back to the full verified read.  The
+        snapshot is NOT rewritten here (WORK016/U-14 incremental
+        snapshots): the caller applies its in-memory tail and defers the
+        flush -- see :meth:`write_snapshot` / :meth:`flush_snapshot`.
         """
         if op not in EVENT_OPS:
             raise ValidationError(f"append: unknown op {op!r}; expected one of {', '.join(EVENT_OPS)}")
@@ -141,42 +636,130 @@ class RegistryStore:
             raise ValidationError("append: actor must be a non-empty string")
         if not isinstance(at, str) or not at.strip():
             raise ValidationError("append: at must be a non-empty timestamp string")
-        if not isinstance(entry, dict):
-            raise ValidationError("append: entry must be the full entry mapping")
-        try:
-            canonical_address = str(parse_address(address))
-        except ValidationError as exc:
-            raise ValidationError(f"append: {exc}") from exc
+        if op in ("put", "sign"):
+            if not isinstance(entry, dict):
+                raise ValidationError("append: entry must be the full entry mapping")
+        elif entry is not None:
+            raise ValidationError(f"append: op {op!r} must carry entry=None (tombstone/anchor)")
+        if op == "checkpoint":
+            # The sentinel address is not a parseable registry address.
+            if str(address) != CHECKPOINT_ADDRESS or version != CHECKPOINT_VERSION:
+                raise ValidationError(
+                    "append: checkpoint events must use address/version "
+                    f"{CHECKPOINT_ADDRESS!r}/{CHECKPOINT_VERSION!r}"
+                )
+            canonical_address = CHECKPOINT_ADDRESS
+        else:
+            try:
+                canonical_address = str(parse_address(address))
+            except ValidationError as exc:
+                raise ValidationError(f"append: {exc}") from exc
+        if compacted_head is not None and op != "checkpoint":
+            raise ValidationError("append: compacted_head is only valid on checkpoint events")
 
-        events = self.read_events()
-        self._verify_events(events)
-        previous = events[-1]["hash"] if events else GENESIS_PREV
-        event: dict[str, Any] = {
-            "seq": len(events) + 1,
-            "op": op,
-            "at": at,
-            "actor": actor,
-            "address": canonical_address,
-            "version": version,
-            "entry": entry,
-            "prev": previous,
-        }
-        event["hash"] = hash_obj(event)
-        line = canonical_bytes(event) + b"\n"
-        try:
-            self.registry_dir.mkdir(parents=True, exist_ok=True)
-            with self.events_path.open("ab") as handle:
-                handle.write(line)
-        except OSError as exc:
-            raise IntegrityError(f"{self.events_path}: cannot append event: {exc}") from exc
-        return event
+        with self.locked():
+            fingerprint = self._fingerprint()
+            cached = (
+                self._tail is not None
+                and self._tail_fingerprint == fingerprint
+            )
+            if cached:
+                self._cache_ops += 1
+                previous = self._tail_head
+                seq = self._tail_seq + 1
+            else:
+                events = self.read_events()
+                self._verify_events(events)
+                self._seed_tail(events)
+                previous = events[-1]["hash"] if events else GENESIS_PREV
+                seq = len(events) + 1
+            if expected_prev is not None and expected_prev != previous:
+                raise ConflictError(
+                    f"append: chain head changed since it was read "
+                    f"(expected {expected_prev!r}, found {previous!r}); "
+                    "reload and retry"
+                )
+            event: dict[str, Any] = {
+                "seq": seq,
+                "op": op,
+                "at": at,
+                "actor": actor,
+                "address": canonical_address,
+                "version": version,
+                "entry": entry,
+                "prev": previous,
+            }
+            if compacted_head is not None:
+                event["compacted_head"] = compacted_head
+            event["hash"] = hash_obj(event)
+            line = canonical_bytes(event) + b"\n"
+            try:
+                self.registry_dir.mkdir(parents=True, exist_ok=True)
+                with self.events_path.open("ab") as handle:
+                    handle.write(line)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except OSError as exc:
+                raise IntegrityError(f"{self.events_path}: cannot append event: {exc}") from exc
+            _fsync_dir(self.registry_dir)
+            # Extend the cached tail (O(1)) and refresh its fingerprint so
+            # the next sequential append on this instance stays cached.
+            assert self._tail is not None  # seeded above on either path
+            if entry is None:
+                self._tail.pop(canonical_address, None)
+            else:
+                self._tail[canonical_address] = entry
+            self._tail_seq = seq
+            self._tail_head = str(event["hash"])
+            try:
+                self._tail_fingerprint = self._fingerprint()
+            except Exception:  # noqa: BLE001 - forces the next append cold
+                self._tail_fingerprint = None
+            # WORK016/U-14: defer the full snapshot rewrite; the checkpoint
+            # plus this tail is the effective snapshot until the next flush
+            # (read, snapshot_hash, or the periodic bound below).
+            if (
+                self._last_flush_seq is None
+                or seq - self._last_flush_seq >= SNAPSHOT_FLUSH_EVERY
+            ):
+                try:
+                    self.flush_snapshot()
+                except Exception:  # noqa: BLE001 - tail stays applied on read
+                    pass
+            return event
 
     def replay(self) -> dict[str, dict]:
-        """Rebuild ``address -> entry`` from the event log, verifying the chain."""
+        """Rebuild ``address -> entry`` from the event log, verifying the chain.
+
+        One read, one hash pass (WORK016 single-pass verify): the events are
+        verified and applied from the same list.  ``delete`` tombstones pop
+        the address; ``checkpoint`` anchors carry no entry and are skipped.
+        When the snapshot file already incorporates a prefix of the log
+        (``seq`` key, WORK016/U-14), the replay starts from the cached tail
+        for that prefix instead of the empty map -- provided the cached
+        tail's fingerprint still matches the log exactly; otherwise the
+        full from-scratch replay runs.  Either way the result is the live
+        set of the whole log.
+        """
         events = self.read_events()
         self._verify_events(events)
+        # Effective-live-set fast path: cached tail at the snapshot seq plus
+        # the remaining events.  The seed is only trusted when the cached
+        # fingerprint matches the file exactly (same guard as append).
+        snap_seq = self._snapshot_seq()
         entries: dict[str, dict] = {}
-        for index, event in enumerate(events, start=1):
+        start = 0
+        if (
+            snap_seq is not None
+            and self._tail is not None
+            and self._tail_seq == snap_seq
+            and self._tail_fingerprint == self._fingerprint()
+        ):
+            entries = dict(self._tail)
+            start = snap_seq
+        for index, event in enumerate(events[start:], start=start + 1):
+            if event.get("op") == "checkpoint":
+                continue  # anchor carries no entry; address is the sentinel
             try:
                 address = str(parse_address(event["address"]))
             except ValidationError as exc:
@@ -198,6 +781,7 @@ class RegistryStore:
                     f"event address {address}"
                 )
             entries[address] = entry
+        self._seed_tail(events)
         return entries
 
     def _verify_events(self, events: list[dict]) -> None:
@@ -207,6 +791,11 @@ class RegistryStore:
             missing = [key for key in EVENT_KEYS if key not in event]
             if missing:
                 raise IntegrityError(f"event {index}: missing key(s): {', '.join(missing)}")
+            # ``entry`` is a required key whose value is None on
+            # delete/checkpoint events (tolerant backward: pre-WORK016 logs
+            # always carry it too).  Additive fields such as
+            # ``compacted_head`` sit inside the hashed body, so they need
+            # no allow-list here.
             if event["seq"] != index:
                 raise IntegrityError(
                     f"event {index}: seq {event['seq']!r} does not match its position {index}"
@@ -238,6 +827,14 @@ class RegistryStore:
         Verifies the sidecar hash, the schema string, and that entries are
         strictly sorted by address.  Raises :class:`IntegrityError` on any
         mismatch.
+
+        WORK016/U-14 incremental snapshots: the returned document is the
+        *effective* snapshot -- the checkpoint file's entries plus the log
+        events after its ``seq`` applied (a legacy snapshot without ``seq``
+        incorporates the whole log, so its entries are returned as-is).
+        The ``seq`` key is stripped from the returned mapping so callers
+        see exactly the pre-WORK016 shape (``schema``/``entries``), and the
+        sidecar check always runs against the checkpoint file's own bytes.
         """
         path = self.snapshot_path
         if not path.exists():
@@ -266,9 +863,11 @@ class RegistryStore:
             raise IntegrityError(f"{path}: snapshot is not valid UTF-8 JSON") from exc
         if not isinstance(data, dict):
             raise IntegrityError(f"{path}: snapshot is not a JSON object")
-        if data.get("schema") != SCHEMA:
+        if data.get("schema") not in _READABLE_SCHEMAS:
             raise IntegrityError(
-                f"{path}: schema {data.get('schema')!r} does not match {SCHEMA!r}"
+                f"{path}: schema {data.get('schema')!r} does not match "
+                f"any readable ladder schema {sorted(_READABLE_SCHEMAS)!r} "
+                "(SCHEMA_LADDER)"
             )
         entries = data.get("entries")
         if not isinstance(entries, list):
@@ -286,10 +885,45 @@ class RegistryStore:
                     f"{path}: entries are not strictly sorted by address at index {position}"
                 )
             previous_key = key
-        return data
+        seq = data.get("seq")
+        if seq is None:
+            return data
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            raise IntegrityError(f"{path}: snapshot 'seq' is not a non-negative integer")
+        # Incremental snapshot: the checkpoint entries must equal the log
+        # prefix through ``seq``; the effective live set is the full
+        # verified replay (replay() applies the tail from its seeded state
+        # or from scratch -- either way it is the whole log's live set).
+        effective = self.replay()
+        if self._tail_seq < seq:
+            raise IntegrityError(
+                f"{path}: snapshot seq {seq} is ahead of the event log "
+                f"({self._tail_seq} events); snapshot diverges from the log"
+            )
+        prefix = self._entries_through(seq)
+        recorded_map = {
+            str(parse_address(item["address"])): item for item in entries
+        }
+        if recorded_map != prefix:
+            raise IntegrityError(
+                f"{path}: snapshot entries diverge from the event log prefix"
+            )
+        out = {key: value for key, value in data.items() if key != "seq"}
+        out["entries"] = [
+            effective[address]
+            for address in sorted(effective, key=address_sort_key)
+        ]
+        return out
 
     def snapshot_hash(self) -> str:
-        """Return the SHA-256 hex of the current snapshot file, or ``""``."""
+        """Return the SHA-256 hex of the current snapshot file, or ``""``.
+
+        WORK016/U-14: reporting the hash first flushes any deferred
+        incremental tail (see :meth:`flush_snapshot`), so the hash always
+        names the effective snapshot's bytes.  A legacy snapshot (no
+        ``seq`` key) incorporates the whole log and is never rewritten here.
+        """
+        self.flush_snapshot()
         path = self.snapshot_path
         if not path.exists():
             return ""
@@ -299,11 +933,37 @@ class RegistryStore:
             raise IntegrityError(f"{path}: cannot read snapshot: {exc}") from exc
 
     def write_snapshot(self, entries: list[dict]) -> str:
-        """Write the canonical snapshot, its sidecar, and return the hash.
+        """Write the canonical snapshot checkpoint, its sidecar, and return
+        the hash of the bytes written.
 
-        Entries are sorted by address and duplicates are rejected.  Both files
-        are replaced atomically so a reader never sees a half-written snapshot.
+        WORK016/U-14: the checkpoint is stamped with the current log ``seq``
+        (``{"schema", "entries", "seq"}``); events appended afterwards are
+        the incremental tail, applied by :meth:`read_snapshot` /
+        :meth:`flush_snapshot`, not rewritten per put.  Entries are sorted
+        by address and duplicates are rejected.  Both files are replaced
+        atomically so a reader never sees a half-written snapshot.
         """
+        prepared = self._prepare_entries(entries)
+        ordered = [item for _, item in prepared]
+        # Stamp the checkpoint seq only when these entries are exactly the
+        # log's live set (a true checkpoint).  Arbitrary entry sets keep
+        # the legacy seq-less form, preserving pre-WORK016 semantics for
+        # direct store callers (read back verbatim, never rewritten).
+        live = self._live_set_cached()
+        if live is not None and {str(item.get("address")): item for item in ordered} == live:
+            seq: int | None = self._tail_seq if self._tail is not None else self._fingerprint()[0]
+        else:
+            seq = None
+        raw, digest = self._snapshot_bytes(ordered, seq)
+        with self.locked():
+            self.registry_dir.mkdir(parents=True, exist_ok=True)
+            self._atomic_write(self.snapshot_path, raw)
+            self._atomic_write(self.snapshot_hash_path, digest.encode("ascii"))
+        self._last_flush_seq = seq if seq is not None else self._fingerprint()[0]
+        return digest
+
+    def _prepare_entries(self, entries: list[dict]) -> list[tuple[tuple[int, int, int], dict]]:
+        """Sort snapshot entries by address, rejecting duplicates."""
         prepared: list[tuple[tuple[int, int, int], dict]] = []
         seen: set[tuple[int, int, int]] = set()
         for position, item in enumerate(entries):
@@ -324,40 +984,368 @@ class RegistryStore:
             seen.add(key)
             prepared.append((key, item))
         prepared.sort(key=lambda pair: pair[0])
+        return prepared
 
-        payload = {"schema": SCHEMA, "entries": [item for _, item in prepared]}
-        raw = canonical_bytes(payload)
-        digest = sha256_hex(raw)
-        self.registry_dir.mkdir(parents=True, exist_ok=True)
-        self._atomic_write(self.snapshot_path, raw)
-        self._atomic_write(self.snapshot_hash_path, digest.encode("ascii"))
+    def flush_snapshot(self) -> str:
+        """Rewrite the snapshot checkpoint to incorporate the whole log.
+
+        No-op (returning the current hash) when the checkpoint already
+        covers the log, when no log exists, or when the snapshot is legacy
+        (no ``seq`` key -- it already incorporates everything and keeps its
+        pre-WORK016 bytes).  Otherwise, under the writer lock, the log is
+        replayed (checksum-verified) and the effective entries are written
+        as the new checkpoint at the log's current seq.  Returns the hash
+        of the snapshot bytes afterwards.
+
+        A broken log does not raise here: the checkpoint file's hash is
+        returned (pre-WORK016 ``snapshot_hash`` behaviour) and the failure
+        surfaces on the next verifying read instead.
+        """
+        if not self.snapshot_path.exists() or not self.events_path.exists():
+            return self._snapshot_file_hash()
+        seq = self._snapshot_seq()
+        if seq is None:
+            return self._snapshot_file_hash()
+        try:
+            if self._tail is None:
+                events = self.read_events()
+                self._verify_events(events)
+                self._seed_tail(events)
+            if self._tail_seq <= seq:
+                return self._snapshot_file_hash()
+            with self.locked():
+                self.registry_dir.mkdir(parents=True, exist_ok=True)
+                entries = self.replay()
+                ordered = self._prepare_entries(list(entries.values()))
+                raw, digest = self._snapshot_bytes([item for _, item in ordered], self._tail_seq)
+                self._atomic_write(self.snapshot_path, raw)
+                self._atomic_write(self.snapshot_hash_path, digest.encode("ascii"))
+                self._last_flush_seq = self._tail_seq
+        except IntegrityError:
+            # A broken log defers failure to the verifying reads
+            # (read_snapshot/replay/verify_chain still raise); reporting
+            # the checkpoint file's hash matches pre-WORK016 behaviour
+            # and lets callers (e.g. CLI import) reach their own cleanup.
+            return self._snapshot_file_hash()
         return digest
+
+    def _snapshot_file_hash(self) -> str:
+        """SHA-256 hex of the checkpoint file's bytes, or ``""`` when absent."""
+        path = self.snapshot_path
+        if not path.exists():
+            return ""
+        try:
+            return sha256_hex(path.read_bytes())
+        except OSError as exc:
+            raise IntegrityError(f"{path}: cannot read snapshot: {exc}") from exc
+
+    def _entries_through(self, seq: int) -> dict[str, dict]:
+        """Live set of the first ``seq`` events (verified read)."""
+        events = self.read_events()
+        self._verify_events(events)
+        entries: dict[str, dict] = {}
+        for event in events[:seq]:
+            entry = event.get("entry")
+            address = str(event.get("address", ""))
+            if entry is None:
+                entries.pop(address, None)
+            elif isinstance(entry, dict):
+                entries[address] = entry
+        self._seed_tail(events)
+        return entries
+
+    def _live_set_cached(self) -> dict[str, dict] | None:
+        """Live set from the tail cache when its fingerprint matches.
+
+        Falls back to a verified ``replay()`` on a cold cache (which also
+        seeds the tail); ``write_snapshot`` is a rare path (init / compact /
+        direct store calls), so the read is acceptable there.
+        """
+        if self._tail is not None:
+            try:
+                if self._tail_fingerprint == self._fingerprint():
+                    return dict(self._tail)
+            except Exception:  # noqa: BLE001 - fall through to replay
+                pass
+        try:
+            return self.replay()
+        except Exception:  # noqa: BLE001 - caller falls back to legacy form
+            return None
 
     # -- internals -------------------------------------------------------- #
 
     @staticmethod
     def _atomic_write(path: pathlib.Path, data: bytes) -> None:
         """Write ``data`` to ``path`` through a temporary file plus ``os.replace``."""
-        directory = path.parent
+        atomic_write_bytes(path, data)
+
+    def chain_head(self) -> str:
+        """Return the current chain head hash (genesis when the log is empty).
+
+        WORK016: reuses the cached tail when its fingerprint still matches
+        the log file exactly; otherwise falls back to the last event of a
+        full read (the cache is re-seeded by that read).
+        """
+        if self._tail is not None and self._tail_fingerprint == self._fingerprint():
+            return self._tail_head
+        events = self.read_events()
+        self._seed_tail(events)
+        return events[-1]["hash"] if events else GENESIS_PREV
+
+    # -- compaction (WORK016/U-04) ---------------------------------------- #
+
+    def compact(
+        self,
+        *,
+        actor: str = "local_head",
+        at: str | None = None,
+    ) -> dict:
+        """Compact the log to ``[checkpoint anchor] + live puts``; return a report.
+
+        ``at`` defaults to the last event's ``at`` (falling back to a fixed
+        genesis stamp on an empty log) so compaction is deterministic for a
+        given log.  Steps, all under the writer lock:
+
+        1. read + verify the current log, replay to the live set;
+        2. build the candidate: one ``checkpoint`` anchor
+           (``address``/``version`` ``"0.0.0"``, ``entry=None``,
+           ``prev=GENESIS_PREV``, ``compacted_head`` = the old head hash --
+           the genesis-prev trick, since pruning interior events makes the
+           old head unreachable as a chain value, so it is carried in the
+           anchor instead) followed by one ``put`` per live entry (sorted
+           by address) renumbered from seq 1 and re-chained;
+        3. verify the candidate in full (chain + replay == live set)
+           *before touching anything* -- a failed compaction leaves the
+           registry untouched;
+        4. archive the old log to ``events.pre-compact.<n>.jsonl`` (``n``
+           = smallest free index), ``os.replace`` the candidate into
+           ``events.jsonl``, rewrite the snapshot checkpoint
+           (``{"schema", "entries", "seq"}`` at the new length) and the
+           segment manifest, and refresh the tail cache.
+
+        Idempotent: compacting an already-minimal log reproduces
+        byte-identical events (no archive growth beyond the pre-compact
+        copy each run records).  Returns ``{events_before, events_after,
+        bytes_before, bytes_after, live, archive, compacted_head}``.
+        """
+        if not isinstance(actor, str) or not actor.strip():
+            raise ValidationError("compact: actor must be a non-empty string")
+        with self.locked():
+            events = self.read_events()
+            self._verify_events(events)
+            old_head = events[-1]["hash"] if events else GENESIS_PREV
+            if not events:
+                return {
+                    "events_before": 0,
+                    "events_after": 0,
+                    "bytes_before": 0,
+                    "bytes_after": 0,
+                    "live": 0,
+                    "archive": None,
+                    "compacted_head": GENESIS_PREV,
+                }
+            stamp = at or str(events[-1].get("at") or "1970-01-01T00:00:00Z")
+            # Idempotence: an already-compacted log's anchor carries the
+            # original head; carry it forward so re-compaction reproduces
+            # byte-identical events instead of chaining the new head.
+            carried_head: str | None = None
+            if events and events[0].get("op") == "checkpoint" and events[0].get("compacted_head"):
+                carried_head = str(events[0]["compacted_head"])
+            live: dict[str, dict] = {}
+            for event in events:
+                entry = event.get("entry")
+                address = str(event.get("address", ""))
+                if entry is None:
+                    live.pop(address, None)
+                elif isinstance(entry, dict):
+                    live[address] = entry
+            candidate: list[dict] = []
+            previous = GENESIS_PREV
+            anchor: dict[str, Any] = {
+                "seq": 1,
+                "op": "checkpoint",
+                "at": stamp,
+                "actor": actor,
+                "address": CHECKPOINT_ADDRESS,
+                "version": CHECKPOINT_VERSION,
+                "entry": None,
+                "prev": GENESIS_PREV,
+                "compacted_head": carried_head or old_head,
+            }
+            anchor["hash"] = hash_obj(anchor)
+            candidate.append(anchor)
+            previous = str(anchor["hash"])
+            for position, address in enumerate(sorted(live, key=address_sort_key), start=2):
+                entry = live[address]
+                event = {
+                    "seq": position,
+                    "op": "put",
+                    "at": stamp,
+                    "actor": actor,
+                    "address": address,
+                    "version": str(entry.get("version") or CHECKPOINT_VERSION),
+                    "entry": entry,
+                    "prev": previous,
+                }
+                event["hash"] = hash_obj(event)
+                candidate.append(event)
+                previous = str(event["hash"])
+            # Verify the candidate in full before touching anything.
+            self._verify_events(candidate)
+            check: dict[str, dict] = {}
+            for event in candidate:
+                entry = event.get("entry")
+                if entry is None:
+                    continue
+                check[str(event["address"])] = entry
+            if check != live:
+                raise IntegrityError("compact: candidate replay diverges from the live set; registry untouched")
+            lines = b"".join(canonical_bytes(event) + b"\n" for event in candidate)
+            bytes_before = self.events_path.stat().st_size if self.events_path.exists() else 0
+            # Archive the old log (smallest free index), then swap in place.
+            n = 0
+            while (self.registry_dir / f"events.pre-compact.{n}.jsonl").exists():
+                n += 1
+            archive = self.registry_dir / f"events.pre-compact.{n}.jsonl"
+            try:
+                if self.events_path.exists():
+                    self.events_path.replace(archive)
+                write_tmp = self.registry_dir / ".events.compact.tmp"
+                with write_tmp.open("wb") as handle:
+                    handle.write(lines)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(write_tmp, self.events_path)
+                _fsync_dir(self.registry_dir)
+            except OSError as exc:
+                raise IntegrityError(f"{self.events_path}: cannot compact event log: {exc}") from exc
+            self._tail = None
+            self._tail_seq = 0
+            self._tail_head = GENESIS_PREV
+            self._tail_fingerprint = None
+            self._seed_tail(candidate)
+            self.write_snapshot([live[a] for a in sorted(live, key=address_sort_key)])
+            self.write_manifest(candidate)
+            return {
+                "events_before": len(events),
+                "events_after": len(candidate),
+                "bytes_before": bytes_before,
+                "bytes_after": len(lines),
+                "live": len(live),
+                "archive": str(archive),
+                "compacted_head": old_head,
+            }
+
+    # -- schema migration (WORK019/F-22+U-06) ------------------------------- #
+
+    def detected_snapshot_schema(self) -> str | None:
+        """Return the snapshot's stamped schema, or None when absent/unreadable."""
+        if not self.snapshot_path.exists():
+            return None
         try:
-            descriptor, temp_name = tempfile.mkstemp(
-                dir=str(directory), prefix=f".{path.name}.", suffix=".tmp"
+            data = strict_loads(self.snapshot_path.read_bytes())
+        except (OSError, ValidationError):
+            return None
+        if isinstance(data, dict) and isinstance(data.get("schema"), str):
+            return data["schema"]
+        return None
+
+    def migrate(self, *, to_version: str | None = None, dry_run: bool = True) -> dict:
+        """Migrate the snapshot schema stamp along ``SCHEMA_LADDER``.
+
+        The only transformation is the ``schema`` stamp (entries bytes are
+        identical between v1 and v2), so ``content_hash`` values round-trip
+        exactly.  ``to_version`` defaults to the ladder head
+        (:data:`SCHEMA_V2`).  ``dry_run=True`` (the default) writes nothing
+        and only reports the steps that *would* run.  With ``dry_run=False``
+        the migration is verified before anything is written and applied
+        under the writer lock: the new snapshot bytes are built, the event
+        chain re-verified, the sidecar recomputed -- any failure there
+        leaves the live files untouched (the write is a single atomic
+        replace of snapshot + sidecar, never an in-place edit).
+
+        Returns a ``core3.migrate-report/1`` mapping (see
+        :func:`core3.migrate.migrate_registry`).
+        """
+        target = to_version or SCHEMA_V2
+        if target not in SCHEMA_LADDER:
+            raise ValidationError(
+                f"migrate: unknown target schema {target!r}; ladder is {sorted(SCHEMA_LADDER)!r}"
             )
-        except OSError as exc:
-            raise IntegrityError(f"{path}: cannot create temporary file: {exc}") from exc
-        temp_path = pathlib.Path(temp_name)
-        try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp_path, path)
-        except OSError as exc:
-            temp_path.unlink(missing_ok=True)
-            raise IntegrityError(f"{path}: cannot write file atomically: {exc}") from exc
-        except BaseException:
-            temp_path.unlink(missing_ok=True)
-            raise
+        current = self.detected_snapshot_schema()
+        if current is None:
+            raise IntegrityError(f"{self.snapshot_path}: snapshot absent or unreadable; nothing to migrate")
+        if current not in _READABLE_SCHEMAS:
+            raise IntegrityError(
+                f"{self.snapshot_path}: schema {current!r} is not on the ladder {sorted(SCHEMA_LADDER)!r}"
+            )
+        steps = _registry_migration_steps(current, target)
+        report: dict[str, Any] = {
+            "schema": MIGRATE_REPORT_SCHEMA,
+            "component": "registry",
+            "from_version": current,
+            "to_version": target,
+            "dry_run": bool(dry_run),
+            "steps": steps,
+            "changed": False,
+        }
+        if current == target:
+            report["steps"] = [f"already at {target}; no-op"]
+            return report
+        if dry_run:
+            report["changed"] = True
+            return report
+        # Apply: build candidate bytes, verify chain + snapshot shape in
+        # memory, then swap snapshot+sidecar atomically under the lock.
+        # Any failure before the atomic writes leaves files untouched.
+        with self.locked():
+            payload = strict_loads(self.snapshot_path.read_bytes())
+            if not isinstance(payload, dict):
+                raise IntegrityError(f"{self.snapshot_path}: snapshot is not a JSON object; registry untouched")
+            entries = payload.get("entries")
+            if not isinstance(entries, list):
+                raise IntegrityError(f"{self.snapshot_path}: snapshot 'entries' is not a list; registry untouched")
+            candidate: dict[str, Any] = {"schema": target, "entries": entries}
+            if "seq" in payload:
+                candidate["seq"] = payload["seq"]
+            raw = canonical_bytes(candidate)
+            digest = sha256_hex(raw)
+            # Verify the chain before touching live files (untouched-on-failure).
+            self._verify_events(self.read_events())
+            self.registry_dir.mkdir(parents=True, exist_ok=True)
+            self._atomic_write(self.snapshot_path, raw)
+            self._atomic_write(self.snapshot_hash_path, digest.encode("ascii"))
+            report["changed"] = True
+            return report
 
 
-__all__ = ["GENESIS_PREV", "SCHEMA", "RegistryStore"]
+def _registry_migration_steps(from_schema: str, to_schema: str) -> list[str]:
+    """Deterministic human-readable steps for a registry stamp migration."""
+    if from_schema == to_schema:
+        return [f"already at {to_schema}; no-op"]
+    if SCHEMA_LADDER.index(to_schema) > SCHEMA_LADDER.index(from_schema):
+        return [
+            f"read snapshot stamped {from_schema!r} (tolerant read-back)",
+            f"rewrite schema stamp {from_schema!r} -> {to_schema!r} (entries bytes unchanged; content_hash pins preserved)",
+            "recompute snapshot sidecar sha256 and verify event chain before swap",
+        ]
+    return [
+        f"read snapshot stamped {from_schema!r} (tolerant read-back)",
+        f"rewrite schema stamp {from_schema!r} -> {to_schema!r} (downgrade; entries bytes unchanged; content_hash pins preserved)",
+        "recompute snapshot sidecar sha256 and verify event chain before swap",
+    ]
+
+
+__all__ = [
+    "EVENT_SCHEMA",
+    "EVENT_OPS",
+    "GENESIS_PREV",
+    "LOG_MANIFEST_SCHEMA",
+    "MIGRATE_REPORT_SCHEMA",
+    "SCHEMA",
+    "SCHEMA_LADDER",
+    "SCHEMA_V1",
+    "SCHEMA_V2",
+    "RegistryStore",
+    "atomic_write_bytes",
+]

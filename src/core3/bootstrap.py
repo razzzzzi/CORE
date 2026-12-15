@@ -13,19 +13,21 @@ verification stamp.  :func:`bootstrap` turns that seed into durable memory:
 
 Runs are idempotent: an address already stored at an equal or greater semver
 is skipped, so re-running with the same root, key, and clock appends no events,
-leaves the snapshot hash unchanged, and regenerates byte-identical index files.
+   leaves the snapshot hash unchanged, and regenerates byte-identical index files.
 
 Seed resolution (when ``seed_file`` is None), in order:
 
-1. the bundled package seed ``<package>/seed.json`` when it exists;
-2. ``<cwd>/examples/seed/entries.json`` when it exists;
-3. the workspace-compat default
-   ``<package-parent-parent>/data/seed/entries.json``.
+1. the bundled package seed ``seed.json`` next to this module
+   (:data:`PACKAGE_SEED_PATH`, the default in the shipped layout);
+2. ``<cwd>/examples/seed/entries.json`` when it exists (evaluated at call
+   time, not import time, so a later ``chdir`` is honoured);
+3. the workspace-compat ``data/seed/entries.json`` relative to the
+   package parent (:data:`DEFAULT_SEED_PATH`).
 
 An explicit ``seed_file`` always wins and must exist.
 
-The index is the learning artifact consumed by the next similar-work agent.  It
-is a pure function of the registry snapshot plus the seed ``index_meta``
+   The index is the learning artifact consumed by the next similar-work agent.  It
+   is a pure function of the registry snapshot plus the seed ``index_meta``
 (``thesis``, ``how``, ``what``, ``handoff``); :func:`generate_index` and
 :func:`render_index_md` never read wall time, the network, or any third-party
 module.
@@ -55,34 +57,61 @@ Clock = Callable[[], str]
 SEED_SCHEMA = "core3.seed/1"
 INDEX_SCHEMA = "core3.index/1"
 
+# -- WORK019/F-22+U-06 schema ladders (seed / index documents) -------------- #
+#: Seed ladder: v1 = the pinned ``core3.seed/1`` shape written today; v2 =
+#: same keys with the ``core3.seed/2`` stamp (``load_seed`` tolerates both --
+#: the stamp is validated against the ladder, never equality with v1 -- and
+#: returns the normalized v1 view).  ``core3.migrate`` can stamp v2 and back.
+SEED_SCHEMA_V1 = "core3.seed/1"
+SEED_SCHEMA_V2 = "core3.seed/2"
+SEED_SCHEMA_LADDER = (SEED_SCHEMA_V1, SEED_SCHEMA_V2)
+#: Index ladder: v1 = full ``core3.index/1`` document; v2 = same top-level
+#: key set with the ``core3.index/2`` stamp (the WORK016 compact/slim mode
+#: stays ``compact=True`` orthogonal to the ladder).  ``generate_index``
+#: keeps emitting pinned v1; ``core3.migrate`` stamps v2 and back.
+INDEX_SCHEMA_V1 = "core3.index/1"
+INDEX_SCHEMA_V2 = "core3.index/2"
+INDEX_SCHEMA_LADDER = (INDEX_SCHEMA_V1, INDEX_SCHEMA_V2)
+
+#: WORK019: the one declared-optional tolerance for seed reads: a v2 seed
+#: may carry ``notes`` (free-form annotation, dropped on normalize).
+SEED_OPTIONAL_KEYS = ("notes",)
+
+#: WORK019: ``migrate`` report schema (shared with store/predictor).
+MIGRATE_REPORT_SCHEMA = "core3.migrate-report/1"
+
 DEFAULT_SEED_PATH = pathlib.Path(__file__).resolve().parent.parent / "data" / "seed" / "entries.json"
 
-# Bundled package seed (shipped inside the ``core3`` package, see
-# pyproject force-include).  Identical bytes to ``examples/seed/entries.json``
-# at the repository root; the resolver below checks it before the others so a
-# virgin boot works from any cwd with no repo checkout at hand.
+# Package seed (WORK014/F-07): the shipped layout bundles the seed as
+# ``seed.json`` next to this module; the resolver checks it before the
+# cwd ``examples/`` candidate so a virgin boot does not depend on cwd.
+# The workspace-compat path (``data/seed/entries.json`` relative to the
+# package parent) remains as the last fallback via
+# :data:`DEFAULT_SEED_PATH`.
 PACKAGE_SEED_PATH = pathlib.Path(__file__).resolve().parent / "seed.json"
 
-EXAMPLES_SEED_PATH = pathlib.Path.cwd() / "examples" / "seed" / "entries.json"
+
+def _examples_seed_path() -> pathlib.Path:
+    """Return ``<cwd>/examples/seed/entries.json`` evaluated at call time."""
+    return pathlib.Path.cwd() / "examples" / "seed" / "entries.json"
 
 
 def _resolve_seed_path(seed_file: pathlib.Path | str | None) -> pathlib.Path:
     """Resolve the seed file to use, in this exact order:
 
-    1. an explicit ``seed_file`` argument (must exist; a missing explicit
-       file raises rather than silently falling back);
-    2. the bundled package seed ``<package>/seed.json`` when it exists;
+    1. an explicit ``seed_file`` argument (returned resolved; a missing
+       explicit file fails in :func:`load_seed` rather than silently
+       falling back to another seed);
+    2. the bundled package seed :data:`PACKAGE_SEED_PATH`
+       (``seed.json`` next to this module) when it exists;
     3. ``<cwd>/examples/seed/entries.json`` when it exists;
-    4. the workspace-compat default
-       ``<package-parent-parent>/data/seed/entries.json``
-       (:data:`DEFAULT_SEED_PATH`) — the historical workspace layout.
-
-    When none of 2-4 exists, :data:`DEFAULT_SEED_PATH` is returned so the
-    caller fails with a clear "cannot read" error naming that path.
+    4. :data:`DEFAULT_SEED_PATH` (the workspace-compat
+       ``data/seed/entries.json`` relative to the package parent) so the
+       caller fails with a clear "cannot read" error naming that path.
     """
     if seed_file is not None:
         return pathlib.Path(seed_file).resolve()
-    for candidate in (PACKAGE_SEED_PATH, EXAMPLES_SEED_PATH, DEFAULT_SEED_PATH):
+    for candidate in (PACKAGE_SEED_PATH, _examples_seed_path(), DEFAULT_SEED_PATH):
         try:
             if candidate.exists():
                 return candidate.resolve()
@@ -93,7 +122,7 @@ def _resolve_seed_path(seed_file: pathlib.Path | str | None) -> pathlib.Path:
 
 def _index_seed_meta_default() -> pathlib.Path | None:
     """Return the default seed for index metadata, or None when absent."""
-    for candidate in (PACKAGE_SEED_PATH, EXAMPLES_SEED_PATH, DEFAULT_SEED_PATH):
+    for candidate in (PACKAGE_SEED_PATH, _examples_seed_path(), DEFAULT_SEED_PATH):
         try:
             if candidate.exists():
                 return candidate.resolve()
@@ -280,12 +309,17 @@ def load_seed(path: pathlib.Path | str) -> dict[str, Any]:
         raise ValidationError(f"load_seed: {target}: {exc}") from exc
 
     payload = _mapping(data, "seed")
-    _reject_unknown(payload, _SEED_KEYS, "seed")
+    # WORK019/F-22 tolerant read-back: v2 seeds may carry the declared
+    # optional ``notes`` key (dropped on normalize below); every other
+    # unknown key still fails closed, and the stamp must be on the ladder.
+    _reject_unknown(payload, _SEED_KEYS + SEED_OPTIONAL_KEYS, "seed")
     _require_keys(payload, _SEED_KEYS, "seed")
 
     schema = payload["schema"]
-    if schema != SEED_SCHEMA:
-        raise ValidationError(f"seed.schema: expected {SEED_SCHEMA!r}, got {schema!r}")
+    if schema not in SEED_SCHEMA_LADDER:
+        raise ValidationError(
+            f"seed.schema: expected one of {sorted(SEED_SCHEMA_LADDER)!r}, got {schema!r}"
+        )
 
     thesis = _text(payload["thesis"], "seed.thesis")
     index_meta = _index_meta(payload["index_meta"])
@@ -381,16 +415,16 @@ def _prepare_entry(
     Only *empty* ``knowledge[].sha256`` values are resolved from files that
     exist; an explicit pin is never overwritten, and a ref to a not-yet-landed
     module keeps its empty pin.  Missing refs are appended to ``warnings``
-    (when given) so the caller can surface them without failing: a fresh
-    bootstrap root legitimately lacks workspace files, while a live bootstrap
-    warns about nothing.
+    (when given) so the caller can surface them without failing: scratch
+    roots legitimately lack workspace files, while a live bootstrap warns
+    about nothing.
 
     Generated artifacts (``CORE3_INDEX.json`` / ``CORE3_INDEX.md`` in any
     directory) are never pinned: even a pre-pinned ref is left/cleared to
     ``""`` with an additive, non-fatal ``generated artifact left unpinned``
     warning, because the index embeds the registry snapshot hash and
     ``generated_at`` and regenerates on every index run (self-reference
-    convergence; see ``7.2.1`` -> ``CORE3_INDEX.md`` in the registry).
+    convergence; see ``7.2.1`` -> ``CORE3_INDEX.md`` in the live registry).
     """
     updates: dict[str, Any] = {}
 
@@ -501,7 +535,8 @@ def bootstrap(
     ``root`` is the workspace root: the registry lives in ``root/registry``,
     the local key in ``root/core3.key``, and the index artifacts at ``root``.
     ``seed_file`` defaults to the resolution order documented in
-    :func:`_resolve_seed_path` (bundled package seed first).
+    :func:`_resolve_seed_path` (package seed first, then the cwd
+    ``examples/seed/entries.json``).
     ``key`` defaults to loading or creating ``root/core3.key``.  ``clock`` is
     injected so a fixed timestamp makes the whole run reproducible.
 
@@ -540,7 +575,7 @@ def bootstrap(
     artifacts = write_index(
         registry,
         target_root,
-        seed_file=seed_path if seed_file is not None else None,
+        seed_file=seed_path,
     )
     return {
         "root": str(target_root),
@@ -588,10 +623,10 @@ def _index_seed_meta(seed_file: pathlib.Path | str | None) -> dict[str, Any]:
     than producing a hollow index.
     """
     if seed_file is None:
-        default_seed = _index_seed_meta_default()
-        if default_seed is None:
+        default_path = _index_seed_meta_default()
+        if default_path is None:
             return {"thesis": "", "index_meta": {"how": [], "what": [], "handoff": dict(_EMPTY_HANDOFF)}}
-        seed = load_seed(default_seed)
+        seed = load_seed(default_path)
     else:
         target = pathlib.Path(seed_file)
         if not target.exists():
@@ -604,6 +639,7 @@ def generate_index(
     registry: Registry,
     *,
     seed_file: pathlib.Path | str | None = None,
+    compact: bool = False,
 ) -> dict[str, Any]:
     """Build the machine-readable ``core3.index/1`` document.
 
@@ -613,6 +649,17 @@ def generate_index(
     sorted by *numeric* address order (``1.2.10`` after ``1.2.9``).
     ``generated_at`` is the registry's injected clock; ``expired`` is measured
     at that same instant.
+
+    WORK016/F-23 ``compact=True`` emits the slim mode instead: each entry is
+    ``{address, title, version, content_hash, status, domain}`` where
+    ``status`` is ``verified_by.status`` flattened (the ``status`` projection
+    named by the audit task), and detail stays available via
+    ``Registry.show``/``get_by_address``.  The document keeps the same
+    top-level key set; only ``entries`` shrinks (expect >= 5x smaller on
+    seed-shaped entries).  ``generated_at`` remains the injected clock, so a
+    slim index built against a fixed clock is byte-stable; with the real
+    clock it changes per run exactly like the full mode.  ``compact=False``
+    (the default) is the full mode, unchanged.
     """
     if not isinstance(registry, Registry):
         raise ValidationError(
@@ -628,6 +675,18 @@ def generate_index(
     for entry in entries:
         number = address_sort_key(entry.address)[0]
         represented_domains.add(number)
+        if compact:
+            index_entries.append(
+                {
+                    "address": entry.address,
+                    "title": entry.title,
+                    "version": entry.version,
+                    "content_hash": entry.content_hash,
+                    "status": entry.verified_by.status,
+                    "domain": DOMAINS.get(number, f"domain-{number}"),
+                }
+            )
+            continue
         data = entry.to_dict()
         data["domain"] = DOMAINS.get(number, f"domain-{number}")
         index_entries.append(data)
@@ -873,7 +932,7 @@ def render_index_md(index: dict[str, Any]) -> str:
 
 
 def _write_bytes(path: pathlib.Path, data: bytes) -> None:
-    """Atomically write ``data`` to ``path`` (sibling temp file, then replace)."""
+    """Atomically write ``data`` to ``path`` without the tempfile module."""
     directory = path.parent
     temporary = directory / f".{path.name}.tmp"
     try:
@@ -897,14 +956,19 @@ def write_index(
     *,
     out_dir: pathlib.Path | str | None = None,
     seed_file: pathlib.Path | str | None = None,
+    compact: bool = False,
 ) -> dict[str, Any]:
     """Write ``CORE3_INDEX.json`` and ``CORE3_INDEX.md`` and return artifacts.
 
     Files go to ``out_dir`` when given, otherwise to ``root``.  The JSON file is
     the canonical UTF-8 bytes with no trailing newline.  The returned mapping is
     ``{"json": path, "md": path, "sha256": hash of the JSON file, "index": dict}``.
+
+    ``compact=True`` (WORK016/F-23) writes the slim index (see
+    :func:`generate_index`); the Markdown rendering tolerates slim entries
+    (missing fields render blank).  Default ``False`` keeps the full index.
     """
-    index = generate_index(registry, seed_file=seed_file)
+    index = generate_index(registry, seed_file=seed_file, compact=compact)
     target = pathlib.Path(out_dir) if out_dir is not None else pathlib.Path(root)
     json_path = target / INDEX_JSON_NAME
     md_path = target / INDEX_MD_NAME
@@ -927,10 +991,17 @@ __all__ = [
     "INDEX_MD_NAME",
     "INDEX_REGISTRY_PATH",
     "INDEX_SCHEMA",
+    "INDEX_SCHEMA_LADDER",
+    "INDEX_SCHEMA_V1",
+    "INDEX_SCHEMA_V2",
     "LOOP_STEPS",
-    "SEED_SCHEMA",
+    "MIGRATE_REPORT_SCHEMA",
     "PACKAGE_SEED_PATH",
-    "EXAMPLES_SEED_PATH",
+    "SEED_OPTIONAL_KEYS",
+    "SEED_SCHEMA",
+    "SEED_SCHEMA_LADDER",
+    "SEED_SCHEMA_V1",
+    "SEED_SCHEMA_V2",
     "bootstrap",
     "generate_index",
     "load_seed",

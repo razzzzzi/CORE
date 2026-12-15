@@ -1,0 +1,85 @@
+{
+  "id": "WORK015",
+  "title": "Retrieval v2: BM25 scorers, char n-grams, index cache, CJK tokenization",
+  "R": "Retrieval no longer rebuilds TF-IDF per query and no longer misses paraphrase/CJK needs the old scorer structurally cannot see: a scorer interface offers TF-IDF (kept for regression) and BM25, character n-grams aid typo/partial matching, the index is cached keyed by snapshot hash and invalidated on put (cached scores identical to fresh build), and CJK-aware tokenization retrieves a Chinese need against a Chinese entry in top-3 while English regression scores stay within tolerance (audit F-06+F-24: status local = open - retrieval.py:248 _build_index runs per search, TfidfIndex stores entries only; F-24 lexical-only per retrieval.py tokenize/stopwords). Covers U-03 (minus optional embedding backend - DEFERRED below) + U-18.",
+  "kind": "code",
+  "core3_primary": "1.2.2",
+  "core3_tags": [
+    "1.3.3",
+    "1.3.1"
+  ],
+  "acceptance": {
+    "command": "python -m unittest discover -s tests -v",
+    "gate": "code.tests",
+    "spec": "Executor runs tests/test_work015.py: paraphrase/CJK fixture retrieves right entry top-3; cached-index scores == fresh-build scores; cache invalidates after put; BM25 vs TF-IDF regression pair documented (old scorer still selectable); get@400 cached path materially under fresh-build time (report ms, threshold in spec); integrator re-runs full discover. Embedding backend is explicitly OUT of this block (see constraints/deferred).",
+    "threshold": null
+  },
+  "needs": {
+    "description": "Retrieval/tokenization capability. Observed live via get 'BM25 tokenize stopwords stemming retrieval ranking paraphrase' -> top 1.2.2 available (text 0.1197, weak - entries 7.3.4/7.3.9 lead on 'unittest/measure' words); via get 'TF-IDF retrieval search tokenize need profile scoring text component' -> top 1.2.2 (text 0.4343). Keep text/address/tag components separate; never let boosts fake a text match.",
+    "hints_address": "1.2.2",
+    "hints_tags": [
+      "1.3.3"
+    ],
+    "query": "TF-IDF retrieval search tokenize need profile scoring text component"
+  },
+  "deliverables": [
+    {
+      "action": "update",
+      "path": "core3/retrieval.py",
+      "description": "Scorer interface: TF-IDF impl (existing behavior preserved) + BM25 impl, selectable with default documented; char n-gram features added to documents/queries; CJK bigram/unigram tokenization in tokenize() (English path unchanged); index cache keyed by snapshot hash (Registry passes snapshot_hash; invalidate on put/bootstrap writes); keep component separation and min_text_score floor."
+    },
+    {
+      "action": "update",
+      "path": "core3/registry.py",
+      "description": "Registry.get threads scorer/cache params (defaults preserve current behavior); cache invalidation on put()/init/open. Minimal plumbing only - if WORK013 eligibility helper lands first, reuse it."
+    },
+    {
+      "action": "create",
+      "path": "tests/test_work015.py",
+      "description": "Executor tests: fresh-vs-cached score equality, invalidation-after-put, BM25 ranking fixture, char-ngram typo fixture, CJK top-3 fixture, English regression tolerance fixture. Stdlib unittest; scratch under .scratch/work015/."
+    }
+  ],
+  "ownership": {
+    "write": [
+      "core3/retrieval.py",
+      "core3/registry.py",
+      "tests/test_work015.py"
+    ],
+    "read_only": [
+      "core3/canonical.py",
+      "core3/models.py",
+      "core3/predictor.py",
+      "CORE3_INDEX.md"
+    ]
+  },
+  "verify": {
+    "commands": [
+      "python -m unittest tests.test_work015 -v",
+      "python -m unittest discover -s tests -v",
+      "python -m core3 verify --json"
+    ],
+    "evidence": "test_log Ran/OK; cached-vs-fresh score equality values; CJK/BM25 fixture observed ranks; verify ok:true"
+  },
+  "recording": {
+    "outcome_address": "7.4.5",
+    "record_outcome": true,
+    "title": "WORK015 outcome: BM25+char-ngram retrieval, snapshot-keyed index cache, CJK tokenization (F-06,F-24; U-03,U-18)"
+  },
+  "constraints": [
+    "stdlib-only, no network, .scratch plain dirs (tempfile broken), minimal diff, preserve public APIs",
+    "DEFERRED from U-03: optional embedding backend (model artifact + licensing + no-network constraint) - recorded in AUDIT_SORT_INDEX as deferred:embedding-backend (needs owner decision on local model file); this block ships BM25/cache/CJK only",
+    "Scorer changes move scores: keep TF-IDF selectable and assert component separation in tests"
+  ],
+  "depends_on": [
+    "WORK013"
+  ],
+  "fallback": "JIT retrieval if get() thin; escalate only on gate failure/blocked write/conflict",
+  "budget": {
+    "U_max_tokens": 10000,
+    "live_ctx_max_tokens": 60000,
+    "output_max_tokens": 200000,
+    "retry_cap": 2,
+    "total_max_tokens": 2000000
+  },
+  "status": "done"
+}

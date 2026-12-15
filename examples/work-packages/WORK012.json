@@ -1,0 +1,88 @@
+{
+  "id": "WORK012",
+  "title": "ed25519 signatures, key ids/rotation and signed provenance",
+  "R": "Third parties can verify a CORE3 entry with a public key alone: a pure-Python RFC 8032 ed25519 implementation (core3/signatures_ed25519.py, stdlib-only, RFC test vectors) signs the stable payload, confidence/verified_by provenance is covered by a signed provenance envelope, keys carry ids with rotation that still verifies old entries, and HMAC remains a legacy verifier that fails closed (never silently downgrades); tampering confidence breaks verification (audit F-02 + F-03: status local = open - HMAC-SHA256 sign_payload/verify_signature at registry.py:99-118 is the only anchor and stable_payload at models.py:601-618 deliberately excludes confidence/verified_by).",
+  "kind": "code",
+  "core3_primary": "1.2.1",
+  "core3_tags": [
+    "6.1.1",
+    "1.1.1"
+  ],
+  "acceptance": {
+    "command": "python -m unittest discover -s tests -v",
+    "gate": "code.tests",
+    "spec": "Executor runs tests/test_work012.py: RFC 8032 test vectors pass; signed entry verifies with public key and fails with wrong/tampered key; rotated keys still verify old entries; tampered confidence/verified_by fails provenance check; HMAC legacy entries still verify; integrator re-runs full discover. CHOSEN DESIGN (binding for executor): pure-Python RFC 8032 in core3/signatures_ed25519.py with test vectors (slow is acceptable at registry scale); NO new deps, NO optional-backend (tradeoff stated here: pure-Python signing is orders slower than native but registry-scale counts are small; a future optional native backend may replace internals behind the same API without schema change).",
+    "threshold": null
+  },
+  "needs": {
+    "description": "Signature and trust-anchor capability. Observed live via get 'sign entry signature HMAC key verify provenance confidence verified_by' -> top 1.2.1 is the wrong-anchor trap (weak text; entries 7.3.2/6.1.1 follow) and via get 'sign entry signature key verify content hash sealed' -> top 1.1.1 (text 0.3271), then 1.2.1. Reuse sign_entry/sign_payload seams; stdlib only.",
+    "hints_address": "1.2.1",
+    "hints_tags": [
+      "6.1.1"
+    ],
+    "query": "sign entry signature key verify content hash sealed"
+  },
+  "deliverables": [
+    {
+      "action": "create",
+      "path": "core3/signatures_ed25519.py",
+      "description": "Pure-Python RFC 8032 ed25519: keypair generation from seed, sign/verify over bytes, deterministic; stdlib only (hashlib.sha512); clear ValidationError on malformed keys/signatures; documented slow-path note. No third-party imports."
+    },
+    {
+      "action": "update",
+      "path": "core3/registry.py",
+      "description": "Add key registry with key ids (keys file format + rotation: new key signs, old public keys still verify); sign_entry uses ed25519 over stable payload + provenance envelope covering confidence and verified_by.by/method/at (and created/updated if in envelope - document choice); verify_signature kept as HMAC legacy verifier with explicit algo/key-id dispatch; fail closed on unknown key id, wrong key, or missing private key (never downgrade to unsigned). Preserve public APIs; docs/SECURITY.md wording updated if present in this tree."
+    },
+    {
+      "action": "update",
+      "path": "core3/models.py",
+      "description": "Extend stable/provenance payload definitions: provenance envelope fields (confidence, verified_by beyond sig) exposed as a signed sub-payload helper WITHOUT breaking existing content_hash for legacy entries (version-gate new hashes; document migration in docstring). Keep strict from_dict unknown-key rejection."
+    },
+    {
+      "action": "create",
+      "path": "tests/test_work012.py",
+      "description": "Executor tests: RFC 8032 vectors (at least 3 vectors sign+verify); public-key-only verification; wrong-key/tamper fails; tampered confidence fails; rotation keeps old entries verifiable; HMAC legacy verifies; missing key fails closed. Stdlib unittest; scratch under .scratch/work012/."
+    }
+  ],
+  "ownership": {
+    "write": [
+      "core3/signatures_ed25519.py",
+      "core3/registry.py",
+      "core3/models.py",
+      "tests/test_work012.py"
+    ],
+    "read_only": [
+      "core3/canonical.py",
+      "core3/store.py",
+      "docs/SECURITY.md",
+      "CORE3_INDEX.md"
+    ]
+  },
+  "verify": {
+    "commands": [
+      "python -m unittest tests.test_work012 -v",
+      "python -m unittest discover -s tests -v",
+      "python -m core3 verify --json"
+    ],
+    "evidence": "test_log Ran/OK; RFC vector results; rotation/tamper observed values; verify ok:true (legacy HMAC path must keep live registry verifiable)"
+  },
+  "recording": {
+    "outcome_address": "7.4.2",
+    "record_outcome": true,
+    "title": "WORK012 outcome: pure-Python RFC8032 ed25519 + key ids/rotation + signed provenance envelope, HMAC legacy (F-02,F-03; U-01)"
+  },
+  "constraints": [
+    "stdlib-only, no network, .scratch plain dirs (tempfile broken), minimal diff, preserve public APIs",
+    "BINDING CHOICE for U-01: pure-Python RFC8032 (test-vector driven), no optional backend, no new deps; HMAC compat verifier retained; provenance envelope version-gated so live entries keep verifying"
+  ],
+  "depends_on": [],
+  "fallback": "JIT retrieval if get() thin; escalate only on gate failure/blocked write/conflict",
+  "budget": {
+    "U_max_tokens": 10000,
+    "live_ctx_max_tokens": 60000,
+    "output_max_tokens": 200000,
+    "retry_cap": 2,
+    "total_max_tokens": 2000000
+  },
+  "status": "done"
+}

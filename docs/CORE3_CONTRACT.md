@@ -24,12 +24,12 @@ Do NOT build the H200 burst, GPU economics, networking, web servers, or any exte
 
 ## 2. Non-negotiable engineering rules
 
-- Python 3.12, **standard library only**. No network, no pip installs, no numpy (even though available), no third-party imports.
+- Python **3.11+** (`requires-python = ">=3.11"`; developed and tested on 3.12), **standard library only**. No network, no pip installs, no numpy (even though available), no third-party imports.
 - Determinism: hashing and index generation must be reproducible. Inject clocks (`clock: Callable[[], str]`) into stores/registries/builders. Never read wall time inside pure functions except as an explicit default.
 - All hashes are **lowercase SHA-256 hex** (64 chars). No `sha256:` prefix inside data.
-- Canonical JSON: `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`, UTF-8 bytes. File snapshots contain exactly the canonical bytes (no trailing newline).
+- Canonical JSON: `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)`, UTF-8 bytes. `NaN`/`inf` are rejected (`ValidationError` in `number_mode="jcs"`, `ValueError` from `json` in the default mode). File snapshots contain exactly the canonical bytes (no trailing newline). `canonical_json(obj, number_mode="jcs")` is an **opt-in** RFC 8785 (I-JSON) float form (ECMAScript shortest round-trip digits, `1e-7`/`1e+21` style exponents, `-0` -> `0`) for external canonicalizers; the default `number_mode="python"` is what every registry hash uses and is byte-identical to earlier releases. JCS mode still emits integers exactly (not rounded to doubles) and sorts keys by code point rather than UTF-16 code unit.
 - Timestamps: UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`.
-- Addresses: `^[1-9][0-9]*\.[1-9][0-9]*\.[1-9][0-9]*$`. Semver: `^\d+\.\d+\.\d+$`.
+- Addresses: `^[1-9][0-9]*\.[1-9][0-9]*\.[1-9][0-9]*$`. Semver: strict `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$` — ASCII digits only, no leading zeros (`1.02.0` is rejected), matched with `\Z` so a trailing newline is not tolerated (`core3/models.py:SEMVER_PATTERN`, `core3/registry.py:_SEMVER_PATTERN`).
 - Every registry write is versioned (strictly increasing semver), TTL-aware, hash-pinned, and signature-gated (see §7).
 - Tests: `unittest` only. Acceptance command: `python -m unittest discover -s tests -v` run from the workspace root.
 - Source files UTF-8, LF line endings, no tabs (4 spaces), module docstrings, public functions typed and documented.
@@ -39,7 +39,7 @@ Do NOT build the H200 burst, GPU economics, networking, web servers, or any exte
 ## 3. Root layout and ownership
 
 ```
-core3/ (repo root)
+(workspace root)
   docs\CORE3_CONTRACT.md         routed by lead (this file)
   ORCHESTRATION.md               routed by lead
   core3\errors.py                registry-core
@@ -57,7 +57,7 @@ core3/ (repo root)
   core3\preconstruct.py          pipeline-flow
   core3\bootstrap.py             index-builder
   core3\cli.py, __main__.py      integrator
-  data\seed\entries.json         seed-docs
+  src/core3/seed.json            bundled package seed (ship copy)
   README.md                      seed-docs
   AGENTS.md                      seed-docs
   docs\ARCHITECTURE.md           seed-docs
@@ -76,8 +76,9 @@ Agents may create additional helper files ONLY inside their own list above, exce
 ## 4. Canonical helpers (`core3/canonical.py`)
 
 ```python
-def canonical_json(obj) -> str
-def canonical_bytes(obj) -> bytes
+NUMBER_MODES: tuple[str, ...]                  # ("python", "jcs")
+def canonical_json(obj, *, number_mode: str = "python") -> str
+def canonical_bytes(obj, *, number_mode: str = "python") -> bytes
 def sha256_hex(data: bytes | str) -> str
 def hash_obj(obj) -> str
 def hash_file(path: pathlib.Path | str) -> str
@@ -242,7 +243,7 @@ Write gates on `put`:
 4. Seal content hash; if `signer`/key present, signature must verify against the sealed hash.
 5. Append event, update memory, rewrite snapshot.
 
-Signatures are a **local HMAC-SHA256 stand-in** for the production ed25519 human/owner signature. State this in docs. Integrity on read still fully checks content hashes and the event chain even when no key is available.
+Signatures: two methods are supported. `hmac-sha256` (the **default**, legacy) is a **local shared-secret stand-in** for a production ed25519 human/owner signature — it authenticates writes inside this workspace only. `ed25519` is a real asymmetric scheme: pure-Python RFC 8032 (`core3/signatures_ed25519.py`), signature stored as `ed25519:<key_id>:<sighex>`, expressed payload = stable payload plus `{confidence, verified_by{by, method, at}}`, verifiable by a third party from the public key alone. Honest limit: Python big integers are **not constant-time**, so secret-scalar operations are not side-channel hardened; treat it as a local trust anchor, not a production identity system. State the chosen method whenever a signed entry is discussed. Integrity on read still fully checks content hashes and the event chain even when no key is available.
 
 ## 8. Router (`core3/retrieval.py`)
 
@@ -377,7 +378,7 @@ def generate_index(registry: Registry) -> dict        # index dict from registry
 def render_index_md(index: dict) -> str
 def write_index(registry: Registry, root, *, out_dir=None) -> dict   # writes CORE3_INDEX.json + .md
 ```
-`bootstrap`: load seed (default `data/seed/entries.json` next to the package root), init/open registry, load/create `root/core3.key`, for each seed entry fill timestamps, resolve empty `knowledge[].sha256` from existing files (relative to root), seal, sign, `put`; idempotent: if the same address+version already exists, skip. Then `write_index`. Returns summary `{"root":…,"entries":n,"skipped":n,"registry_sha256":…,"index":…}`.
+`bootstrap`: load seed (default bundled `src/core3/seed.json`; `--seed` overrides; resolution `--seed` > bundled seed > cwd `examples/seed/entries.json` > workspace-compat `data/seed/entries.json`), init/open registry, load/create `root/core3.key`, for each seed entry fill timestamps, resolve empty `knowledge[].sha256` from existing files (relative to root), seal, sign, `put`; idempotent: if the same address+version already exists, skip. Then `write_index`. Returns summary `{"root":…,"entries":n,"skipped":n,"registry_sha256":…,"index":…}`.
 
 Index JSON shape (exact keys):
 ```json
@@ -399,7 +400,7 @@ Index JSON shape (exact keys):
 ```
 `render_index_md` renders: title, thesis, how-to-query CLI, loop, domain-grouped entry tables (address, title, gate, version, verified), `how`, `what`, `handoff`, regeneration command. The index is the learning artifact consumed by the NEXT subagent.
 
-## 14. Seed data (`data/seed/entries.json`, owned by seed-docs)
+## 14. Seed data (`src/core3/seed.json`, bundled package seed; copies at `examples/seed/entries.json`)
 
 ```json
 {
@@ -427,21 +428,26 @@ Seed entries are **provisional**: omit `created_at`, `updated_at`, `content_hash
 ## 15. CLI (`core3/cli.py`, `core3/__main__.py`, owned by integrator)
 
 ```
-python -m core3 init [--root PATH] [--force]
-python -m core3 bootstrap [--root PATH]
-python -m core3 get NEED [--root PATH] [--k N] [--address A] [--tags A,B] [--include-pending] [--include-expired] [--json]
+python -m core3 init [--root PATH] [--force] [--json]
+python -m core3 bootstrap [--root PATH] [--seed PATH] [--json]
+python -m core3 get NEED [--root PATH] [--k N] [--address A] [--tags A,B] [--include-pending] [--include-expired] [--min-text F] [--json]
 python -m core3 show ADDRESS [--root PATH] [--json]
 python -m core3 predict ADDRESS [--root PATH] [--tags A,B] [--top-k N] [--json]
+python -m core3 train BLOCK NEED... [--root PATH] [--tags A,B] [--json]
 python -m core3 measure --predicted A,B --consumed A,B [--json]
+python -m core3 measure --records FILE [--json]
 python -m core3 verify [--root PATH] [--json]
-python -m core3 index [--root PATH] [--out DIR]
+python -m core3 index [--root PATH] [--out DIR] [--json]
 python -m core3 stats [--root PATH] [--json]
-python -m core3 sign FILE [--key-file PATH] [--by NAME] [--out PATH]
-python -m core3 put FILE [--root PATH] [--allow-unsigned]
+python -m core3 stale [--root PATH] [--now ISO] [--within-days N] [--json]
+python -m core3 sign FILE [--root PATH] [--key-file PATH] [--method {hmac-sha256,ed25519}] [--by NAME] [--out PATH] [--json]
+python -m core3 put FILE [--root PATH] [--allow-unsigned] [--json]
+python -m core3 export [--root PATH] [--out PATH] [--json]
+python -m core3 import FILE [--root PATH] [--json]
 python -m core3 workflow FILE [--json]
-python -m core3 preconstruct --result TEXT --address A [--tags A,B] [--out PATH] [--json]
+python -m core3 preconstruct --result TEXT --address A [--tags A,B] [--out PATH] [--root PATH] [--json]
 ```
-Exit 0 success, 1 handled error (message to stderr as `error: ...`), argparse usage errors exit 2. Default `--root` is the current working directory. `verify` loads `core3.key` when present. `index` must also rewrite `CORE3_INDEX.md`. JSON output uses canonical JSON + newline. Reconfigure stdout/stderr to UTF-8 in `main`.
+Exit 0 success, 1 handled error (message to stderr as `error: ...`), argparse usage errors exit 2. Default `--root` is the current working directory. `verify` loads `core3.key` when present. `index` must also rewrite `CORE3_INDEX.md`. JSON output uses canonical JSON + newline. Reconfigure stdout/stderr to UTF-8 in `main`. `bootstrap --seed PATH` overrides seed resolution (explicit arg > bundled package `seed.json` > cwd `examples/seed/entries.json` > workspace-compat `data/seed/entries.json`). `sign` mints `<root>/core3.key` when `--key-file` is absent and always prints the signed entry JSON; `--method ed25519` signs with an ed25519 seed/keypair and never silently downgrades to HMAC. `export` writes a zip that never contains the private key; `import` re-verifies the archive before installing under `--root`.
 
 ## 16. Tests and acceptance
 
@@ -458,7 +464,7 @@ Global acceptance (verifier re-runs independently):
 7. A second bootstrap with the same key+clock adds no events and produces the same registry sha.
 8. No non-stdlib imports anywhere in `core3/` or `tests/`; no network calls.
 
-Platform temp-dir note: tests use `TemporaryDirectory` roots; some sandboxed environments need plain-directory roots instead (e.g. a workspace-local scratch directory with best-effort cleanup via `shutil.rmtree(..., ignore_errors=True)`). Do not treat this as a product bug.
+Test roots: tests create plain temporary directories (`tempfile.TemporaryDirectory` / `mkdtemp`) via `tests/helpers.tmp_root`, use best-effort `shutil.rmtree(..., ignore_errors=True)` cleanup, and tolerate leftover empty directories.
 
 ## 17. Reporting protocol for subagents
 

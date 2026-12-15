@@ -5,9 +5,23 @@ executable workblock.  This module is the router-side gate for that drop
 protocol: it validates a package dict against the rules declared in
 ``WORKFLOW.json`` (``package_schema`` + ``validation_rules``), loads package
 files strictly (duplicate-key rejection and NFC normalization via
-:func:`core3.canonical.strict_loads`, falling back to ``json.loads`` only if
-that helper is unavailable), builds a :class:`~core3.preconstruct.PreConstruct`
-from a validated package, and summarizes a package for dispatch routing.
+:func:`core3.canonical.strict_loads`; the ``json.loads`` fallback exists only
+for environments without WORK001 and is never used when the strict loader is
+present), builds a :class:`~core3.preconstruct.PreConstruct` from a validated
+package, and summarizes a package for dispatch routing.
+
+WORK019 / F-10 (strict packages): :func:`validate_package` rejects unknown
+top-level keys against :data:`PACKAGE_TOP_KEYS` (the explicit allowlist:
+required fields plus the declared optional ``status``/``depends_on``/
+``constraints``/``fallback``).  Every shipped package WORK001..WORK021 and the
+``WORKFLOW.json`` example carry exactly those keys, so strictness is
+backward-compatible; :func:`validate_batch` adds the cross-package checks
+(duplicate ids, unknown ``depends_on`` targets, deterministic cycle
+detection, overlapping ``ownership.write`` sets) that a single package
+cannot see.  Path judgement delegates to the shared
+:func:`core3.pathpolicy.check_syntactic_ref`; the one documented divergence
+is that package paths additionally require ``/`` separators on disk (see
+:func:`_check_path`).
 
 Validation returns a list of error strings (empty means valid) and collects
 *all* problems instead of failing on the first one, so a dropped package can be
@@ -17,6 +31,7 @@ standard library only.
 
 from __future__ import annotations
 
+import collections
 import json
 import pathlib
 import re
@@ -26,6 +41,7 @@ from typing import Any, Iterable
 from .address import ADDRESS_PATTERN
 from .errors import ValidationError
 from .models import GATE_KINDS, Acceptance, Entry
+from .pathpolicy import check_syntactic_ref
 from .preconstruct import (
     BUDGET_DEFAULTS,
     PreConstruct,
@@ -76,6 +92,17 @@ REQUIRED_PACKAGE_FIELDS = (
     "recording",
 )
 
+#: WORK019/F-10: declared optional top-level package fields (WORKFLOW.json
+#: ``package_schema.fields`` minus the required set).  A future optional field
+#: is added here deliberately, never silently accepted.
+OPTIONAL_PACKAGE_FIELDS = ("status", "depends_on", "constraints", "fallback")
+
+#: WORK019/F-10: explicit allowlist of top-level package keys.  Unknown keys
+#: are rejected by name in :func:`validate_package` (fail closed, like the
+#: workflow validator rejects extras).  All shipped WORK001..WORK021 packages
+#: and the WORKFLOW example use exactly this set.
+PACKAGE_TOP_KEYS = frozenset(REQUIRED_PACKAGE_FIELDS) | frozenset(OPTIONAL_PACKAGE_FIELDS)
+
 #: Package kinds (WORKFLOW.json ``kind`` field): decides executor profile.
 PACKAGE_KINDS = ("code", "docs", "ops", "research", "meta")
 
@@ -93,15 +120,19 @@ _ID_PATTERN = re.compile(r"^WORK[0-9]{3}$")
 _DRIVE_PATTERN = re.compile(r"^[A-Za-z]:")
 
 __all__ = [
+    "OPTIONAL_PACKAGE_FIELDS",
+    "PACKAGE_TOP_KEYS",
     "PACKAGE_KINDS",
     "PACKAGE_STATUSES",
     "REQUIRED_PACKAGE_FIELDS",
     "STRICT_LOADER",
     "WORKFLOW_TOP_KEYS",
     "build_from_work_package",
+    "check_dependencies",
     "load_package",
     "load_work_package",
     "summarize_for_dispatch",
+    "validate_batch",
     "validate_package",
     "validate_work_package",
     "validate_workflow",
@@ -118,19 +149,27 @@ def _is_address(value: Any) -> bool:
 
 
 def _check_path(value: Any, where: str, errors: list[str]) -> None:
-    """Flag absolute, traversing, or backslashed workspace paths."""
-    if not isinstance(value, str) or not value.strip():
-        errors.append(f"{where}: must be a non-empty relative path string, got {value!r}")
-        return
-    if value.startswith(("/", "\\")):
-        errors.append(f"{where}: must be workspace-relative, not absolute: {value!r}")
-        return
-    if _DRIVE_PATTERN.match(value) or pathlib.PureWindowsPath(value).is_absolute():
-        errors.append(f"{where}: must be workspace-relative, not absolute: {value!r}")
-        return
-    parts = re.split(r"[/\\]+", value)
-    if any(part == ".." for part in parts):
-        errors.append(f"{where}: must not contain '..' traversal: {value!r}")
+    """Flag absolute, traversing, or backslashed workspace paths.
+
+    WORK013/F-04: the absolute/traversal judgement delegates to the shared
+    ``core3.pathpolicy.check_syntactic_ref`` (the same helper
+    ``KnowledgeRef`` uses), so a backslash/traversal ref is judged
+    identically here and there.  Package paths additionally require ``/``
+    separators on disk -- a stricter syntactic rule kept on top of the
+    shared policy (documented divergence, not a disagreement about safety).
+    """
+    try:
+        check_syntactic_ref(value, where)
+    except ValidationError as exc:
+        # Preserve the historical message shapes ("must be workspace-relative,
+        # not absolute" / "must not contain '..' traversal").
+        message = str(exc)
+        if "traversal" in message:
+            errors.append(f"{where}: must not contain '..' traversal: {value!r}")
+        elif "non-empty" in message:
+            errors.append(f"{where}: must be a non-empty relative path string, got {value!r}")
+        else:
+            errors.append(f"{where}: must be workspace-relative, not absolute: {value!r}")
         return
     if "\\" in value:
         errors.append(f"{where}: must use '/' separators, no backslashes: {value!r}")
@@ -171,10 +210,26 @@ def validate_package(data: dict, *, source_id: str | None = None) -> list[str]:
     ``WORK001.json``); when given, ``id`` must equal it.  Existence of
     ``depends_on`` ids is *not* checked here (the router resolves the batch),
     only their form.  Rules mirror WORKFLOW.json ``validation_rules``.
+
+    WORK019/F-10: unknown top-level keys are rejected by name (each unknown
+    key yields one error naming it and listing the allowed keys), mirroring
+    :func:`validate_workflow`'s extra-key rejection.  ``PACKAGE_TOP_KEYS`` is
+    the allowlist (required fields + declared optional fields).
     """
     errors: list[str] = []
     if not isinstance(data, dict):
         return [f"package: expected an object, got {type(data).__name__}"]
+
+    # WORK019/F-10: fail closed on unknown top-level keys (sorted for
+    # deterministic messages; each unknown key named once).
+    unknown = sorted(str(key) for key in data if key not in PACKAGE_TOP_KEYS)
+    if unknown:
+        allowed = ", ".join(sorted(PACKAGE_TOP_KEYS))
+        for key in unknown:
+            errors.append(
+                f"package.{key}: unknown top-level key {key!r} "
+                f"(allowed: {allowed})"
+            )
 
     for field in REQUIRED_PACKAGE_FIELDS:
         if field not in data:
@@ -378,6 +433,194 @@ def validate_package(data: dict, *, source_id: str | None = None) -> list[str]:
     return errors
 
 
+# --------------------------------------------------------------------------- #
+# Batch validation (WORK019/U-10)
+# --------------------------------------------------------------------------- #
+
+
+def check_dependencies(
+    ids: Iterable[str],
+    deps: dict[str, Iterable[str]],
+) -> list[str]:
+    """Check a batch's dependency graph; return deterministic error strings.
+
+    ``ids`` is the batch's package ids (in input order); ``deps`` maps each
+    id to its ``depends_on`` targets.  Detects, deterministically (sorted
+    traversal, smallest cycle first):
+
+    * duplicate ids in ``ids``;
+    * ``depends_on`` targets not present in the batch (unknown targets) --
+    *except* ids in ``deps`` itself are also checked: a target that is a key
+    of ``deps`` but not of the batch is still unknown;
+    * cycles in the ``depends_on`` graph (Kahn's algorithm over sorted ids;
+      the residual strongly-connected remainder is named in sorted order).
+
+    Pure function: no I/O, no mutation of inputs.  Empty list = clean graph.
+    """
+    errors: list[str] = []
+    id_list = [str(item) for item in ids]
+    counts = collections.Counter(id_list)
+    for dup in sorted(pid for pid, n in counts.items() if n > 1):
+        errors.append(f"batch: duplicate package id {dup!r} ({counts[dup]} occurrences)")
+    known = set(id_list)
+    graph: dict[str, list[str]] = {}
+    for pid in sorted(set(id_list)):
+        raw_deps = deps.get(pid, ()) if isinstance(deps, dict) else ()
+        targets = [str(t) for t in (raw_deps or ())]
+        graph[pid] = sorted(set(targets) & known)
+        for target in sorted(set(targets) - known):
+            if target == pid:
+                errors.append(f"batch: {pid}: self-dependency on {target!r}")
+            else:
+                errors.append(f"batch: {pid}: unknown depends_on target {target!r} (not in batch)")
+    # Deterministic peel: a node is peelable when all of its dependencies
+    # (targets within the batch) have been peeled.  Whatever remains after
+    # the fixpoint is on, or downstream of, a cycle.
+    peelable = set()
+    changed = True
+    while changed:
+        changed = False
+        for pid in sorted(graph):
+            if pid in peelable:
+                continue
+            if all(dep in peelable for dep in graph[pid]):
+                peelable.add(pid)
+                changed = True
+    residual = sorted(set(graph) - peelable)
+    if residual:
+        # Name one concrete cycle deterministically (smallest start node,
+        # DFS following sorted edges) plus the full residual set.
+        start = residual[0]
+        path: list[str] = []
+        visited: set[str] = set()
+        cycle: list[str] = []
+
+        def dfs(node: str) -> bool:
+            visited.add(node)
+            path.append(node)
+            for nxt in sorted(graph.get(node, ())):
+                if nxt in path:
+                    idx = path.index(nxt)
+                    cycle.extend(path[idx:] + [nxt])
+                    return True
+                if nxt not in visited and nxt in graph:
+                    if dfs(nxt):
+                        return True
+            path.pop()
+            return False
+
+        dfs(start)
+        if cycle:
+            errors.append(
+                "batch: cyclic depends_on chain detected: " + " -> ".join(cycle)
+            )
+        else:
+            errors.append(
+                "batch: cyclic depends_on chain detected involving: " + ", ".join(residual)
+            )
+    return errors
+
+
+def validate_batch(
+    packages: Iterable[dict],
+    *,
+    known_ids: Iterable[str] | None = None,
+    report_only: bool = False,
+) -> list[tuple[str | None, list[str]]]:
+    """Validate a set of packages as a batch; return ``[(id, errors), ...]``.
+
+    Runs :func:`validate_package` on each package (strict unknown-key
+    rejection included), then the cross-package checks: duplicate ids,
+    unknown ``depends_on`` targets, cycles, and overlapping
+    ``ownership.write`` sets across packages (parallel blocks must own
+    disjoint write sets).  ``known_ids`` optionally declares ids that exist
+    outside the batch (satisfied-external dependencies); unknown = not in
+    the batch ids and not in ``known_ids``.
+
+    ``report_only=True`` returns the same verdicts without treating them as
+    fatal -- the caller decides; the function never raises for validation
+    problems (it collects them).  Results are deterministic: per-package
+    errors in input order, batch errors attached to the first involved id
+    (or ``None`` for batch-wide errors such as duplicates), sorted.
+    """
+    pkgs = list(packages)
+    per_package: list[tuple[str | None, list[str]]] = []
+    ids: list[str] = []
+    deps_map: dict[str, list[str]] = {}
+    write_owner: dict[str, str] = {}
+    batch_errors: list[tuple[str | None, str]] = []
+    for pkg in pkgs:
+        if not isinstance(pkg, dict):
+            per_package.append((None, [f"package: expected an object, got {type(pkg).__name__}"]))
+            continue
+        pid = pkg.get("id") if isinstance(pkg.get("id"), str) else None
+        errs = validate_package(pkg, source_id=pid) if pid else validate_package(pkg)
+        per_package.append((pid, errs))
+        if pid is not None:
+            ids.append(pid)
+            raw_deps = pkg.get("depends_on")
+            if isinstance(raw_deps, list):
+                deps_map[pid] = [str(t) for t in raw_deps if isinstance(t, str)]
+            else:
+                deps_map.setdefault(pid, [])
+        ownership = pkg.get("ownership") if isinstance(pkg.get("ownership"), dict) else {}
+        write_raw = ownership.get("write") if isinstance(ownership, dict) else None
+        if pid is not None and isinstance(write_raw, list):
+            for entry in write_raw:
+                if not isinstance(entry, str):
+                    continue
+                owner = write_owner.get(entry)
+                if owner is not None and owner != pid:
+                    batch_errors.append(
+                        (pid, f"batch: ownership.write {entry!r} claimed by both {owner!r} and {pid!r}")
+                    )
+                else:
+                    write_owner[entry] = pid
+    # Batch-level graph checks (duplicates / unknown targets / cycles).
+    # known_ids (satisfied-external) widen the known set for target checks
+    # but never for cycle peeling (external nodes have no outgoing edges here).
+    external = set()
+    if known_ids is not None:
+        external = {str(k) for k in known_ids}
+    graph_errors = check_dependencies(ids, deps_map) if ids else []
+    # check_dependencies uses only batch ids; re-filter unknown-target errors
+    # for targets satisfied externally.
+    filtered: list[str] = []
+    for err in graph_errors:
+        if "unknown depends_on target" in err and external:
+            # Extract the quoted target.
+            import re as _re
+
+            match = _re.search(r"target '([^']+)'", err)
+            if match and match.group(1) in external:
+                continue
+        filtered.append(err)
+    for err in sorted(filtered):
+        # Attach graph errors to the package they name when possible.
+        owner: str | None = None
+        for pid in ids:
+            if f"{pid}:" in err or f"{pid!r}" in err:
+                owner = pid
+                break
+        batch_errors.append((owner, err))
+    if report_only:
+        # Same verdicts; caller treats them as advisory.  (No behavioural
+        # difference beyond documentation: this function never raises.)
+        pass
+    # Merge batch errors into their owner's entry (creating entries as needed).
+    index_by_id: dict[str, int] = {}
+    for idx, (pid, _errs) in enumerate(per_package):
+        if pid is not None and pid not in index_by_id:
+            index_by_id[pid] = idx
+    for owner, err in batch_errors:
+        if owner is not None and owner in index_by_id:
+            per_package[index_by_id[owner]][1].append(err)
+        else:
+            per_package.append((owner, [err]))
+    # Deterministic order: input order preserved; batch-only entries last.
+    return per_package
+
+
 def validate_work_package(
     data: dict,
     *,
@@ -502,10 +745,24 @@ def build_from_work_package(
     :func:`~core3.preconstruct.render_agents_md` whenever the retry cap or
     need graph is adjusted after the initial build, so ``content_hash``
     always pins exactly what is rendered.
+
+    WORK019: the package is validated first (strict unknown-key rejection
+    included) and an invalid package raises :class:`ValidationError`
+    listing every error -- a PreConstruct is never built from an invalid
+    package.  (Historically permissive callers that pass partial dicts in
+    tests must use a fully valid package; all shipped WORK001..WORK021
+    packages validate clean.)
     """
     if not isinstance(pkg, dict):
         raise ValidationError(
             f"build_from_work_package: expected a package object, got {type(pkg).__name__}"
+        )
+    validation_errors = validate_package(pkg)
+    if validation_errors:
+        listing = "\n".join(f"- {error}" for error in validation_errors)
+        raise ValidationError(
+            f"build_from_work_package: invalid work package "
+            f"({len(validation_errors)} error(s)):\n{listing}"
         )
     chosen = needs if needs is not None else entries
     entry_list = list(chosen) if chosen is not None else []

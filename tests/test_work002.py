@@ -3,7 +3,8 @@
 ``pending`` / ``pending_addresses`` are additive top-level report keys:
 ``checks`` stays bool-only, ``errors`` is unchanged, and pending-only
 registries keep ``ok=True``.  The already fail-closed signed+no-key case
-must still report ``ok=False``.  Roots are temporary directories via ``helpers.tmp_root``.
+must still report ``ok=False``.  Writable roots are plain temporary directories
+via ``helpers.tmp_root``.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.registry import Registry
 from helpers import FIXED_KEY, cleanup, fixed_clock, make_entry, signed, tmp_root

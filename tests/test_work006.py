@@ -5,7 +5,7 @@ Buckets: ``expired`` (TTL reached), ``pending`` (status != "signed"), and
 ``days_left``).  Buckets are independent except ``expiring`` never overlaps
 ``expired``.  ``now=None`` resolves through the injected clock (default
 ``utc_now``).  The report must never write: the snapshot hash is unchanged
-across calls.  Roots are temporary directories via ``helpers.tmp_root``.
+across calls.  Writable roots are plain temporary directories via ``helpers.tmp_root``.
 """
 
 from __future__ import annotations
@@ -16,19 +16,11 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.errors import ValidationError
 from core3.registry import Registry
-from helpers import (
-    FIXED_KEY,
-    FIXED_TIME,
-    cleanup,
-    fixed_clock,
-    make_entry,
-    signed,
-    tmp_root,
-    virgin_root,
-)
+from helpers import FIXED_KEY, FIXED_TIME, cleanup, fixed_clock, make_entry, signed, tmp_root, virgin_root
 
 NOW = "2030-01-15T12:00:00Z"  # fixed sweep instant for deterministic buckets
 
@@ -160,33 +152,29 @@ class StaleReportTests(unittest.TestCase):
             cleanup(root)
 
     def test_virgin_registry_shape_only(self):
-        # Count-independent smoke against a virgin registry built from the
-        # shipped seed fixture: shape only, never registry counts (the
-        # registry grows).  Read-only open, no writes.
-        root = virgin_root("work006-virgin")
+        # Count-independent smoke against a virgin-boot registry: shape
+        # only, never counts.  Read-only open, no writes.
+        root = virgin_root("work006-live")
         try:
-            registry = Registry.open(root, key=FIXED_KEY)
+            registry = Registry.open(root)
             report = registry.stale_report()
-            self._assert_shape(report, registry)
+            self.assertEqual(set(report), {"now", "expired", "pending", "expiring", "counts"})
+            self.assertIsInstance(report["now"], str)
+            self.assertTrue(report["now"].endswith("Z"))
+            self.assertEqual(
+                set(report["counts"]), {"expired", "pending", "expiring", "total"}
+            )
+            self.assertEqual(report["counts"]["expired"], len(report["expired"]))
+            self.assertEqual(report["counts"]["pending"], len(report["pending"]))
+            self.assertEqual(report["counts"]["expiring"], len(report["expiring"]))
+            self.assertEqual(report["counts"]["total"], len(registry.entries))
+            for address in report["expired"] + report["pending"]:
+                self.assertIsInstance(address, str)
+            for item in report["expiring"]:
+                self.assertEqual(set(item), {"address", "ttl", "days_left"})
+                self.assertIsInstance(item["days_left"], int)
         finally:
             cleanup(root)
-
-    def _assert_shape(self, report, registry) -> None:
-        self.assertEqual(set(report), {"now", "expired", "pending", "expiring", "counts"})
-        self.assertIsInstance(report["now"], str)
-        self.assertTrue(report["now"].endswith("Z"))
-        self.assertEqual(
-            set(report["counts"]), {"expired", "pending", "expiring", "total"}
-        )
-        self.assertEqual(report["counts"]["expired"], len(report["expired"]))
-        self.assertEqual(report["counts"]["pending"], len(report["pending"]))
-        self.assertEqual(report["counts"]["expiring"], len(report["expiring"]))
-        self.assertEqual(report["counts"]["total"], len(registry.entries))
-        for address in report["expired"] + report["pending"]:
-            self.assertIsInstance(address, str)
-        for item in report["expiring"]:
-            self.assertEqual(set(item), {"address", "ttl", "days_left"})
-            self.assertIsInstance(item["days_left"], int)
 
 
 if __name__ == "__main__":

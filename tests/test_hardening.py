@@ -4,7 +4,7 @@ Covers: key-absence downgrade (probe B.9/B.10), predictor support triple-
 counting and tampered state (E.1/E.2/E.6), knowledge traversal/pin drift
 (F.3/G.1/G.2), address trailing-newline (C.7), semver leading-zero /
 Unicode digits (C.6/H.7/H.8), strict TTL form (C.8), and the additive
-``precision`` metric.  Roots are temporary directories via ``helpers.tmp_root``.
+``precision`` metric.  Roots are plain ``the temporary tree`` dirs via helpers.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.address import parse_address
 from core3.bootstrap import bootstrap
@@ -29,7 +30,7 @@ from core3.registry import Registry, sign_entry
 from helpers import (
     FIXED_KEY,
     FIXED_TIME,
-    REPO_ROOT,
+    WORKSPACE_ROOT,
     cleanup,
     fixed_clock,
     make_entry,
@@ -236,14 +237,14 @@ class KnowledgePinTests(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     KnowledgeRef(ref=bad)
         with self.assertRaises(ValidationError):
-            KnowledgeRef(ref=str(REPO_ROOT / "secret.txt"))
+            KnowledgeRef(ref=str(WORKSPACE_ROOT / "secret.txt"))
         for good in ("core3/canonical.py", "docs/CORE3_CONTRACT.md", "a/b.txt"):
             with self.subTest(ref=good):
                 self.assertEqual(KnowledgeRef(ref=good).ref, good)
         with self.assertRaises(ValidationError):
             KnowledgeRef(ref="")
 
-    def test_seed_and_virgin_refs_are_relative(self):
+    def test_seed_and_live_refs_are_relative(self):
         seed = json.loads(seed_path().read_text(encoding="utf-8"))
         refs = [
             ref["ref"]
@@ -253,18 +254,14 @@ class KnowledgePinTests(unittest.TestCase):
         self.assertTrue(refs)
         for ref_text in refs:
             KnowledgeRef(ref=ref_text)  # must not raise
-        # Virgin-registry counterpart of the workspace live-registry probe:
-        # every stored knowledge ref must round-trip through KnowledgeRef.
-        root = virgin_root("hard-virginrefs")
+        virgin = virgin_root("hardening-live")
         try:
-            virgin = json.loads(
-                (root / "registry" / "registry.json").read_text(encoding="utf-8")
-            )
-            for entry in virgin["entries"]:
+            live = json.loads((virgin / "registry" / "registry.json").read_text(encoding="utf-8"))
+            for entry in live["entries"]:
                 for ref in entry.get("knowledge", []):
                     KnowledgeRef(ref=ref["ref"], sha256=ref.get("sha256", ""))
         finally:
-            cleanup(root)
+            cleanup(virgin)
 
     def test_verify_catches_changed_knowledge_file(self):
         root = tmp_root("hard-pin")

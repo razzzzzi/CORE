@@ -1,187 +1,222 @@
-# CORE3
+# CORE3 — address-routed registry and router
 
-CORE3 is a **local registry / router / memory layer** for agent workblocks.
-It stores reusable capability entries in an append-only, hash-chained,
-signature-gated registry, routes a plain-language *need* to the semantically
-closest entry (TF-IDF over need profiles, never numeric address adjacency),
-predicts likely needs from learned history, and emits a deterministic index
-for the next agent.
+CORE3 is the **local routing + memory layer** of a two-phase prep/execute system.
+This repository implements that local layer: an append-only, hash-chained registry
+of capability entries, a deterministic TF-IDF router over their need profiles, a
+learned need predictor with a confidence gate, and a generated index that hands
+the next similar-work agent a shorter path.
 
-Standard library only. No network. Python >= 3.11.
+It does **not** implement the H200 burst, GPU economics, networking, web servers,
+or the production two-phase service. It is Python 3.11+ (developed and tested on
+3.12), standard library only.
 
-## What it is / isn't
-
-Is:
-
-- An `x.y.z` addressed registry of entries (`need_profile`, `tools`,
-  `knowledge`, `workflow`, `acceptance`, `confidence`, `version`, `ttl`,
-  `verified_by`), written only through versioned, signed, hash-pinned puts.
-- A semantic router: `get("<need in plain language>")` returns scored entries
-  with `text` / `address` / `tag` components kept separate, so a hint-only
-  (boosts-only) match is visible and rejectable.
-- A learned need predictor with an honest confidence gate (`predict` vs
-  `search`) and the per-block KPI `d = |consumed ∩ predicted| / |consumed|`.
-- A deterministic handoff: `CORE3_INDEX.json` / `.md` regenerated from the
-  registry after every change.
-
-Isn't:
-
-- Not an identity service. Signatures are a local HMAC-SHA256 stand-in
-  (see [Limits](#limits) and `docs/SECURITY.md`), not ed25519.
-- Not embeddings. Retrieval is lexical TF-IDF; paraphrases with no shared
-  tokens can miss.
-- Not a GPU burst / scheduling / pricing system. Out of scope by design.
+> **Thesis.** The address routes, the registry remembers, the router retrieves,
+> and the predictor compounds. A workblock states a need; the registry returns
+> the entry whose need profile is semantically closest; the entry supplies tools,
+> pinned knowledge, a reusable workflow and a domain acceptance gate; the verified
+> outcome is signed back in; and `CORE3_INDEX.md` makes the next block cheaper.
 
 ## Quickstart
 
-```bash
-pip install -e .          # or: pip install .
-core3 bootstrap           # virgin boot: 17 signed seed entries + index
-core3 verify --json       # {"ok": true, ...}
-core3 get "canonical JSON sorted keys sha256 pinning" --k 3 --json
-core3 show 1.1.1 --json
-core3 train 1.2.1 1.1.1   # persist predictor.json; predict is cold until trained
-core3 predict 1.2.1 --top-k 8 --json
+Run from the workspace root. Python 3.11+; no third-party packages.
+
+```powershell
+# 1. Init/seed only (not the regenerate verb): sign seed entries into
+#    registry/, then write CORE3_INDEX.json/.md once
+python -m core3 bootstrap
+
+# 2. Retrieve by need, not by address
+python -m core3 get "canonical JSON sorted keys sha256 pinning" --k 1 --json
+python -m core3 get "semantic similarity ignores numeric adjacency" --k 3 --json
+python -m core3 get "confidence gate predict which needs before the burst" --k 3 --json
+python -m core3 get "append-only registry version ttl human verify" --k 3 --json
+python -m core3 get "how does the next agent use the core3 index" --k 1 --json
+
+# 3. Inspect and verify
+python -m core3 show 1.2.1 --json
+python -m core3 verify --json
+python -m core3 stats --json
+
+# 4. Acceptance
+python -m unittest discover -s tests -v
 ```
 
-Without installing, from a checkout (same commands, `PYTHONPATH=src`):
+The first query is expected to return address `1.1.1`; the last, `7.1.1`. The
+router ranks by text similarity first. Address and tag boosts are hints, never a
+substitute for a semantic match.
 
-```bash
-PYTHONPATH=src python -m core3 bootstrap
-PYTHONPATH=src python -m core3 verify --json
-PYTHONPATH=src python -m core3 get "canonical JSON sorted keys sha256 pinning" --k 1 --json
+Other useful commands:
+
+```powershell
+python -m core3 init --root <dir>          # create an empty registry (--force re-inits)
+python -m core3 bootstrap --root . --seed <file> --json   # seed from a custom seed file
+python -m core3 stale --within-days 30 --json             # entries whose ttl is near/past
+python -m core3 predict 1.2.1 --tags 1.3.2 --json
+python -m core3 train 1.2.1 1.1.1 --json
+python -m core3 measure --predicted 1.1.1,1.2.1 --consumed 1.1.1,1.2.1 --json
+python -m core3 measure --records records.json --json     # batch d/hit-rate over blocks
+python -m core3 sign new_entry.json --out signed.json     # default method: hmac-sha256
+python -m core3 sign new_entry.json --method ed25519 --out signed.json
+python -m core3 put signed.json
+python -m core3 index
+python -m core3 export --out backup.zip --json            # portable registry archive
+python -m core3 import backup.zip --json                  # verify then install under --root
+python -m core3 workflow trajectory.json --json           # induce a routine from a trajectory
+python -m core3 preconstruct --result "R" --address 1.1.1 --tags 6.1.1 --out AGENTS.md --json
+python -m core3 migrate --root . --dry-run --json          # report schema migrations (v1<->v2 ladders); --apply to write
 ```
 
-On Windows PowerShell, set it as `$env:PYTHONPATH = "src"` first. The default
-registry root is the current directory; pass `--root PATH` to use another.
+Every subcommand takes `--json` for canonical machine-readable output; run
+`python -m core3 <command> --help` for the exact flags. `export` deliberately
+refuses to include the private key, so an archive is shareable but not a key
+backup.
 
-### Seed resolution
+`bootstrap` is idempotent for the same key and clock: a second run adds no events
+and leaves the registry hash unchanged. It creates `core3.key` locally on first
+use; that key never needs to be committed.
 
-`bootstrap` finds its seed (`core3.seed/1`) in this order:
+`bootstrap` also writes the index as part of init/seed; after recording new
+entries, regenerate with `python -m core3 index` — bootstrap is not the
+regenerate verb.
 
-1. an explicit `--seed` / `seed_file` argument (must exist);
-2. the bundled package seed `<package>/seed.json` (shipped in the wheel);
-3. `<cwd>/examples/seed/entries.json`;
-4. the workspace-compat path `<pkg-parent-parent>/data/seed/entries.json`.
+Cold predictor by design: in a fresh root with no `predictor.json`,
+`python -m core3 predict ...` returns `mode=search` honestly (no trained
+state to trust). Train first — `python -m core3 train 1.2.1 1.1.1` persists
+`predictor.json`; predict then reads it.
 
-`examples/seed/entries.json` and `src/core3/seed.json` carry the same bytes.
+Seed-count warning: recording new entries grows the registry beyond the
+17-entry seed by design (superset semantics: seed ⊆ registry). Conformance
+asserts seed ⊆ registry, never seed == registry, so a larger registry/index
+count after recording is expected, not drift.
 
-After recording new entries, regenerate the index with
-`python -m core3 index`; `bootstrap` is the init/seed path only and is not
-the regenerate verb. Recording also grows the registry past the seed by
-design — seed ⊆ registry is the superset semantics, never seed == registry.
+## How a lookup works
 
-## CLI
-
-15 subcommands (`core3 --help`, `python -m core3 <command> --help`):
-
-| Command | Purpose |
-| --- | --- |
-| `init [--root PATH] [--force] [--json]` | Initialize an empty registry |
-| `bootstrap [--root PATH] [--json]` | Seed the registry and write the index |
-| `get NEED [--k N] [--address A] [--tags A,B] [--include-pending] [--include-expired] [--min-text F] [--json]` | Semantic retrieval over need profiles |
-| `show ADDRESS [--json]` | Print one entry in full |
-| `predict ADDRESS [--tags A,B] [--top-k N] [--json]` | Predict needs (cold `mode=search` until `train`) |
-| `train ADDRESS NEED... [--tags A,B] [--json]` | Learn one block; persist `predictor.json` |
-| `measure --predicted A,B --consumed A,B [--json]` | Score predicted vs consumed (d KPI) |
-| `verify [--json]` | Chain / snapshot / entry / signature integrity report |
-| `index [--out DIR] [--json]` | Regenerate `CORE3_INDEX.json` + `.md` |
-| `stats [--json]` | Registry counts |
-| `stale [--now ISO] [--within-days N] [--json]` | Read-only sweep: expired / pending / expiring |
-| `sign FILE [--key-file PATH] [--by NAME] [--out PATH]` | Seal + sign one entry JSON |
-| `put FILE [--allow-unsigned]` | Write a signed entry into the registry |
-| `workflow FILE [--json]` | Induce a workflow routine from a trajectory |
-| `preconstruct --result TEXT --address A [--tags A,B] [--out PATH] [--json]` | Build a PRE_CONSTRUCT |
-
-Exit codes: `0` success, `1` handled error (`error: ...` on stderr),
-`2` argparse usage error. JSON output is canonical JSON plus a newline.
-
-The predictor is cold by design: a fresh root has no `predictor.json`, so
-`predict` returns `mode=search` until you train one with
-`python -m core3 train ADDRESS NEED...`, which persists `predictor.json`
-for later `predict` calls to read.
+1. Write the need as plain capability language, for example
+   `"append-only registry version ttl human verify"`.
+2. `registry.get(need, k=3)` builds a TF-IDF index over signed entries. The
+   document is title + need profile (weighted 2x) + tool names + knowledge refs +
+   workflow + acceptance spec.
+3. Score = cosine similarity + address boost (same domain `+0.10`, same `x.y`
+   `+0.18`, exact address `+0.35`) + tag overlap (`+0.12` per shared tag, max
+   `+0.36`). Pending and expired entries are filtered unless explicitly included.
+4. Results are `Scored(entry, score, components)`, sorted by score descending,
+   tie-broken by address string.
+5. The top entry supplies the workflow, tools and acceptance gate for the block.
+6. The verified outcome is recorded as a new signed entry, then the index is
+   regenerated via `python -m core3 index`.
 
 ## Architecture map
 
-```
-data seed (core3.seed/1)
-  bootstrap.load_seed -> Entry.from_dict -> seal -> sign_entry
-    -> Registry.put (validate -> semver -> signature -> seal -> append)
-    -> RegistryStore: registry/events.jsonl (hash chain)
-                      registry/registry.json (canonical snapshot)
-                      registry/registry.json.sha256 (sidecar)
-    -> TfidfIndex: score = cosine(text) + address/tag boosts
-    -> NeedPredictor (predict vs search gate) + metrics (d)
-    -> PreConstruct (8-step loop, deterministic AGENTS.md)
-    -> CORE3_INDEX.json / .md (handoff to the next agent)
-```
-
-Modules and invariants are documented in `docs/ARCHITECTURE.md`; the
-authoritative contract is `docs/CORE3_CONTRACT.md`. When these documents
-disagree, `AGENTS.md` wins for procedure and the generated index wins for
-content; this README is context only — it is not the entry point and is
-not in the mandatory read_first for next-work blocks.
-
-| Module | Responsibility |
+| Path | Responsibility |
 | --- | --- |
-| `core3/canonical.py` | Canonical JSON, SHA-256, ISO time, strict dup-key/NFC loaders |
-| `core3/address.py` | `x.y.z` addresses, domains, tags |
-| `core3/models.py` | `Entry` and nested dataclasses (strict `from_dict`) |
-| `core3/store.py` | Append-only event log + canonical snapshot |
-| `core3/registry.py` | Write gates, read API, integrity report |
-| `core3/retrieval.py` | TF-IDF router with component scores |
-| `core3/predictor.py` / `metrics.py` | Need prediction gate, d KPI |
-| `core3/clusters.py` | Learned y/z sections (k-means over TF-IDF) |
-| `core3/workflow.py` | Workflow induction from trajectories |
-| `core3/preconstruct.py` | PRE_CONSTRUCT + deterministic `AGENTS.md` |
-| `core3/bootstrap.py` | Seed -> registry -> index pipeline |
-| `core3/workpackage.py` | WORKNNN package validation + PreConstruct bridge |
-| `core3/cli.py`, `__main__.py` | Operator surface |
+| `core3/errors.py` | `Core3Error`, `ValidationError`, `NotFoundError`, `ConflictError`, `SignatureError`, `IntegrityError`. |
+| `core3/canonical.py` | `canonical_json`, `canonical_bytes`, `sha256_hex`, `hash_obj`, `hash_file`, UTC ISO helpers, `is_expired`. |
+| `core3/address.py` | `Address`, `parse_address`, `normalize_tags`, `DOMAINS`, `domain_name`, `section_key`, `address_sort_key`. |
+| `core3/models.py` | `Entry`, `ToolRef`, `KnowledgeRef`, `WorkflowStep`, `Acceptance`, `Confidence`, `VerifiedBy`, `GATE_KINDS`. |
+| `core3/store.py` | `RegistryStore`: append-only `events.jsonl`, hash chain, replay, canonical snapshot sorted by numeric address key plus `.sha256` sidecar. |
+| `core3/registry.py` | `Registry`: init/open/get/put/verify/stats, strict semver, TTL and signature write gates, HMAC signing helpers. |
+| `core3/signatures_ed25519.py` | Pure-Python RFC 8032 ed25519 `sign`/`verify`/`keypair_from_seed`; the asymmetric alternative to the default HMAC gate. |
+| `core3/retrieval.py` | `NeedQuery`, `Scored`, `TfidfIndex`, `tokenize`, `entry_document`, `build_vectors`; address/tag boosts. |
+| `core3/predictor.py` | `NeedPredictor`: learned `P(needs \| CORE3, history)`, `Prediction`, confidence gate, persistence. |
+| `core3/metrics.py` | `d_score`, `full_cover`, `measure`, `jit_retrievals_per_block`; per-block KPI and cost table. |
+| `core3/clusters.py` | `ClusterModel`, `recluster`, `similar_addresses`, `learned_sections`; learned y/z sections. |
+| `core3/workflow.py` | `induce_workflow`, `workflow_signature`, `workflow_similarity`, `describe_workflow`; AWM-style routines. |
+| `core3/preconstruct.py` | `PreConstruct`, `build_preconstruct`, `render_agents_md`, `write_preconstruct`, `BUDGET_DEFAULTS`. |
+| `core3/bootstrap.py` | `load_seed`, `bootstrap`, `generate_index`, `render_index_md`, `write_index`; seed to registry to index. |
+| `core3/pathpolicy.py` | One syntactic workspace-path policy shared by knowledge refs and workpackage paths (no absolute paths, no `..`, backslash counts as a separator). |
+| `core3/workpackage.py` | `WORKNNN.json` + `WORKFLOW.json` drop-protocol validation and the package-to-PRE_CONSTRUCT bridge. |
+| `core3/cli.py`, `core3/__main__.py` | `python -m core3 ...` operator surface, canonical JSON output, explicit exit codes. |
+| `src/core3/seed.json` | 17 provisional entries across all 7 domains (bundled package seed; copies at `examples/seed/entries.json` and `tests/fixtures/seed.json`); bootstrap fills timestamps, knowledge hashes and signatures. |
+| `tests/` | `unittest` acceptance suite; run from the workspace root. |
 
-## Work packages (drop protocol)
+## The address scheme: `x.y.z`
 
-A dropped `WORKNNN.json` plus `WORKFLOW.json` is one executable workblock.
-Work is routed, executed inside a disjoint ownership write-set, gated by an
-independently re-run acceptance command, recorded as a signed outcome entry,
-and closed with `WORKNNN.result.json`. See `docs/WORKFLOW.md` for the human
-explanation and `examples/work-packages/` for the schema + worked examples.
+- `x` is the domain: `1` coding, `2` art, `3` research, `4` data, `5` refactor,
+  `6` ops, `7` meta.
+- `y` is the big section and `z` the specific section inside it.
+- An entry has one **primary** address plus optional **tags** (also addresses)
+  for genuinely cross-domain needs: `"address": "6.1.1", "tags": ["1.2.1"]`.
+- Address validity is `^[1-9][0-9]*\.[1-9][0-9]*\.[1-9][0-9]*$`. Zero-padded or
+  zero-valued segments are rejected.
 
-## Limits (honest)
+An address is a routing key, not a claim of similarity. **Numeric adjacency is
+not semantic similarity.** `1.13.7482` and `1.13.7483` may be unrelated. The
+router uses text over need profiles, and `clusters.py` re-learns `y/z` groupings
+so fixed section numbers do not ossify. Primary-plus-tags covers blocks that span
+domains; learned clusters are labels, not new addresses.
 
-- **Signature is a local HMAC stand-in, NOT ed25519.** `hmac-sha256` over the
-  content hash authenticates this workspace's own writes only; it is not a
-  human-owner identity proof. See `docs/SECURITY.md`.
-- **TF-IDF is lexical.** No stemming, no embeddings; unseen vocabulary misses.
-  Rephrase, or use an address/tag hint — and reject hint-only matches
-  (`text` component near zero).
-- **Predictor is cold by design.** A fresh root has no `predictor.json`, so
-  `predict` returns `mode=search` until `train` persists evidence. Low
-  support must never be dressed up as a prediction.
-- **`d < 1` always, with JIT fallback.** Prep knows most needs, not all;
-  retrieval at execute time is the designed fallback, not a failure.
-- **Local layer only.** No GPU burst, scheduling, pricing, networking, or
-  server code lives here.
-- **Signed-payload boundary.** The signature covers the stable payload
-  (address, tags, title, need_profile, tools, knowledge, workflow,
-  acceptance, version, ttl). `confidence` and `verified_by` provenance fields
-  are advisory bookkeeping, deliberately outside the signed payload.
+## The learning loop
 
-Since 1.0.0, JSON loaders reject duplicate keys (including NFC-colliding
-keys) and NFC-normalize strings on load (`core3.canonical.strict_loads`).
+The eight-step loop is `RESULT -> PERCEIVE -> NEED -> RETRIEVE -> ACT -> VERIFY
+-> CONVERGE -> ESCALATE`.
 
-## Development
+`python -m core3 index` regenerates `CORE3_INDEX.json` and `CORE3_INDEX.md`
+from the registry plus the seed `index_meta` (`how`, `what`, `handoff`);
+`bootstrap` writes the index only as part of init/seed, not as the regenerate
+verb after recording. The machine-readable `handoff` names
+`next-similar-work` as the consumer. Read order: `CORE3_INDEX.md` wins for
+content and `AGENTS.md` wins for procedure — together they are the entry
+point; this `README.md` is context, not the entry point, and is not in the
+mandatory `read_first` for next-work blocks. A next agent reads the index
+first, turns its block into a need, calls `registry.get`, reuses the matching
+entry's tools/workflow/acceptance, and records the outcome as a new signed entry.
+That is why the index is the compounding asset: each verified block leaves
+retrieval evidence for the next one, and `d = |consumed intersect predicted| /
+|consumed|` measures how much search work was actually saved.
 
-```bash
-pip install -e .
-python -m unittest discover -s tests -v
-ruff check src tests
-ruff format --check src tests
+The predictor is a learned cache over need-space. It predicts only when support
+and confidence clear the gate; otherwise it returns `mode="search"` with a
+reason. Cold by design: a fresh root has no `predictor.json`, so predict
+returns `mode=search` until `python -m core3 train 1.2.1 1.1.1` persists
+trained state. Prep is allowed to know **most** needs, never all of them.
+
+## Honest limits
+
+- **Signatures are local, not production identity.** `hmac-sha256` — the
+  default — is a shared-secret stand-in: the `core3.key` file authenticates
+  writes inside this workspace and keeps the chain honest for local development,
+  but it is not a human/owner identity gate. `ed25519` is also supported
+  (`python -m core3 sign new_entry.json --method ed25519`): a real asymmetric
+  RFC 8032 scheme, pure Python, verifiable by a third party from the public key
+  alone — but its big-integer arithmetic is not constant-time, so it is a local
+  trust anchor, not a hardened identity system. State which method a signed
+  entry uses whenever it is discussed.
+- **The router defaults to TF-IDF, not embeddings.** It is lexical: shared
+  tokens are required (a character n-gram fallback below the text floor
+  rescues near-misses and CJK runs). BM25 is selectable per index/call but is
+  **not** the default (see `core3/retrieval.py`). It is deterministic and
+  offline by design, but a paraphrase with no shared vocabulary can miss.
+  Address/tag boosts are small supplements, not semantic rescue.
+- **Prep knows most needs, not all.** `PRE_CONSTRUCT` and the rendered
+  `AGENTS.md` are best-effort crystallization, not closed specifications. The JIT
+  fallback must stay in every execution; `d < 1` always, by construction.
+- **The predictor can be overconfident.** Low support must fall back to search.
+  Wrong needs hardened into `AGENTS.md` waste an execution turn, so verify before
+  crystallizing.
+- **Clusters are a heuristic.** Pure-Python k-means over sparse TF-IDF vectors
+  gives advisory labels, not a corrected ontology.
+- **Out of scope:** the GPU burst, scheduling, networking, production
+  ed25519/TEE identity (the `ed25519` method here is a local trust anchor, not an
+  owner-identity service), art-critic automation, and the economics of the
+  two-phase system. This is the local registry/router layer only.
+
+## Files and links
+
+- `CORE3_INDEX.md` — generated handoff (written by `bootstrap` / `index`;
+  not committed): thesis, loop, domain tables, how/what, traps. Entry point
+  with `AGENTS.md` (index wins for content, AGENTS wins for procedure):
+  read this first as the next agent.
+- [AGENTS.md](AGENTS.md) — operating instructions for the next similar-work
+  subagent: the loop, query patterns, reuse rules, gates, sign/put, escalation.
+- [docs/CORE3_CONTRACT.md](docs/CORE3_CONTRACT.md) — authoritative interfaces and
+  acceptance.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — data flow and module invariants.
+- [docs/SECURITY.md](docs/SECURITY.md) — threat model, key handling, verify semantics.
+- [docs/WORKFLOW.md](docs/WORKFLOW.md) — the WORKNNN drop protocol for humans.
+- [src/core3/seed.json](src/core3/seed.json) — the 17 provisional entries (bundled seed).
+
+Regenerate the index after any registry change:
+
+```powershell
+python -m core3 index
 ```
-
-Config: `pyproject.toml` (`[tool.ruff]`: line-length 100, target py311,
-select E/F/I/UP/B). Tests are `unittest`-only, deterministic, offline.
-
-## License
-
-MIT (see `LICENSE`). Model weights, if any, are a separate MIT artifact and
-are not bundled in this package.

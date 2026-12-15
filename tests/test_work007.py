@@ -18,6 +18,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.errors import ValidationError
 from core3.models import Acceptance
@@ -31,11 +32,10 @@ from core3.workpackage import (
     validate_package,
     validate_workflow,
 )
-from helpers import FIXED_KEY, REPO_ROOT, cleanup, tmp_root, virgin_root
+from helpers import WORKSPACE_ROOT, cleanup, tmp_root, virgin_root
 
-EXAMPLES_DIR = REPO_ROOT / "examples" / "work-packages"
-
-EXPECTED_WORK_IDS = [f"WORK{number:03d}" for number in range(1, 11)]
+EXPECTED_WORK_IDS = [f"WORK{number:03d}" for number in range(1, 22)]
+WORK_PACKAGES = WORKSPACE_ROOT / "examples" / "work-packages"
 
 
 def load_json(path: pathlib.Path) -> dict:
@@ -43,11 +43,11 @@ def load_json(path: pathlib.Path) -> dict:
 
 
 def workflow_doc() -> dict:
-    return load_json(EXAMPLES_DIR / "WORKFLOW.json")
+    return load_json(WORK_PACKAGES / "WORKFLOW.json")
 
 
 def work001_pkg() -> dict:
-    return load_json(EXAMPLES_DIR / "WORK001.json")
+    return load_json(WORK_PACKAGES / "WORK001.json")
 
 
 class WorkflowValidationTests(unittest.TestCase):
@@ -85,11 +85,11 @@ class WorkflowValidationTests(unittest.TestCase):
 
 
 class RealPackageValidationTests(unittest.TestCase):
-    def test_work001_to_work010_validate_clean(self):
+    def test_work001_to_work021_validate_clean(self):
         checked = 0
         failures = []
         for work_id in EXPECTED_WORK_IDS:
-            path = EXAMPLES_DIR / f"{work_id}.json"
+            path = WORK_PACKAGES / f"{work_id}.json"
             if not path.exists():
                 # Sibling still pending at run time: skip only that file.
                 continue
@@ -224,18 +224,10 @@ class StrictLoaderTests(unittest.TestCase):
 
 
 class BuildBridgeTests(unittest.TestCase):
-    """The seed entry comes from a virgin registry (shipped seed fixture)."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls._virgin = virgin_root("work007-virgin")
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cleanup(cls._virgin)
-
     def seed_entry(self):
-        entry = Registry.open(self._virgin, key=FIXED_KEY).get_by_address("1.1.1")
+        root = virgin_root("work007-entry")
+        self.addCleanup(cleanup, root)
+        entry = Registry.open(root).get_by_address("1.1.1")
         self.assertIsNotNone(entry)
         return entry
 

@@ -1,78 +1,68 @@
 # Changelog
 
-All notable changes to CORE3 are documented here. Dates are UTC.
-Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
-versions follow [SemVer](https://semver.org/).
+## 1.1.0 — audit-fix batch WORK011–WORK021
 
-## [1.0.0] - 2026-12-15
+Security / integrity:
 
-First production release: the complete local registry/router/memory system,
-plus the WORK001–010 hardening batch, shipped as a clean-room package
-(src-layout, stdlib-only, no network).
+- Concurrency lock + compare-and-swap on registry writes (WORK011):
+  two writers can no longer interleave a corrupt chain; store,
+  predictor and preconstruct writes are atomic (temp + replace).
+- Real asymmetric provenance (WORK012): pure-Python RFC 8032 ed25519
+  (`core3/signatures_ed25519.py`) as an alternative to the default
+  HMAC gate. Signature payload is extended to cover confidence and
+  verifier provenance; third-party verifiable from the public key.
+  Honest limit: big-integer arithmetic is not constant-time.
+- Tombstone / event compaction (WORK016): store gains delete/tombstone
+  handling and a verified compaction path under the write lock.
+- Schema migration ladders (WORK019): `core3.migrate` stamps
+  v1<->v2 for registry, predictor, seed and index documents with
+  dry-run reports, identical content hashes, and tolerant read-back.
+- Path policy unification (WORK013): one syntactic workspace-path
+  policy (`core3/pathpolicy.py`) shared by knowledge refs and
+  workpackage paths; symlink-escape pins fail verify; numeric tag
+  ordering with a zero-impact hash-stability guard; strict canonical
+  timestamps; one pending definition across stats/verify; rejected
+  entries invisible to retrieval.
 
-### Core system
+Retrieval / predictor:
 
-- Append-only, hash-chained registry (`events.jsonl` + canonical snapshot +
-  sidecar) with version/TTL/signature write gates and a four-check
-  `verify_integrity` report (chain, snapshot, entries, signatures).
-- TF-IDF semantic router over need profiles with address/tag boosts kept as
-  separate score components; pending/expired entries hidden by default;
-  `get --min-text` text-score floor (WORK004).
-- Learned need predictor with a confidence gate (`predict` vs cold
-  `search`), persisted `predictor.json` via `train` (WORK003), and the
-  d-KPI metrics suite (`measure`, `jit_retrievals_per_block`).
-- Learned y/z clusters (deterministic k-means over TF-IDF vectors), AWM-style
-  workflow induction, and PRE_CONSTRUCT / `AGENTS.md` rendering.
-- Deterministic seed→registry→index bootstrap (idempotent) with the
-  generated-artifact pin convention (WORK005): index files are never
-  knowledge-pinned.
-- `stale` read-only TTL sweep (WORK006) and `workpackage` validation +
-  PreConstruct bridge for drop-protocol packages (WORK007).
-- 15-command CLI (`init`, `bootstrap`, `get`, `show`, `predict`, `train`,
-  `measure`, `verify`, `index`, `stats`, `stale`, `sign`, `put`, `workflow`,
-  `preconstruct`); canonical JSON output, exit codes 0/1/2.
+- Retrieval v2 (WORK015): BM25 scorer selectable per index/call
+  (TF-IDF remains the default), character n-gram fallback for
+  near-misses, CJK-aware tokenization, and an index cache (repeated
+  searches do not rebuild; `put` invalidates). Embedding backend
+  deferred (needs an owner decision on a local model artifact).
+- Predictor journal (WORK017): append-only outcome journal in
+  `registry.py`, validated JIT calibration table, `record_outcome`
+  feedback convenience, precision metric in `measure`.
+- Clusters/workflow geometry (WORK018).
 
-### WORK001–010 batch (summarized)
+CLI / publishing:
 
-- **WORK001** — JSON loaders reject duplicate keys (incl. NFC-colliding keys)
-  and NFC-normalize strings on load (`canonical.strict_loads`, wired into
-  models/store/bootstrap/predictor/cli/preconstruct loaders).
-- **WORK002** — `verify` report surfaces pending-entry count/addresses
-  (additive; never affects `ok`).
-- **WORK003** — Predictor training CLI: `train` persists `predictor.json`,
-  `predict` reads it; cold roots honestly answer `mode=search`.
-- **WORK004** — Retrieval text-score floor API (`min_text_score` /
-  `get --min-text`) so hint-only matches can be filtered out.
-- **WORK005** — Generated-artifact pin convention: `CORE3_INDEX.json/.md`
-  left unpinned by design; "index, not bootstrap" wording for regeneration.
-- **WORK006** — `registry.stale_report` + `stale` CLI: expired / pending /
-  expiring sweep, read-only.
-- **WORK007** — `core3/workpackage.py`: validate `WORKNNN.json` packages and
-  bridge them to `PreConstruct`.
-- **WORK008** — Docs coherence: index-not-bootstrap regeneration wording,
-  `read_first` split (index wins for content, `AGENTS.md` for procedure),
-  predictor-cold notes.
-- **WORK009** — Semantic-embedding spike (research): TF-IDF limits assessed,
-  vector-backend design documented; no embedding shipped — TF-IDF remains
-  the 1.0.0 router.
-- **WORK010** — Batch integration: CLI wiring for the above, knowledge
-  re-pins, one index regeneration, outcome entries signed for the batch,
-  full suite re-run, all packages closed with result files.
+- CLI consistency (WORK014): `bootstrap --seed`, `sign --root` key
+  minting, honest `put` output (human by default, JSON with
+  `--json`), batch `measure --records`, `export`/`import` round-trip
+  (the archive never contains the private key).
+- Publishing hygiene (WORK020): docs aligned with shipped code
+  (Python >=3.11 floor, strict semver, every documented verb/flag
+  exists), JCS RFC 8785 number mode as opt-in (`number_mode="jcs"`;
+  default mode byte-identical, v1 hashes unchanged), CI matrix and
+  trusted-publishing stub shipped.
+- Closeout (WORK021): outcome recording for the batch, audit-log and
+  knowledge-indexing follow-ups documented.
 
-### Honest notes
+Shipped-suite notes: clean-room adaptations replace live-workspace
+asserts with virgin-boot fixtures (test_conformance, test_bootstrap,
+test_hardening, WORK001/004/006/007/013/015); work-package examples
+for WORK001–WORK021 validate under the strict allowlist; tests use
+stdlib `tempfile` roots via `tests/helpers.tmp_root`.
 
-- Signatures are a local HMAC-SHA256 stand-in, **not** ed25519 identity
-  (see `docs/SECURITY.md`). `confidence` and `verified_by` provenance fields
-  sit outside the signed payload by design.
-- The predictor starts cold by design; `d < 1` is expected and JIT retrieval
-  at execute time is the designed fallback.
-- TF-IDF is lexical only; the WORK009 spike is a design note, not a shipped
-  embedding backend.
-- This release was produced in a single workspace build; CI on this
-  repository had not yet run at ship time. The shipped suite targets a
-  clean-room green run (no sandbox coupling); if a platform exposes a
-  runner-specific failure, that blocks the next patch release, not this
-  tag's honesty.
-- `docs/CORE3_CONTRACT.md` is shipped verbatim as the historical spec,
-  including its era-specific sandbox note; current behavior is defined by
-  the code, `docs/ARCHITECTURE.md`, and `docs/SECURITY.md`.
+## 1.0.0 — initial CORE3
+
+Append-only hash-chained registry with HMAC-signed entries, TF-IDF
+router with address/tag boosts, learned need predictor with a
+confidence gate, learned y/z clusters, workflow induction,
+PRE_CONSTRUCT + AGENTS.md rendering, bootstrap/index pipeline, and
+the WORKNNN drop protocol (WORK001–WORK010: strict JSON loading with
+NFC normalization, key-absence fail-closed verify, cold-predictor
+CLI, min-text floor, generated-artifact pin convention, stale sweep,
+workpackage validation, docs coherence, preconstruct strict reload).

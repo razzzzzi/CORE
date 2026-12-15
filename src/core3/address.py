@@ -15,6 +15,15 @@ from .errors import ValidationError
 
 ADDRESS_PATTERN = re.compile(r"^[1-9][0-9]*\.[1-9][0-9]*\.[1-9][0-9]*\Z")
 
+#: WORK013/F-17 bound: each address segment carries at most this many digits
+#: (value <= 999999999).  Generous enough never to break live/test addresses
+#: such as ``1.13.7482`` while keeping a hand-typed 40-digit segment from
+#: silently becoming a distinct address.  Enforced in ``Address.__post_init__``
+#: (so tuple construction is bounded too); ``ADDRESS_PATTERN`` stays unbounded
+#: so pattern-matching callers keep their historical semantics.
+MAX_SEGMENT_DIGITS = 9
+MAX_SEGMENT_VALUE = 10**9 - 1
+
 DOMAINS: dict[int, str] = {
     1: "coding",
     2: "art",
@@ -49,6 +58,11 @@ class Address:
                 )
             if value <= 0:
                 raise ValidationError(f"Address.{label}: must be greater than zero, got {value}")
+            if value > MAX_SEGMENT_VALUE:
+                raise ValidationError(
+                    f"Address.{label}: segment exceeds {MAX_SEGMENT_DIGITS} digits "
+                    f"(must be <= {MAX_SEGMENT_VALUE}), got {value}"
+                )
 
     def __str__(self) -> str:
         """Return the canonical ``"x.y.z"`` form."""
@@ -90,11 +104,24 @@ def parse_address(value: "Address | str | tuple[int, int, int]") -> Address:
     return Address.parse(value)
 
 
-def normalize_tags(values: Iterable[str | Address] | str | None) -> list[str]:
-    """Return sorted, de-duplicated canonical address strings for ``values``.
+def normalize_tags(
+    values: Iterable[str | Address] | str | None,
+    *,
+    exclude: "str | Address | None" = None,
+) -> list[str]:
+    """Return numerically sorted, de-duplicated canonical addresses.
 
     ``None`` becomes ``[]`` and a single string is treated as one tag.  Every
     tag must be a valid address; anything else raises :class:`ValidationError`.
+
+    WORK013/F-08: sort is numeric via :func:`address_sort_key`, so
+    ``1.2.9`` precedes ``1.2.10`` (a lexicographic sort inverted them).
+    Live-impact was measured before landing: 0 of 28 live entries had a tag
+    order change, so no stored ``content_hash`` changes.
+
+    WORK013/F-17: ``exclude`` drops one address (an entry's own address);
+    passing it makes self-tags impossible through this helper, and
+    ``Entry`` rejects a self-tag explicitly as well.
     """
     if values is None:
         return []
@@ -105,8 +132,11 @@ def normalize_tags(values: Iterable[str | Address] | str | None) -> list[str]:
             source = iter(values)
         except TypeError as exc:
             raise ValidationError(f"tags must be iterable, got {type(values).__name__}") from exc
+    excluded = None if exclude is None else str(Address.parse(exclude))
     tags = {str(Address.parse(value)) for value in source}
-    return sorted(tags)
+    if excluded is not None:
+        tags.discard(excluded)
+    return sorted(tags, key=address_sort_key)
 
 
 def address_sort_key(value: "Address | str | tuple[int, int, int]") -> tuple[int, int, int]:

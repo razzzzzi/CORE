@@ -1,107 +1,89 @@
 # CORE3 security model
 
-Status: shipped with CORE3 1.0.0. This document states what the local
-integrity machinery does and does not guarantee. Read it before treating a
-`verify` PASS as an identity claim.
+Scope: the local registry/router layer. CORE3 is a local trust anchor for
+one workspace, not a production identity service. Read this before relying
+on a signature for anything beyond local integrity.
 
-## Threat model
+## Signatures: what they do and do not prove
 
-CORE3 protects one thing: the integrity of a **local** registry against
-accidental corruption and casual tampering. It does not authenticate a human
-or organization.
+- **Default `hmac-sha256` (legacy).** A shared-secret stand-in:
+  `hmac.new(key, content_hash.encode(), sha256).hexdigest()` over the
+  sealed stable payload. The `core3.key` file (32 random bytes, 64 hex
+  chars) authenticates writes inside one workspace root and keeps the
+  hash chain honest for local development. It is **not** a
+  human/owner identity proof: anyone holding the key can sign.
+  **`ed25519` (supported, `--method ed25519`).** A real asymmetric
+  RFC 8032 scheme (pure Python, `core3/signatures_ed25519.py`): the
+  signature is `ed25519:<key_id>:<sighex>` over the extended payload
+  (stable payload plus `{confidence, verified_by{by, method, at}}`),
+  verifiable by a third party from the public key alone. Honest limit:
+  Python big-integer arithmetic is **not constant-time**, so treat it as
+  a local trust anchor, not a hardened identity system. State the
+  chosen method whenever a signed entry is discussed.
+- **Signed-payload boundary.** By design the HMAC-signed stable payload
+  covers only `address, tags, title, need_profile, tools, knowledge,
+  workflow, acceptance, version, ttl`. `confidence` and
+  `verified_by.by` / `method` / `at` sit outside it for HMAC, so
+  reputation statistics and provenance stamps are advisory bookkeeping,
+  not signed facts. (The ed25519 extended payload does cover them.)
+  Treat a polite `by` or padded hit counts as untrusted until
+  independently corroborated.
 
-- **In scope:** bit-rot, torn writes, hand-edits to `registry/registry.json`
-  or `registry/events.jsonl`, stale pins, unsigned or wrong-version writes,
-  expired entries silently being reused.
-- **Out of scope:** a malicious holder of `core3.key`, an attacker who can
-  rewrite both the snapshot and its sidecar and re-sign the chain, network
-  attacks (there is no network code), and side channels.
+## Key handling
 
-## The key file (`core3.key`)
+- `bootstrap` creates `<root>/core3.key` on first use (or loads it when
+  present) and persists an explicitly supplied key there so later runs
+  agree. `sign` mints `<root>/core3.key` when `--key-file` is absent.
+- **Never commit `core3.key`, `registry/`, or a live `predictor.json`.**
+  `.gitignore` covers all three (plus `CORE3_INDEX.json/.md`).
+  `export` deliberately never includes the private key — an archive is
+  shareable but is not a key backup (it carries only a key
+  fingerprint).
+- Deleting the key **fails closed**: whenever any entry is `signed` and
+  no key is loaded, `verify` reports `signatures: false` rather than
+  silently downgrading. Deleting the key must never make a
+  forged-but-consistent registry verify.
+- A bootstrap with a *different* pre-existing key refuses to mix
+  signatures (`bootstrap: ... holds a different key`).
 
-`core3.key` is a 64-hex-character (32-byte) symmetric key stored in the
-registry root. It is the local trust anchor:
+## What `verify` guarantees (and what it does not)
 
-- `generate_key` creates it on first `bootstrap` / `sign`; `load_key` reads
-  it back. Signatures are
-  `hmac.new(key, content_hash.encode(), sha256).hexdigest()`.
-- **Never commit `core3.key`.** It is gitignored. Anyone holding the key can
-  sign arbitrary entries that verify — treat it like a private key.
-- **Deleting the key fails closed.** When any entry is `signed` and no key is
-  loaded, `verify_integrity` reports `signatures: false` and `ok: false`.
-  Deleting the key must never make a forged-but-consistent registry verify.
-- Back up the key with the registry if you need to keep verifying historical
-  entries; losing it means signed entries can no longer be signature-checked
-  (content hashes and the event chain still are).
+`python -m core3 verify --json` re-checks, independently:
 
-## HMAC stand-in ≠ ed25519
+- **chain** — every event `prev` link and event hash (genesis = 64
+  zeros); malformed JSON fails.
+- **snapshot** — `registry.json` bytes hash to the `.sha256` sidecar;
+  entries sorted by numeric address key, canonical bytes.
+- **entries** — each entry's `content_hash` recomputes from its stable
+  payload; knowledge pins that exist on disk must still match their
+  pinned `sha256` (a synthetic pin escaping the root via symlink fails
+  here).
+- **signatures** — every applicable signature verifies against the
+  loaded key/keyring (fail-closed when signed entries exist and no key
+  is loaded).
 
-The signature is a **local HMAC-SHA256 stand-in** for a production ed25519
-human/owner signature. It proves "written with this workspace's key", nothing
-more. It does not prove who a person is, it provides no third-party
-verifiability (verification needs the secret key), and it must never be
-presented as production identity. Migrating to ed25519 would change
-`core3.registry` key handling and is a deliberate, separate step.
-
-## What `verify` guarantees (and doesn't)
-
-`python -m core3 verify` (see `core3.registry.Registry.verify_integrity`)
-checks, in order:
-
-1. **Chain** — every event's `prev` equals the previous event's `hash`;
-   genesis is 64 zeros; each event hash covers the event without `hash`.
-   Malformed JSON lines fail here.
-2. **Snapshot** — `registry/registry.json` bytes hash to the
-   `registry/registry.json.sha256` sidecar, and the snapshot equals a replay
-   of the event log.
-3. **Entries** — each entry's `content_hash` recomputes over its stable
-   payload; non-empty `knowledge[].sha256` pins are rechecked against files
-   under the root (mismatch or missing file fails).
-4. **Signatures** — each `signed` entry's signature verifies against the
-   sealed content hash with the loaded key. Fail-closed when no key is
-   available (above).
-5. **Pending visibility** — `pending` / `pending_addresses` are additive
-   reporting only; they never change `ok`.
-
-`verify` does **not** guarantee:
-
-- that `confidence` or `verified_by.by` / `method` / `at` are authentic —
-  those fields are **outside the signed stable payload** by design
-  (advisory bookkeeping; treat polite provenance stamps and padded hit
-  counts as untrusted);
-- that knowledge files exist where a pin is empty (empty pins are left to
-  bootstrap and are not failures);
-- anything about entries written with `--allow-unsigned` (local dry runs
-  only; `put` rejects unsigned entries by default);
-- freshness beyond TTL checks — an expired entry is hidden from reads unless
-  `--include-expired`, and `stale` reports it; that is policy, not forgery
-  detection.
+Tampering with `registry.json` (one appended byte) or `events.jsonl`
+(one flipped byte) flips `ok` to `false` with structured errors and
+exit 1 — never a traceback. `verify` does **not** prove who a human
+author was, does not validate knowledge refs whose files are absent
+(missing refs warn at write time, then stay unpinned), and does not
+NFC/... — see `docs/ARCHITECTURE.md` for the full invariant list.
+Duplicate JSON keys are rejected by the strict loader everywhere (no
+silent last-wins); canonical hashing NFC-normalizes decoded strings.
 
 ## Pin model
 
-- Entries are sealed: `content_hash` = SHA-256 of the canonical stable
-  payload. `knowledge[].sha256` pins the exact bytes of a referenced file at
-  recording time; `verify` rechecks them.
-- Generated artifacts (`CORE3_INDEX.json` / `.md`) are **never pinned**:
-  they embed the snapshot hash and `generated_at`, so a pin would re-stale on
-  every regeneration. Their pins stay `""` by design (see
-  `docs/ARCHITECTURE.md`, "Generated-artifact pin convention").
-- Snapshot writes are atomic (sibling temp file + `os.replace`) with a
-  `.sha256` sidecar verified on read.
-
-## JSON parsing hygiene (1.0.0)
-
-All shipped loaders go through `core3.canonical.strict_loads`:
-
-- **Duplicate keys are rejected**, including keys that collide after NFC
-  normalization (e.g. an NFC and an NFD spelling of the same key in one
-  object). Previously this was last-wins and silently collapsed data.
-- **Strings are NFC-normalized** recursively on load, keys and values, so a
-  visually identical twin cannot hash differently due to decomposition.
+Knowledge refs are workspace-relative paths. `bootstrap` fills empty
+`sha256` pins from files that exist under the root; a missing source
+ref keeps an ordinary warning and stays unpinned, and generated
+artifacts (`CORE3_INDEX.json/.md`) are **never** knowledge-pinned
+(their hash changes on every regeneration by construction — see
+`docs/ARCHITECTURE.md`, "Generated-artifact pin convention"). Path
+policy is syntactic and shared: no absolute paths, no `..` segments,
+backslash counts as a separator, per `core3/pathpolicy.py`.
 
 ## Reporting vulnerabilities
 
-Report suspected vulnerabilities via GitHub Security Advisories on this
-repository (private vulnerability reporting), not via public issues. Do not
-attach `core3.key` or full registry dumps to a report; describe the failing
-`verify` output (redact paths and keys) so the issue can be reproduced.
+Report vulnerabilities via GitHub Security Advisories on this
+repository (private disclosure). There is no monitored security
+mailbox; do not open a public issue with exploit details.

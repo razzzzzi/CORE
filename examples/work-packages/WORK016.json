@@ -1,0 +1,89 @@
+{
+  "id": "WORK016",
+  "title": "Storage scalability: tombstones, compaction, segments, incremental snapshot",
+  "R": "Puts stop being quadratic and deleted entries stop being immortal: a delete/tombstone op replays through the existing null-entry branch, the event log segments with a versioned manifest, compaction rewrites checkpoint+pruned segments while preserving verifiability, snapshots go incremental (append segment + periodic full rewrite), verify reads the log once with a (path,mtime,size)-keyed pin cache, and a compact index mode ships addresses+titles+hashes at least 5x smaller (audit F-05+F-23: status local = open - EVENT_OPS=('put','sign') at store.py:33, replay null-branch exists at store.py:186-188 but nothing writes it, every put re-reads+rewrites everything, index embeds full entries+generated_at at bootstrap.py:571-607). Covers U-04+U-14.",
+  "kind": "code",
+  "core3_primary": "1.2.1",
+  "core3_tags": [
+    "6.1.1",
+    "1.6.1"
+  ],
+  "acceptance": {
+    "command": "python -m unittest discover -s tests -v",
+    "gate": "code.tests",
+    "spec": "Executor runs tests/test_work016.py: delete/tombstone replays correctly through reopen+verify; compaction of a >=1000-event scratch registry verifies ok:true and shrinks storage; put throughput demonstrably sub-quadratic vs audit baseline curve (report timings); warm-cache verify re-reads log once; compact index >=5x smaller and still resolves entries by address; integrator re-runs full discover. Segment manifest is a NEW versioned schema - executor documents it.",
+    "threshold": null
+  },
+  "needs": {
+    "description": "Store scalability capability. Observed live via get 'snapshot compaction tombstone delete event log segments' -> top entries 6.1.1 (text 0.2302) / 1.2.1 (0.2013), weak - this is new capability, JIT by design; via get 'store snapshot event log replay compaction entries snapshot_hash' -> top 1.2.1 (text 0.3294). Preserve chain verifiability above all.",
+    "hints_address": "1.2.1",
+    "hints_tags": [
+      "6.1.1"
+    ],
+    "query": "store snapshot event log replay compaction entries snapshot_hash"
+  },
+  "deliverables": [
+    {
+      "action": "update",
+      "path": "core3/store.py",
+      "description": "Add 'delete' op (tombstone, entry=None) wired through EVENT_OPS/append/replay/verify_chain; segmented log + versioned manifest (seq ranges, per-segment Merkle root); compaction command/API rewriting checkpoint snapshot + pruning segments; incremental snapshot (segment append + periodic full rewrite via existing _atomic_write); single-pass log read in verify path; pin-hash cache keyed (path,mtime,size). Keep SCHEMA core3.registry/1 readable (old logs still open) - new manifest schema versioned separately."
+    },
+    {
+      "action": "update",
+      "path": "core3/registry.py",
+      "description": "Expose delete()/compact() (or equivalent) through Registry with signature/version gates documented; put() uses incremental snapshot path; verify_integrity uses single-read + pin cache. Minimal API addition, documented."
+    },
+    {
+      "action": "update",
+      "path": "core3/bootstrap.py",
+      "description": "Compact index mode in generate_index/write_index (flag/param): addresses+titles+hashes+stats only, detail available via show; default full mode unchanged for compatibility."
+    },
+    {
+      "action": "create",
+      "path": "tests/test_work016.py",
+      "description": "Executor tests per R clause incl. tombstone-replay, compact-then-verify, old-log backward read, compact-index size/ratio assertion. Scratch under .scratch/work016/ only."
+    }
+  ],
+  "ownership": {
+    "write": [
+      "core3/store.py",
+      "core3/registry.py",
+      "core3/bootstrap.py",
+      "tests/test_work016.py"
+    ],
+    "read_only": [
+      "core3/canonical.py",
+      "core3/models.py",
+      "CORE3_INDEX.md"
+    ]
+  },
+  "verify": {
+    "commands": [
+      "python -m unittest tests.test_work016 -v",
+      "python -m unittest discover -s tests -v",
+      "python -m core3 verify --json"
+    ],
+    "evidence": "test_log Ran/OK + timings; compaction before/after byte counts; compact-index ratio; verify ok:true on live registry (backward-read proven, live log untouched)"
+  },
+  "recording": {
+    "outcome_address": "7.4.6",
+    "record_outcome": true,
+    "title": "WORK016 outcome: tombstones+compaction+segments+incremental snapshot+compact index (F-05,F-23; U-04,U-14)"
+  },
+  "constraints": [
+    "stdlib-only, no network, .scratch plain dirs (tempfile broken), minimal diff, preserve public APIs",
+    "Compaction must not break verify or idempotent bootstrap; old core3.registry/1 logs must still open; failed compaction leaves registry untouched"
+  ],
+  "depends_on": [
+    "WORK011"
+  ],
+  "fallback": "JIT retrieval if get() thin; escalate only on gate failure/blocked write/conflict",
+  "budget": {
+    "U_max_tokens": 10000,
+    "live_ctx_max_tokens": 60000,
+    "output_max_tokens": 200000,
+    "retry_cap": 2,
+    "total_max_tokens": 2000000
+  },
+  "status": "done"
+}

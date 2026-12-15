@@ -4,34 +4,57 @@ Every command prints canonical JSON plus a newline to stdout when ``--json``
 is set, and a short human-readable summary otherwise.  Exit codes are
 ``0`` for success, ``1`` for a handled error (message on stderr as
 ``error: ...``) and ``2`` for argparse usage errors.  The default registry
-root is the current working directory; ``verify`` loads ``core3.key`` when
-present and, crucially, reports a tampered registry as structured
-``{"ok": false, ...}`` JSON instead of a traceback.
+root is the current working directory; ``verify``/``put`` load ``core3.key``
+when present (the seed validates legacy HMAC entries and derives the ed25519
+keyring entry for the same seed), and, crucially, report a tampered registry
+as structured ``{"ok": false, ...}`` JSON instead of a traceback.  ``sign``
+gains ``--method ed25519`` (WORK012): the key file holds a 32-byte seed as 64
+hex characters -- the same on-disk shape as the HMAC key -- and the signed
+entry covers the extended payload (stable payload plus confidence/verifier
+provenance).  The default remains ``hmac-sha256`` for backward compatibility.
 
-The predictor CLI loads ``<root>/predictor.json`` when that file exists
-(written by ``train`` via :meth:`core3.predictor.NeedPredictor.save`); without
-it the predictor is cold and honestly answers ``mode="search"``.
+WORK014 (F-07/F-16/U-07) adds the remaining CLI surface: ``bootstrap --seed``
+forwards an explicit seed file (resolution order documented on
+:func:`core3.bootstrap._resolve_seed_path`), ``sign --root`` defaults the
+key file to ``<root>/core3.key`` (explicit ``--key-file`` still wins),
+``put`` prints a human summary by default and canonical JSON only with
+``--json`` (``sign`` still always prints the signed entry JSON, its payload),
+``measure --records FILE`` scores a batch records file, and ``export`` /
+``import`` round-trip a verified registry archive (snapshot + event log +
+index files + a key *fingerprint* only -- never the private key) with the
+import verified before the target is touched.
+
+   The predictor CLI loads ``<root>/predictor.json`` when that file exists
+   (written by ``train`` via :meth:`core3.predictor.NeedPredictor.save`); without
+   it the predictor is cold and honestly answers ``mode="search"``.
 """
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
+import io
 import json
 import pathlib
+import shutil
 import sys
+import zipfile
 from typing import Any, Callable
 
 from . import __version__
+from .bootstrap import INDEX_JSON_NAME, INDEX_MD_NAME
 from .bootstrap import bootstrap as bootstrap_registry
 from .bootstrap import write_index
-from .canonical import canonical_bytes, canonical_json, strict_loads, utc_now
+from .canonical import canonical_bytes, canonical_json, sha256_hex, strict_loads, utc_now
 from .errors import Core3Error, IntegrityError, NotFoundError, ValidationError
+from .migrate import migrate_all, migrate_index, migrate_predictor, migrate_registry
 from .metrics import measure as measure_records
 from .models import Entry
 from .preconstruct import build_preconstruct, write_preconstruct
 from .predictor import NeedPredictor
-from .registry import KEY_FILE, Registry, generate_key, load_key, sign_entry
+from .registry import ED25519_METHOD, HMAC_METHOD, KEY_FILE, Registry, generate_key, load_key, sign_entry
+from .store import RegistryStore
 from .workflow import describe_workflow, induce_workflow
 
 JsonFlag = bool
@@ -108,13 +131,15 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def cmd_bootstrap(args: argparse.Namespace) -> int:
     """Run the seed -> registry -> index pipeline under ``--root``."""
-    result = bootstrap_registry(_root_arg(args.root))
+    seed = getattr(args, "seed", None)
+    result = bootstrap_registry(_root_arg(args.root), seed_file=seed)
     if args.json:
         _print_json(result)
     else:
         _human_lines(
             {
                 "root": result["root"],
+                "seed_file": result["seed_file"],
                 "entries": result["entries"],
                 "written": result["written"],
                 "skipped": result["skipped"],
@@ -248,15 +273,41 @@ def cmd_train(args: argparse.Namespace) -> int:
 
 
 def cmd_measure(args: argparse.Namespace) -> int:
-    """Score one predicted/consumed pair with :func:`core3.metrics.measure`."""
-    result = measure_records(
-        [
-            {
-                "predicted": _parse_addresses(args.predicted),
-                "consumed": _parse_addresses(args.consumed),
-            }
-        ]
-    )
+    """Score one predicted/consumed pair, or batch-score ``--records FILE``.
+
+    Batch mode aggregates a JSON records file (a list of
+    ``{"predicted": [...], "consumed": [...]}`` mappings) with the same
+    :func:`core3.metrics.measure` aggregation, so the result is identical
+    to scoring each pair individually.  ``--records`` overrides the
+    single-pair ``--predicted``/``--consumed`` flags when both are given.
+    """
+    records_file = getattr(args, "records", None)
+    if records_file:
+        path = pathlib.Path(records_file)
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise Core3Error(f"measure: cannot read {path}: {exc}") from exc
+        try:
+            data = strict_loads(raw)
+        except ValidationError as exc:
+            raise Core3Error(f"measure: {path}: {exc}") from exc
+        if not isinstance(data, list):
+            raise Core3Error(f"measure: {path}: expected a JSON list of records")
+        result = measure_records(data)
+    else:
+        if not args.predicted or not args.consumed:
+            raise Core3Error(
+                "measure: --predicted and --consumed are required (or use --records FILE)"
+            )
+        result = measure_records(
+            [
+                {
+                    "predicted": _parse_addresses(args.predicted),
+                    "consumed": _parse_addresses(args.consumed),
+                }
+            ]
+        )
     if args.json:
         _print_json(result)
     else:
@@ -372,13 +423,22 @@ def cmd_stale(args: argparse.Namespace) -> int:
 def cmd_sign(args: argparse.Namespace) -> int:
     """Seal and sign one entry JSON file; print (and optionally write) it."""
     entry = Entry.load(args.file)
-    key_path = pathlib.Path(args.key_file) if args.key_file else pathlib.Path.cwd() / KEY_FILE
+    key_path = (
+        pathlib.Path(args.key_file)
+        if args.key_file
+        else _root_arg(getattr(args, "root", None)) / KEY_FILE
+    )
     if not key_path.exists():
         sys.stderr.write(
             f"warning: creating new key at {key_path} (no existing key file found)\n"
         )
     key = generate_key(key_path)
-    signed = sign_entry(entry, key, by=args.by or "local_head", at=utc_now())
+    method = getattr(args, "method", None) or HMAC_METHOD
+    if method not in (HMAC_METHOD, ED25519_METHOD):
+        raise ValidationError(
+            f"sign: unknown --method {method!r}; expected 'hmac-sha256' or 'ed25519'"
+        )
+    signed = sign_entry(entry, key, by=args.by or "local_head", method=method, at=utc_now())
     payload = canonical_bytes(signed.to_dict())
     if args.out:
         target = pathlib.Path(args.out)
@@ -389,7 +449,12 @@ def cmd_sign(args: argparse.Namespace) -> int:
 
 
 def cmd_put(args: argparse.Namespace) -> int:
-    """Write one signed entry file into the registry at ``--root``."""
+    """Write one signed entry file into the registry at ``--root``.
+
+    Human (default) output is a short ``key: value`` summary of the stored
+    entry; ``--json`` prints the full stored entry as canonical JSON.
+    Exit codes are unchanged either way.
+    """
     root = _root_arg(args.root)
     entry = Entry.load(args.file)
     key = _load_key_if_present(root)
@@ -397,7 +462,191 @@ def cmd_put(args: argparse.Namespace) -> int:
         root, key=key, require_verified=not args.allow_unsigned
     )
     stored = registry.put(entry)
-    _print_json(stored.to_dict())
+    if args.json:
+        _print_json(stored.to_dict())
+    else:
+        _human_lines(
+            {
+                "address": stored.address,
+                "version": stored.version,
+                "title": stored.title,
+                "status": stored.verified_by.status,
+                "content_hash": stored.content_hash,
+            }
+        )
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Export / import (WORK014): key-free zip of registry + index, verify-first
+# --------------------------------------------------------------------------- #
+
+_EXPORT_SCHEMA = "core3.export/1"
+_EXPORT_REGISTRY_FILES = ("registry.json", "registry.json.sha256", "events.jsonl")
+_EXPORT_INDEX_FILES = (INDEX_JSON_NAME, INDEX_MD_NAME)
+
+
+def _key_fingerprint(key: bytes | None) -> str | None:
+    """Return the key *fingerprint* (SHA-256 of the key), never the key."""
+    if key is None:
+        return None
+    return sha256_hex(key)
+
+
+def _remove_tree(path: pathlib.Path) -> None:
+    """Best-effort recursive removal (import staging cleanup)."""
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    """Archive the registry at ``--root`` to ``--out`` (a zip), without the key.
+
+    The archive holds ``registry/registry.json`` (+ sidecar),
+    ``registry/events.jsonl``, the index files when present, and a
+    ``manifest.json`` (schema, snapshot hash, key *fingerprint* only).  The
+    private key is never exported.
+    """
+    root = _root_arg(args.root)
+    store = RegistryStore(root)
+    if not store.exists():
+        raise Core3Error(f"export: no registry found under {store.registry_dir}")
+    out_path = pathlib.Path(args.out)
+    key = _load_key_if_present(root)
+    snapshot_hash = store.snapshot_hash()
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name in _EXPORT_REGISTRY_FILES:
+            member = store.registry_dir / name
+            if member.exists():
+                zf.writestr(f"registry/{name}", member.read_bytes())
+        for name in _EXPORT_INDEX_FILES:
+            member = root / name
+            if member.exists():
+                zf.writestr(name, member.read_bytes())
+        manifest = {
+            "schema": _EXPORT_SCHEMA,
+            "exported_at": utc_now(),
+            "snapshot_hash": snapshot_hash,
+            "key_fingerprint": _key_fingerprint(key),
+            "has_key": key is not None,
+        }
+        zf.writestr("manifest.json", canonical_bytes(manifest))
+    data = archive.getvalue()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(data)
+    summary = {
+        "out": str(out_path),
+        "snapshot_hash": snapshot_hash,
+        "key_fingerprint": _key_fingerprint(key),
+        "has_key": key is not None,
+        "bytes": len(data),
+    }
+    if args.json:
+        _print_json(summary)
+    else:
+        _human_lines(summary)
+    return 0
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    """Verify an export archive, then install it under ``--root``.
+
+    The archive is staged beside the target, opened, and integrity-checked
+    (chain, snapshot, entries, signatures) *before* anything under the
+    target is touched; a refused archive leaves the target untouched.
+    """
+    root = _root_arg(args.root)
+    source = pathlib.Path(args.file)
+    if not source.exists():
+        raise Core3Error(f"import: cannot read {source}: file not found")
+    if not zipfile.is_zipfile(source):
+        raise Core3Error(f"import: {source} is not a zip archive")
+    staging = root.parent / f".{root.name}.import-staging"
+    _remove_tree(staging)
+    staging.mkdir(parents=True, exist_ok=True)
+    manifest: Any = None
+    try:
+        with zipfile.ZipFile(source) as zf:
+            names = zf.namelist()
+            for entry_name in names:
+                parts = pathlib.PurePosixPath(entry_name).parts
+                if entry_name.startswith("/") or ".." in parts:
+                    raise Core3Error(f"import: unsafe archive member {entry_name!r}")
+            for index_name in _EXPORT_INDEX_FILES:
+                if index_name in names:
+                    (staging / index_name).write_bytes(zf.read(index_name))
+            for file_name in _EXPORT_REGISTRY_FILES:
+                member = f"registry/{file_name}"
+                if member in names:
+                    target = staging / "registry" / file_name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(zf.read(member))
+            if "manifest.json" in names:
+                manifest = strict_loads(zf.read("manifest.json"))
+    except zipfile.BadZipFile as exc:
+        _remove_tree(staging)
+        raise Core3Error(f"import: {source}: invalid archive: {exc}") from exc
+    except ValidationError as exc:
+        _remove_tree(staging)
+        raise Core3Error(f"import: {source}: invalid manifest: {exc}") from exc
+    except Core3Error:
+        _remove_tree(staging)
+        raise
+    if not isinstance(manifest, dict) or manifest.get("schema") != _EXPORT_SCHEMA:
+        _remove_tree(staging)
+        raise Core3Error("import: archive manifest is missing or has an unknown schema")
+    expected_hash = manifest.get("snapshot_hash")
+    if not expected_hash:
+        _remove_tree(staging)
+        raise Core3Error("import: archive manifest has no snapshot_hash")
+    if not RegistryStore(staging).exists():
+        _remove_tree(staging)
+        raise Core3Error("import: archive contains no registry snapshot")
+    staged_hash = RegistryStore(staging).snapshot_hash()
+    if staged_hash != expected_hash:
+        _remove_tree(staging)
+        raise Core3Error(
+            f"import: snapshot_hash mismatch (manifest {expected_hash}, "
+            f"archive {staged_hash}); refusing to install"
+        )
+    key = _load_key_if_present(root)
+    try:
+        registry = Registry.open(staging, key=key)
+    except Core3Error:
+        _remove_tree(staging)
+        raise
+    report = registry.verify_integrity()
+    if not report["ok"]:
+        _remove_tree(staging)
+        raise Core3Error(
+            "import: archive failed verification: " + "; ".join(report["errors"])
+        )
+    # Verified: install staged files over the target.  Capture the hash
+    # before the install loop moves the staged snapshot out of staging
+    # (``Registry.snapshot_hash`` re-reads the store from disk).
+    verified_hash = registry.snapshot_hash or expected_hash
+    target_registry = root / "registry"
+    target_registry.mkdir(parents=True, exist_ok=True)
+    for file_name in _EXPORT_REGISTRY_FILES:
+        staged = staging / "registry" / file_name
+        if staged.exists():
+            staged.replace(target_registry / file_name)
+    for index_name in _EXPORT_INDEX_FILES:
+        staged = staging / index_name
+        if staged.exists():
+            root.mkdir(parents=True, exist_ok=True)
+            staged.replace(root / index_name)
+    _remove_tree(staging)
+    summary = {
+        "root": str(root),
+        "entries": len(registry.entries),
+        "snapshot_hash": verified_hash,
+        "key_fingerprint": manifest.get("key_fingerprint"),
+    }
+    if args.json:
+        _print_json(summary)
+    else:
+        _human_lines(summary)
     return 0
 
 
@@ -451,6 +700,49 @@ def cmd_preconstruct(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_migrate(args: argparse.Namespace) -> int:
+    """WORK019 thin wiring over :mod:`core3.migrate` (logic lives there).
+
+    ``--dry-run`` is the default (writes nothing); ``--apply`` performs the
+    verified migration.  ``--target`` picks the component (default ``all``
+    present components under ``--root``).  ``--json`` prints the canonical
+    ``core3.migrate-report/1`` mapping; exit codes mirror the other verbs
+    (0 success, 1 handled error via ``main``).
+    """
+    root = _root_arg(args.root)
+    dry_run = not bool(getattr(args, "apply", False))
+    target = getattr(args, "target", None) or "all"
+    to_version = getattr(args, "to_version", None)
+    if target == "all":
+        report = migrate_all(root, dry_run=dry_run, to_version=to_version)
+    elif target == "registry":
+        report = migrate_registry(root, dry_run=dry_run, to_version=to_version)
+    elif target == "predictor":
+        pred_path = root / "predictor.json"
+        if not pred_path.exists():
+            raise Core3Error(f"migrate: no predictor state at {pred_path}")
+        report = migrate_predictor(pred_path, dry_run=dry_run, to_version=to_version)
+    elif target == "index":
+        index_path = root / INDEX_JSON_NAME
+        if not index_path.exists():
+            raise Core3Error(f"migrate: no index at {index_path}")
+        report = migrate_index(index_path, dry_run=dry_run, to_version=to_version)
+    else:  # pragma: no cover - argparse choices guard this
+        raise Core3Error(f"migrate: unknown --target {target!r}")
+    if args.json:
+        _print_json(report)
+    else:
+        mode = "dry-run" if dry_run else "apply"
+        sys.stdout.write(
+            f"migrate[{mode}] component={report.get('component')} "
+            f"from={report.get('from_version')} to={report.get('to_version')} "
+            f"changed={report.get('changed')}\n"
+        )
+        for step in report.get("steps", []):
+            sys.stdout.write(f"  - {step}\n")
+    return 0
+
+
 # --------------------------------------------------------------------------- #
 # Argument parsing
 # --------------------------------------------------------------------------- #
@@ -469,8 +761,11 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "stale": cmd_stale,
     "sign": cmd_sign,
     "put": cmd_put,
+    "export": cmd_export,
+    "import": cmd_import,
     "workflow": cmd_workflow,
     "preconstruct": cmd_preconstruct,
+    "migrate": cmd_migrate,
 }
 
 
@@ -490,8 +785,19 @@ def build_parser() -> argparse.ArgumentParser:
     init_p.add_argument("--force", action="store_true", help="allow re-init of an empty registry")
     init_p.add_argument("--json", action="store_true")
 
-    boot_p = sub.add_parser("bootstrap", help="seed the registry and write the index")
+    boot_p = sub.add_parser(
+        "bootstrap",
+        help="seed the registry and write the index",
+        epilog="resolution order: --seed > bundled package seed.json "
+        "> cwd examples/seed/entries.json",
+    )
     _add_root(boot_p)
+    boot_p.add_argument(
+        "--seed",
+        default=None,
+        help="seed file (default: bundled package seed.json, "
+        "then cwd examples/seed/entries.json)",
+    )
     boot_p.add_argument("--json", action="store_true")
 
     get_p = sub.add_parser("get", help="retrieve entries by need")
@@ -529,8 +835,14 @@ def build_parser() -> argparse.ArgumentParser:
     train_p.add_argument("--json", action="store_true")
 
     meas_p = sub.add_parser("measure", help="measure predicted vs consumed (d KPI)")
-    meas_p.add_argument("--predicted", required=True, help="comma list of addresses")
-    meas_p.add_argument("--consumed", required=True, help="comma list of addresses")
+    meas_p.add_argument("--predicted", default=None, help="comma list of addresses")
+    meas_p.add_argument("--consumed", default=None, help="comma list of addresses")
+    meas_p.add_argument(
+        "--records",
+        default=None,
+        help="records JSON file (list of {predicted, consumed}); overrides "
+        "--predicted/--consumed",
+    )
     meas_p.add_argument("--json", action="store_true")
 
     ver_p = sub.add_parser("verify", help="verify chain, snapshot, entries, signatures")
@@ -555,6 +867,13 @@ def build_parser() -> argparse.ArgumentParser:
     sign_p = sub.add_parser("sign", help="seal and sign an entry JSON file")
     sign_p.add_argument("file")
     sign_p.add_argument("--key-file", default=None)
+    _add_root(sign_p)
+    sign_p.add_argument(
+        "--method",
+        default=HMAC_METHOD,
+        choices=[HMAC_METHOD, ED25519_METHOD],
+        help="signature method (default: hmac-sha256 legacy; ed25519 signs the extended payload)",
+    )
     sign_p.add_argument("--by", default=None)
     sign_p.add_argument("--out", default=None)
     sign_p.add_argument("--json", action="store_true", help="accepted; sign always prints JSON")
@@ -563,7 +882,25 @@ def build_parser() -> argparse.ArgumentParser:
     put_p.add_argument("file")
     _add_root(put_p)
     put_p.add_argument("--allow-unsigned", action="store_true")
-    put_p.add_argument("--json", action="store_true", help="accepted; put always prints JSON")
+    put_p.add_argument(
+        "--json",
+        action="store_true",
+        help="print the full stored entry as canonical JSON (default: human summary)",
+    )
+
+    export_p = sub.add_parser(
+        "export", help="archive the registry to a zip (never exports the private key)"
+    )
+    _add_root(export_p)
+    export_p.add_argument("--out", required=True, help="archive path (zip)")
+    export_p.add_argument("--json", action="store_true")
+
+    import_p = sub.add_parser(
+        "import", help="verify an export archive, then install it under --root"
+    )
+    import_p.add_argument("file")
+    _add_root(import_p)
+    import_p.add_argument("--json", action="store_true")
 
     wf_p = sub.add_parser("workflow", help="induce a workflow from a trajectory JSON file")
     wf_p.add_argument("file")
@@ -576,6 +913,23 @@ def build_parser() -> argparse.ArgumentParser:
     pc_p.add_argument("--out", default=None)
     pc_p.add_argument("--json", action="store_true")
     _add_root(pc_p)
+
+    mig_p = sub.add_parser(
+        "migrate",
+        help="migrate pinned schemas along their ladders (dry-run by default)",
+    )
+    _add_root(mig_p)
+    mig_p.add_argument(
+        "--target",
+        default="all",
+        choices=["all", "registry", "predictor", "index"],
+        help="component to migrate (default: all present under --root)",
+    )
+    mig_mode = mig_p.add_mutually_exclusive_group()
+    mig_mode.add_argument("--dry-run", action="store_true", help="report only, write nothing (default)")
+    mig_mode.add_argument("--apply", action="store_true", help="perform the verified migration")
+    mig_p.add_argument("--to-version", default=None, help="schema stamp to move to (default: ladder head)")
+    mig_p.add_argument("--json", action="store_true")
 
     return parser
 

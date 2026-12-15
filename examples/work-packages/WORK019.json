@@ -1,0 +1,103 @@
+{
+  "id": "WORK019",
+  "title": "Strict work-package validation, batch checks and schema migration",
+  "R": "Work packages fail closed on unknown keys and cyclic batches, the package path policy matches KnowledgeRef, and every pinned schema (registry/predictor/index/seed/workflow) has an explicit version with a deterministic migrate command that round-trips v1<->v2 with identical content hashes (audit F-10+F-22: status local = open for package half - validate_package at workpackage.py:167-330 checks required fields but never rejects unknown top-level keys (validate_workflow at :420-424 does reject workflow extras - package validator does not), _check_path at :120-136 rejects backslashes while KnowledgeRef at models.py:308 splits on [/\\] and allows them; F-22 open - SCHEMA pins at store.py:31/predictor.py:38/bootstrap.py:46-47, loaders reject unknown keys, no migrate verb in cli.py). Covers U-10+U-06 (path-policy half of U-08 already in WORK013 - this block consumes the shared helper, does not redefine it).",
+  "kind": "code",
+  "core3_primary": "7.1.1",
+  "core3_tags": [
+    "1.1.1",
+    "1.6.1"
+  ],
+  "acceptance": {
+    "command": "python -m unittest discover -s tests -v",
+    "gate": "code.tests",
+    "spec": "Executor runs tests/test_work019.py: package with extra top-level key fails with clear error; cyclic/unknown depends_on batch rejected by batch validator; WORK001..WORK010 + WORK011..WORK021 (this batch) still validate clean (report-only mode available); v1 registry/predictor/index migrate to v2 and back with identical content hashes; failed migration leaves registry untouched; integrator re-runs full discover + load_package on every WORK0NN. Depends on WORK013 shared path helper.",
+    "threshold": null
+  },
+  "needs": {
+    "description": "Workpackage/schema capability. Observed live via get 'work package validation schema required fields depends_on ownership' -> top 7.3.7 (text 0.2688), 7.1.1 next; via get 'canonical JSON schema version migration loaders unknown keys' -> top 7.3.1 (0.3388), 1.1.1. WORKFLOW.json validation_rules are the contract.",
+    "hints_address": "7.1.1",
+    "hints_tags": [
+      "1.1.1"
+    ],
+    "query": "work package validation schema required fields depends_on ownership"
+  },
+  "deliverables": [
+    {
+      "action": "update",
+      "path": "core3/workpackage.py",
+      "description": "Reject unknown top-level package keys (explicit allowlist incl. future optional fields); batch validator: depends_on existence, cycle detection (deterministic ordering), ownership disjointness across a package directory, report-only mode; validate inside build_from_work_package; remove/justify json.loads fallback at load_package (:459-465) - strict_loads is present, fallback must not silently accept duplicates on any path."
+    },
+    {
+      "action": "update",
+      "path": "core3/store.py",
+      "description": "Schema registry for core3.registry: declared optional fields tolerated on read, unknown keys still rejected; migrate helper v1->v2 (and back) deterministic+reversible, untouched-on-failure. Coordinate version choice with WORK016 segments/manifest (016 lands first - see depends_on)."
+    },
+    {
+      "action": "update",
+      "path": "core3/predictor.py",
+      "description": "Predictor schema v2 read/migrate (coordinate with WORK017 v2 state - 017 lands first; this block adds migrate command + compat tests, not a second v2). If 017 already versioned, this deliverable is the migrate verb + fixtures only."
+    },
+    {
+      "action": "update",
+      "path": "core3/bootstrap.py",
+      "description": "Index/seed schema version handling: declared-optional tolerance + migrate helpers consistent with store/predictor approach."
+    },
+    {
+      "action": "update",
+      "path": "core3/cli.py",
+      "description": "migrate subcommand (registry/predictor/index targets, dry-run report, exit codes 0/1/2). Keep canonical JSON stdout."
+    },
+    {
+      "action": "create",
+      "path": "tests/test_work019.py",
+      "description": "Executor tests per R clause incl. shipped-packages-still-validate battery (WORK001..010 at minimum; WORK011+ if present at execution time)."
+    }
+  ],
+  "ownership": {
+    "write": [
+      "core3/workpackage.py",
+      "core3/store.py",
+      "core3/predictor.py",
+      "core3/bootstrap.py",
+      "core3/cli.py",
+      "tests/test_work019.py"
+    ],
+    "read_only": [
+      "core3/models.py",
+      "core3/canonical.py",
+      "WORKFLOW.json"
+    ]
+  },
+  "verify": {
+    "commands": [
+      "python -m unittest tests.test_work019 -v",
+      "python -m unittest discover -s tests -v",
+      "python -m core3 verify --json"
+    ],
+    "evidence": "test_log Ran/OK; batch-validator verdicts; migrate round-trip hash equality; verify ok:true"
+  },
+  "recording": {
+    "outcome_address": "7.4.9",
+    "record_outcome": true,
+    "title": "WORK019 outcome: strict package+batch validation, schema registry + migrate commands (F-10,F-22; U-10,U-06)"
+  },
+  "constraints": [
+    "stdlib-only, no network, .scratch plain dirs (tempfile broken), minimal diff, preserve public APIs",
+    "Stricter validation must ship report-only mode first in executor flow (list affected shipped packages before enforcing); migration reversible and untouched-on-failure"
+  ],
+  "depends_on": [
+    "WORK013",
+    "WORK016",
+    "WORK017"
+  ],
+  "fallback": "JIT retrieval if get() thin; escalate only on gate failure/blocked write/conflict",
+  "budget": {
+    "U_max_tokens": 10000,
+    "live_ctx_max_tokens": 60000,
+    "output_max_tokens": 200000,
+    "retry_cap": 2,
+    "total_max_tokens": 2000000
+  },
+  "status": "done"
+}

@@ -1,0 +1,88 @@
+{
+  "id": "WORK017",
+  "title": "Predictor v2, metrics KPIs and retrieval feedback journal",
+  "R": "The predictor keeps exact support instead of a 100-outcome cap, newer outcomes outweigh older ones through recency decay with smoothing, confidence is calibrated on held-out blocks, measure reports recall/F1/per-domain breakdowns with the JIT table calibratable from measured blocks, and an opt-in dry-run journal feeds get/ACT outcomes back into training without poisoning; on a replayed sector mean d improves over v1 (audit F-19: status local = open - predictor.py:39-45 fixed WEIGHT/FLOOR/CAP constants, outcomes truncated at predictor.py:215/329; F-11's metrics half via U-11). Covers U-05+U-11+U-20 (U-16 observability split to WORK021).",
+  "kind": "code",
+  "core3_primary": "1.3.1",
+  "core3_tags": [
+    "1.3.2",
+    "1.2.2"
+  ],
+  "acceptance": {
+    "command": "python -m unittest discover -s tests -v",
+    "gate": "data.metric",
+    "spec": "Executor runs tests/test_work017.py: support exact beyond 100 blocks; decay+smoothing change predictions monotonically in fixture; calibration command reproduces observed JIT counts within stated error on replayed blocks; measure returns recall/F1/per-domain; journal dry-run shows would-be d before writing and replay reproduces explicit-train state; integrator re-runs full discover + verify.",
+    "threshold": null
+  },
+  "needs": {
+    "description": "Prediction/metrics capability. Observed live via get 'predictor train learn blocked support confidence outcomes' -> top 1.3.1 available (text 0.3892; 7.3.3 outcome leads). Keep cold-start search gate; never fake a prediction.",
+    "hints_address": "1.3.1",
+    "hints_tags": [
+      "1.3.2"
+    ],
+    "query": "predictor train learn blocked support confidence outcomes"
+  },
+  "deliverables": [
+    {
+      "action": "update",
+      "path": "core3/predictor.py",
+      "description": "Exact support counters (no OUTCOME_CAP truncation of support accounting); exponential recency decay + Bayesian smoothing (documented params, versioned state schema core3.predictor/2 with v1 read-back); calibrated confidence; features: domain/gate-kind/need-length/tag-overlap counts as supported. Keep predict/search gate semantics."
+    },
+    {
+      "action": "update",
+      "path": "core3/metrics.py",
+      "description": "measure(): add recall, F1, per-domain and per-gate breakdowns (keep d primary); calibration helper fitting JIT_TABLE from measured blocks with sample size reported. d_score/full_cover/jit_retrievals_per_block signatures preserved."
+    },
+    {
+      "action": "update",
+      "path": "core3/registry.py",
+      "description": "Opt-in outcome journal: record get/ACT outcomes (query, hits, consumed) to a local journal file ONLY when enabled; train-from-journal batch path with dry-run report (no write on dry-run). No secrets in journal; snapshot hash unchanged by journaling alone."
+    },
+    {
+      "action": "create",
+      "path": "tests/test_work017.py",
+      "description": "Executor tests per R clause incl. >100-block support exactness and journal-replay-equals-explicit-train. Scratch under .scratch/work017/."
+    }
+  ],
+  "ownership": {
+    "write": [
+      "core3/predictor.py",
+      "core3/metrics.py",
+      "core3/registry.py",
+      "tests/test_work017.py"
+    ],
+    "read_only": [
+      "core3/retrieval.py",
+      "core3/canonical.py",
+      "CORE3_INDEX.md"
+    ]
+  },
+  "verify": {
+    "commands": [
+      "python -m unittest tests.test_work017 -v",
+      "python -m unittest discover -s tests -v",
+      "python -m core3 verify --json",
+      "python -m core3 predict 1.2.1 --tags 1.3.2 --top-k 3 --json"
+    ],
+    "evidence": "test_log Ran/OK; d/recall/F1 observed values vs v1 baseline fixture; support counts; verify ok:true"
+  },
+  "recording": {
+    "outcome_address": "7.4.7",
+    "record_outcome": true,
+    "title": "WORK017 outcome: predictor v2 (decay/smoothing/exact support), recall/F1 KPIs, opt-in feedback journal (F-19; U-05,U-11,U-20)"
+  },
+  "constraints": [
+    "stdlib-only, no network, .scratch plain dirs (tempfile broken), minimal diff, preserve public APIs",
+    "Gate v1 at least: mean-d improvement asserted on replayed sector fixture supplied by executor (document fixture); automatic learning opt-in only, dry-run first; predictor state schema versioned with v1 backward read"
+  ],
+  "depends_on": [],
+  "fallback": "JIT retrieval if get() thin; escalate only on gate failure/blocked write/conflict",
+  "budget": {
+    "U_max_tokens": 10000,
+    "live_ctx_max_tokens": 60000,
+    "output_max_tokens": 200000,
+    "retry_cap": 2,
+    "total_max_tokens": 2000000
+  },
+  "status": "done"
+}

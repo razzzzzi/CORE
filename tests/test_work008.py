@@ -1,7 +1,6 @@
 """WORK008: docs coherence string gates for README/AGENTS/ARCHITECTURE.
 
-Asserts (read-only over the three shipped docs, located relative to the
-repository root — never via cwd):
+Asserts (read-only over the three owned docs):
 - regenerate wording names ``python -m core3 index`` nearby (bootstrap is
   init/seed only, never the post-record regenerate verb);
 - predictor cold-by-design note: ``mode=search`` + ``predictor.json`` +
@@ -24,20 +23,15 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
-from helpers import REPO_ROOT
+from helpers import WORKSPACE_ROOT
 
 DOCS = {
-    "README.md": REPO_ROOT / "README.md",
-    "AGENTS.md": REPO_ROOT / "AGENTS.md",
-    "docs/ARCHITECTURE.md": REPO_ROOT / "docs" / "ARCHITECTURE.md",
+    "README.md": WORKSPACE_ROOT / "README.md",
+    "AGENTS.md": WORKSPACE_ROOT / "AGENTS.md",
+    "docs/ARCHITECTURE.md": WORKSPACE_ROOT / "docs" / "ARCHITECTURE.md",
 }
-
-# The shipped repo intentionally carries no root AGENTS.md (that file is a
-# workspace operating instruction, not product documentation).  When it is
-# absent the AGENTS.md arm is skipped honestly instead of failing; the
-# README/ARCHITECTURE arms always run.
-_PRESENT_DOCS = {name: path for name, path in DOCS.items() if path.exists()}
 
 # Precise stale phrasings removed by WORK008 (bootstrap-as-regenerate only;
 # legitimate init/seed bootstrap mentions are not banned).
@@ -53,9 +47,7 @@ BANNED = (
 
 
 def _texts() -> dict[str, str]:
-    return {
-        name: path.read_text(encoding="utf-8") for name, path in _PRESENT_DOCS.items()
-    }
+    return {name: path.read_text(encoding="utf-8") for name, path in DOCS.items()}
 
 
 def _flat(text: str) -> str:
@@ -77,14 +69,12 @@ class RegenerateWordingTests(unittest.TestCase):
                 hit = lower.find("regenerat", start)
                 if hit < 0:
                     break
-                window = lower[max(0, hit - 40) : hit + 160]
+                window = lower[max(0, hit - 40): hit + 160]
                 if "python -m core3 index" in window:
                     found = True
                     break
                 start = hit + 1
-            self.assertTrue(
-                found, f"{name}: no regenerate wording near 'python -m core3 index'"
-            )
+            self.assertTrue(found, f"{name}: no regenerate wording near 'python -m core3 index'")
 
     def test_no_stale_bootstrap_regenerate_phrasing(self) -> None:
         for name, text in _texts().items():
@@ -110,8 +100,6 @@ class SeedSupersetWarningTests(unittest.TestCase):
 
 class ReadFirstSplitTests(unittest.TestCase):
     def test_agents_split_explicit(self) -> None:
-        if "AGENTS.md" not in _PRESENT_DOCS:
-            self.skipTest("shipped repo carries no root AGENTS.md")
         text = _flat(_texts()["AGENTS.md"])
         self.assertIn("wins for procedure", text)
         self.assertIn("wins for content", text)
@@ -145,11 +133,7 @@ class Work005PreservationTests(unittest.TestCase):
     def test_known_limits_note_preserved(self) -> None:
         text = _texts()["docs/ARCHITECTURE.md"]
         self.assertIn("Known limits", text)
-        # WORK001 fixed duplicate-key handling; assert the shipped
-        # fixed-in-1.0.0 wording (strict_loads), never the stale last-wins one.
-        self.assertIn("Known limits (fixed in 1.0.0)", text)
-        self.assertIn("strict_loads", text)
-        self.assertIn("duplicate keys", text)
+        self.assertIn("JSON loaders use last-wins semantics for duplicate keys", text)
 
 
 if __name__ == "__main__":

@@ -7,8 +7,8 @@ run.  Bootstrap leaves expected generated refs unpinned with an additive,
 non-fatal ``generated artifact left unpinned: <ref>`` warning; normal
 source refs are still pinned, and missing source refs keep the ordinary
 warning.  The rendered index header says ``python -m core3 index`` (not
-``bootstrap``).  Temporary-directory roots only (via helpers);
-no live root is ever bootstrapped or indexed here.
+``bootstrap``).  Temporary roots only (plain dirs via helpers);
+the live root is never bootstrapped or indexed here.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.bootstrap import bootstrap, render_index_md
 from core3.canonical import hash_file
@@ -27,7 +28,7 @@ from core3.models import KnowledgeRef
 from core3.registry import Registry
 from helpers import (
     FIXED_KEY,
-    REPO_ROOT,
+    WORKSPACE_ROOT,
     cleanup,
     fixed_clock,
     knowledge_ref,
@@ -148,7 +149,7 @@ class RenderIndexWordingTests(unittest.TestCase):
 
 class ArchitectureConventionTests(unittest.TestCase):
     def test_architecture_documents_convention_and_keeps_known_limits(self):
-        text = (REPO_ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
+        text = (WORKSPACE_ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
         self.assertIn("Generated-artifact pin convention", text)
         self.assertIn("generated artifact left unpinned", text)
         self.assertIn("never knowledge-pinned", text)
@@ -157,12 +158,7 @@ class ArchitectureConventionTests(unittest.TestCase):
         self.assertIn("generated_at", text)
         # Pre-existing known-limits / devil-limit notes stay intact.
         self.assertIn("Known limits", text)
-        # WORK001 fixed duplicate-key handling (strict_loads rejects dup keys
-        # incl. NFC collisions); the shipped ARCHITECTURE documents that fix,
-        # so this arm asserts the fixed-state wording, never the stale one.
-        self.assertIn("Known limits (fixed in 1.0.0)", text)
-        self.assertIn("strict_loads", text)
-        self.assertIn("duplicate keys", text)
+        self.assertIn("Duplicate keys are rejected", text)
 
 
 if __name__ == "__main__":

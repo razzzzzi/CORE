@@ -5,15 +5,16 @@ memory, and the memory is the compounding asset.
 
 This package re-exports the public surface of every module (errors, address,
 canonical helpers, models, store, registry, retrieval, predictor, metrics,
-clusters, workflow, preconstruct, bootstrap and the CLI entry point) so
-callers can ``import core3`` and use ``core3.Registry`` / ``core3.Entry`` /
-... directly, while the submodules remain importable as ``core3.<module>``.
+clusters, workflow, preconstruct, bootstrap, signatures_ed25519, pathpolicy,
+migrate and the CLI entry point) so callers can ``import core3`` and use
+``core3.Registry`` / ``core3.Entry`` / ... directly, while the submodules
+remain importable as ``core3.<module>``.
 All imports are standard-library only; nothing here touches the network.
 """
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 from . import (
     address,
@@ -23,11 +24,14 @@ from . import (
     clusters,
     errors,
     metrics,
+    migrate,
     models,
+    pathpolicy,
     predictor,
     preconstruct,
     registry,
     retrieval,
+    signatures_ed25519,
     store,
     workflow,
     workpackage,
@@ -92,7 +96,20 @@ from .preconstruct import (
     render_agents_md,
     write_preconstruct,
 )
+from .migrate import (
+    MIGRATE_REPORT_SCHEMA,
+    migrate_all,
+    migrate_index,
+    migrate_predictor,
+    migrate_registry,
+    migrate_seed,
+)
+from .pathpolicy import check_syntactic_ref, ref_parts, resolve_within_root
 from .registry import (
+    ED25519_METHOD,
+    HMAC_METHOD,
+    JOURNAL_SCHEMA,
+    JOURNAL_TRAIN_SCHEMA,
     KEY_FILE,
     Registry,
     generate_key,
@@ -101,8 +118,34 @@ from .registry import (
     sign_payload,
     verify_signature,
 )
-from .retrieval import NeedQuery, Scored, TfidfIndex, build_vectors, entry_document, tokenize
-from .store import RegistryStore
+from .retrieval import (
+    BM25Scorer,
+    Corpus,
+    IndexCache,
+    NeedQuery,
+    Scored,
+    Scorer,
+    TfidfIndex,
+    TfidfScorer,
+    build_vectors,
+    char_ngrams,
+    corpus_fingerprint,
+    entry_document,
+    resolve_scorer,
+    tokenize,
+)
+from .signatures_ed25519 import (
+    Ed25519KeyPair,
+    generate_keypair,
+    key_id_of,
+    keypair_from_hex,
+    keypair_from_seed,
+    public_to_hex,
+    seed_to_hex,
+    sign,
+    verify,
+)
+from .store import RegistryStore, atomic_write_bytes
 from .workflow import (
     describe_workflow,
     induce_workflow,
@@ -126,11 +169,14 @@ __all__ = [
     "clusters",
     "errors",
     "metrics",
+    "migrate",
     "models",
+    "pathpolicy",
     "predictor",
     "preconstruct",
     "registry",
     "retrieval",
+    "signatures_ed25519",
     "store",
     "workflow",
     "workpackage",
@@ -170,19 +216,51 @@ __all__ = [
     "WorkflowStep",
     # store / registry
     "RegistryStore",
+    "atomic_write_bytes",
     "Registry",
     "KEY_FILE",
+    "ED25519_METHOD",
+    "HMAC_METHOD",
+    "JOURNAL_SCHEMA",
+    "JOURNAL_TRAIN_SCHEMA",
     "generate_key",
     "load_key",
     "sign_entry",
     "sign_payload",
     "verify_signature",
+    # signatures_ed25519 (Ed25519) / pathpolicy / migrate
+    "Ed25519KeyPair",
+    "generate_keypair",
+    "key_id_of",
+    "keypair_from_hex",
+    "keypair_from_seed",
+    "public_to_hex",
+    "seed_to_hex",
+    "sign",
+    "verify",
+    "check_syntactic_ref",
+    "ref_parts",
+    "resolve_within_root",
+    "MIGRATE_REPORT_SCHEMA",
+    "migrate_all",
+    "migrate_index",
+    "migrate_predictor",
+    "migrate_registry",
+    "migrate_seed",
     # retrieval
     "NeedQuery",
     "Scored",
+    "Scorer",
     "TfidfIndex",
+    "TfidfScorer",
+    "BM25Scorer",
+    "Corpus",
+    "IndexCache",
     "build_vectors",
+    "char_ngrams",
+    "corpus_fingerprint",
     "entry_document",
+    "resolve_scorer",
     "tokenize",
     # predictor / metrics / clusters
     "NeedPredictor",

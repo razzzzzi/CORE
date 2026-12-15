@@ -8,10 +8,21 @@ The content hash covers only the *stable payload* (address, tags, title,
 need_profile, tools, knowledge, workflow, acceptance, version, ttl).  Mutable
 bookkeeping -- confidence, verified_by, created_at, updated_at, content_hash --
 is deliberately excluded so that signing an entry, updating its confidence, or
-re-stamping timestamps never invalidates the integrity pin.  WARNING: because
-``confidence`` and ``verified_by.by``/``method``/``at`` sit *outside* the signed
-payload by contract design, the signature does not cover them; treat those
-reputation/provenance fields as advisory, never as authenticated facts.
+re-stamping timestamps never invalidates the integrity pin.  ``confidence``
+and ``verified_by.by``/``method``/``at`` are likewise *outside* the stable
+payload, so the legacy HMAC signature (which covers only ``content_hash``)
+leaves those provenance fields advisory on legacy entries.  WORK012 adds a
+version-gated extended scope (:meth:`Entry.signed_payload`): ed25519-signed
+entries cover ``stable_payload`` *plus* a provenance block
+``{confidence, verified_by{by, method, at}}``, so tampering with confidence
+or the verifier stamp breaks verification.  ``content_hash`` itself is
+unchanged for every entry (legacy HMAC entries keep verifying exactly as
+before); the signature scope is versioned by the signature format/method,
+never by ``Entry.version`` (which stays the semver of the entry *data*).
+Migrating an entry means signing a new patch version -- never rewriting a
+stored entry.  ``created_at``/``updated_at`` stay outside both scopes: they
+are bookkeeping restamped by ``put`` after signing, so binding them would
+make every legitimate put-after-sign fail.
 
 ``from_dict`` is strict: unknown keys, missing required keys, and wrong types
 are rejected rather than silently ignored.  A registry must never guess.
@@ -23,12 +34,15 @@ import json
 import math
 import pathlib
 import re
+import sys
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from typing import Any, Iterable
 
 from .address import normalize_tags, parse_address
-from .canonical import hash_obj, is_expired, parse_iso, strict_loads
+from .canonical import format_iso, hash_obj, is_expired, parse_iso, strict_loads
 from .errors import ValidationError
+from .pathpolicy import check_syntactic_ref
 
 GATE_KINDS = (
     "code.tests",
@@ -45,12 +59,63 @@ VERIFY_STATUSES = ("draft", "pending", "signed", "rejected")
 # rejected rather than colliding with "1.0.0" as a distinct version string.
 SEMVER_PATTERN = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 HASH_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+# ed25519 signature wrapper (WORK012): "ed25519:<key_id16>:<sig128hex>".
+# Groups: (key_id, signature hex).  The prefix is the scope/format version.
+ED25519_SIG_PATTERN = re.compile(r"^ed25519:([0-9a-f]{16}):([0-9a-f]{128})$")
 # Full UTC timestamp form required for ttl: YYYY-MM-DDTHH:MM:SSZ. Naive,
 # offset-carrying, fractional, or space-padded variants are rejected at the
 # Entry boundary (canonical.parse_iso stays lenient for internal compares).
 TTL_PATTERN = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z"
 )
+# WORK013/F-09: the same canonical form is now required for every non-empty
+# bookkeeping timestamp (Entry.created_at/updated_at, Confidence.updated_at,
+# VerifiedBy.at).  "" stays allowed (provisional/bootstrap-filled state).
+TIMESTAMP_PATTERN = TTL_PATTERN
+# WORK013: ISO-8601 duration TTLs (e.g. P30D, PT12H) are accepted at the
+# Entry boundary and resolved against the injected clock (see
+# ``Entry.__post_init__``); the stored value is always the resolved instant.
+_DURATION_PATTERN = re.compile(
+    r"^P(?:([0-9]+)D)?(?:T(?:([0-9]+)H)?(?:([0-9]+)M)?(?:([0-9]+)S)?)?\Z"
+)
+
+
+def _clock_now() -> str:
+    """Return the injected module clock used to resolve duration TTLs."""
+    clock = getattr(sys.modules.get("core3.registry"), "_module_clock", None)
+    if clock is not None:
+        return clock()
+    from .canonical import utc_now
+
+    return utc_now()
+
+
+def _validate_timestamp(value: Any, where: str) -> str:
+    """Validate a canonical timestamp field (WORK013/F-09).
+
+    ``""`` is allowed (provisional entries and bootstrap-filled stamps).
+    Any non-empty value must be strict ``YYYY-MM-DDTHH:MM:SSZ`` *and* a real
+    calendar instant: ``parse_iso`` must accept it and ``format_iso`` must
+    round-trip it exactly, rejecting offsets, fractions, naive forms and
+    impossible dates such as ``2026-02-30T00:00:00Z``.
+    """
+    if not isinstance(value, str):
+        raise ValidationError(f"{where}: expected a string, got {type(value).__name__}")
+    if not value:
+        return value
+    if not TIMESTAMP_PATTERN.match(value):
+        raise ValidationError(
+            f"{where}: expected canonical 'YYYY-MM-DDTHH:MM:SSZ' or '', got {value!r}"
+        )
+    try:
+        parsed = parse_iso(value)
+    except ValidationError as exc:
+        raise ValidationError(f"{where}: invalid timestamp {value!r}: {exc}") from exc
+    if format_iso(parsed) != value:
+        raise ValidationError(
+            f"{where}: expected canonical 'YYYY-MM-DDTHH:MM:SSZ', got {value!r}"
+        )
+    return value
 
 _MISSING = object()
 
@@ -230,6 +295,27 @@ def _validate_hash(value: Any, where: str, *, required: bool = False) -> str:
     return value
 
 
+def _validate_sig(value: Any) -> str:
+    """Validate a signature string: empty, legacy HMAC hex, or ed25519-wrapped.
+
+    Empty is allowed (unsigned/pending stamps).  A non-empty value must be
+    either a bare 64-char lowercase hex HMAC digest (legacy scope) or the
+    WORK012 ed25519 wrapper ``ed25519:<key_id16>:<128 hex>`` (extended
+    scope).  Anything else is rejected so the format dispatch in
+    ``core3.registry`` can never be confused by a hybrid string.
+    """
+    if not isinstance(value, str):
+        raise ValidationError(f"VerifiedBy.sig: expected a string, got {type(value).__name__}")
+    if not value:
+        return value
+    if HASH_PATTERN.match(value) or ED25519_SIG_PATTERN.match(value):
+        return value
+    raise ValidationError(
+        "VerifiedBy.sig: expected '' or 64 lowercase hex characters (legacy HMAC) "
+        f"or 'ed25519:<key_id16>:<128 hex>', got {value!r}"
+    )
+
+
 def _mapping_field(data: dict, key: str, where: str) -> dict | None:
     """Read an optional nested object field, treating ``null`` as absent."""
     if key not in data or data[key] is None:
@@ -302,22 +388,12 @@ class KnowledgeRef:
     def __post_init__(self) -> None:
         if not isinstance(self.ref, str) or not self.ref.strip():
             raise ValidationError("KnowledgeRef.ref: must be a non-empty string")
-        # Workspace-relative refs only: absolute paths (POSIX or Windows,
-        # including UNC and drive-relative) and any ".." traversal component
-        # are rejected so a pinned ref can never escape the registry root.
-        raw_parts = re.split(r"[/\\]+", self.ref)
-        if (
-            self.ref.startswith(("/", "\\"))
-            or pathlib.PureWindowsPath(self.ref).is_absolute()
-            or pathlib.Path(self.ref).is_absolute()
-        ):
-            raise ValidationError(
-                f"KnowledgeRef.ref: must be workspace-relative, got {self.ref!r} (absolute path)"
-            )
-        if any(part == ".." for part in raw_parts):
-            raise ValidationError(
-                f"KnowledgeRef.ref: must not contain '..' traversal, got {self.ref!r}"
-            )
+        # WORK013/F-04: one shared workspace-path policy
+        # (core3.pathpolicy.check_syntactic_ref) -- workspace-relative only,
+        # no ".." traversal, backslash judged as a separator exactly as
+        # workpackage paths are.  Symlink/junction escapes are caught at
+        # hash/verify time by resolve_within_root.
+        check_syntactic_ref(self.ref, "KnowledgeRef.ref")
         self.sha256 = _validate_hash(self.sha256, "KnowledgeRef.sha256")
         if not isinstance(self.kind, str) or not self.kind.strip():
             raise ValidationError("KnowledgeRef.kind: must be a non-empty string")
@@ -432,8 +508,7 @@ class Confidence:
         self.score = _number(
             {"score": self.score}, "score", "Confidence", minimum=0.0, maximum=1.0
         )
-        if not isinstance(self.updated_at, str):
-            raise ValidationError("Confidence.updated_at: expected a string")
+        self.updated_at = _validate_timestamp(self.updated_at, "Confidence.updated_at")
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON-ready mapping for these confidence statistics."""
@@ -461,9 +536,12 @@ class Confidence:
 class VerifiedBy:
     """The human/owner verification stamp on a write.
 
-    Signatures here are a local HMAC-SHA256 stand-in for the production
-    ed25519 human/owner signature.  Integrity on read still checks content
-    hashes and the event chain when no key is available.
+    ``sig`` is either a legacy local HMAC-SHA256 hex digest (64 hex chars,
+    covering only ``content_hash``) or a WORK012 ed25519 signature wrapped as
+    ``ed25519:<key_id>:<128 hex>`` covering the extended signed payload
+    (stable payload plus provenance; see :meth:`Entry.signed_payload`).
+    Integrity on read still checks content hashes and the event chain when
+    no key is available.
     """
 
     by: str = ""
@@ -478,9 +556,8 @@ class VerifiedBy:
         if not isinstance(self.method, str):
             raise ValidationError("VerifiedBy.method: expected a string")
         self.status = _status(self.status, "VerifiedBy.status")
-        self.sig = _validate_hash(self.sig, "VerifiedBy.sig")
-        if not isinstance(self.at, str):
-            raise ValidationError("VerifiedBy.at: expected a string")
+        self.sig = _validate_sig(self.sig)
+        self.at = _validate_timestamp(self.at, "VerifiedBy.at")
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON-ready mapping for this verification stamp."""
@@ -554,14 +631,44 @@ class Entry:
             raise ValidationError(f"Entry.version: expected semver 'X.Y.Z', got {self.version!r}")
 
         if self.ttl is not None:
-            if not isinstance(self.ttl, str) or not TTL_PATTERN.match(self.ttl):
+            if not isinstance(self.ttl, str):
                 raise ValidationError(
-                    "Entry.ttl: expected full 'YYYY-MM-DDTHH:MM:SSZ' form or None, "
-                    f"got {self.ttl!r}"
+                    f"Entry.ttl: expected 'YYYY-MM-DDTHH:MM:SSZ', an ISO-8601 "
+                    f"duration, or None, got {self.ttl!r}"
                 )
-            parse_iso(self.ttl)
+            duration = _DURATION_PATTERN.match(self.ttl)
+            if duration is not None and any(duration.groups()):
+                # WORK013: resolve a duration TTL (P30D, PT12H, ...) against
+                # the injected clock and store the resolved instant, so the
+                # stable payload always carries a canonical expiry.
+                days, hours, minutes, seconds = (
+                    int(part) if part else 0 for part in duration.groups()
+                )
+                base = parse_iso(_clock_now())
+                self.ttl = format_iso(
+                    base + timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
+                )
+            elif not TTL_PATTERN.match(self.ttl):
+                raise ValidationError(
+                    "Entry.ttl: expected full 'YYYY-MM-DDTHH:MM:SSZ' form, "
+                    f"an ISO-8601 duration, or None, got {self.ttl!r}"
+                )
+            else:
+                parse_iso(self.ttl)
 
-        self.tags = normalize_tags(self.tags)
+        # WORK013/F-09: canonical timestamps ("" allowed: provisional state).
+        self.created_at = _validate_timestamp(self.created_at, "Entry.created_at")
+        self.updated_at = _validate_timestamp(self.updated_at, "Entry.updated_at")
+
+        # WORK013/F-17: an entry must not tag itself; reject loudly instead
+        # of silently dropping (normalize_tags(exclude=...) is the quiet path
+        # for query hints, Entry construction is strict).
+        raw_tags = normalize_tags(self.tags)
+        if self.address in raw_tags:
+            raise ValidationError(
+                f"Entry.tags: {self.address!r} is the entry's own address (self-tag)"
+            )
+        self.tags = raw_tags
 
         self.tools = self._component_list(self.tools, ToolRef, "tools")
         self.knowledge = self._component_list(self.knowledge, KnowledgeRef, "knowledge")
@@ -574,9 +681,7 @@ class Entry:
         if not isinstance(self.verified_by, VerifiedBy):
             raise ValidationError("Entry.verified_by: expected a VerifiedBy instance")
 
-        for label, value in (("created_at", self.created_at), ("updated_at", self.updated_at)):
-            if not isinstance(value, str):
-                raise ValidationError(f"Entry.{label}: expected a string")
+        # created_at/updated_at validated above (_validate_timestamp).
 
         self.content_hash = _validate_hash(self.content_hash, "Entry.content_hash")
 
@@ -616,6 +721,38 @@ class Entry:
             "version": self.version,
             "ttl": self.ttl,
         }
+
+    def provenance_payload(self, *, by: str, method: str, at: str) -> dict:
+        """Return the WORK012 provenance block covered by ed25519 signatures.
+
+        Exactly ``{confidence, verified_by{by, method, at}}``: the reputation
+        statistics and the verifier stamp that the legacy HMAC scope leaves
+        advisory.  The ``sig`` itself and the ``status`` are not included
+        (status is implied ``"signed"`` for any entry carrying a signature);
+        ``created_at``/``updated_at`` are deliberately excluded because
+        ``put`` restamps ``updated_at`` after the signature gate.
+        """
+        return {
+            "confidence": self.confidence.to_dict(),
+            "verified_by": {"by": by, "method": method, "at": at},
+        }
+
+    def signed_payload(self, *, by: str, method: str, at: str) -> dict:
+        """Return the extended (WORK012) payload signed by ed25519 entries.
+
+        This is :meth:`stable_payload` plus a ``"provenance"`` block (see
+        :meth:`provenance_payload`).  It is a *signature scope* only:
+        ``content_hash`` still covers :meth:`stable_payload` alone, so
+        sealing/signing never changes an entry's integrity pin and legacy
+        HMAC entries keep verifying unchanged.  The scope is version-gated
+        by the signature format (``ed25519:<key_id>:<sig>``) and
+        ``method="ed25519"``; ``Entry.version`` remains the semver of the
+        entry data.  Migration path: sign a new patch version with ed25519
+        and ``put`` it -- never rewrite a stored entry.
+        """
+        payload = self.stable_payload()
+        payload["provenance"] = self.provenance_payload(by=by, method=method, at=at)
+        return payload
 
     def compute_content_hash(self) -> str:
         """Return the SHA-256 hex digest of the canonical stable payload."""
@@ -742,6 +879,7 @@ class Entry:
 __all__ = [
     "GATE_KINDS",
     "VERIFY_STATUSES",
+    "ED25519_SIG_PATTERN",
     "Acceptance",
     "Confidence",
     "Entry",

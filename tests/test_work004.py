@@ -17,10 +17,12 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.errors import ValidationError
+from core3.registry import Registry
 from core3.retrieval import NeedQuery, TfidfIndex
-from helpers import FIXED_KEY, cleanup, make_entry, signed, virgin_root
+from helpers import FIXED_KEY, WORKSPACE_ROOT, cleanup, make_entry, signed, virgin_root
 
 
 def _adjacency_entries():
@@ -121,28 +123,22 @@ class HintOnlyFloorTests(unittest.TestCase):
 
 
 class VirginSeedCanonicalTests(unittest.TestCase):
-    """Virgin-boot counterpart of the workspace live-seed canonical test."""
-
     def test_canonical_query_tops_111_with_floor_01(self):
-        from core3.registry import Registry
-
         root = virgin_root("work004-virgin")
-        try:
-            registry = Registry.open(root, key=FIXED_KEY)
-            index = TfidfIndex(registry.entries)
-            query = NeedQuery(need="canonical JSON sorted keys sha256 pinning")
-            plain = index.search(query, k=3, include_pending=True)
-            floored = index.search(query, k=3, include_pending=True, min_text_score=0.1)
-            self.assertTrue(plain)
-            self.assertEqual(plain[0].entry.address, "1.1.1")
-            self.assertEqual(floored[0].entry.address, "1.1.1")
-            self.assertGreaterEqual(floored[0].components["text"], 0.1)
-            self.assertEqual(
-                [h.entry.address for h in floored],
-                [h.entry.address for h in plain if h.components["text"] >= 0.1],
-            )
-        finally:
-            cleanup(root)
+        self.addCleanup(cleanup, root)
+        registry = Registry.open(root, key=FIXED_KEY)
+        index = TfidfIndex(registry.entries)
+        query = NeedQuery(need="canonical JSON sorted keys sha256 pinning")
+        plain = index.search(query, k=3, include_pending=True)
+        floored = index.search(query, k=3, include_pending=True, min_text_score=0.1)
+        self.assertTrue(plain)
+        self.assertEqual(plain[0].entry.address, "1.1.1")
+        self.assertEqual(floored[0].entry.address, "1.1.1")
+        self.assertGreaterEqual(floored[0].components["text"], 0.1)
+        self.assertEqual(
+            [h.entry.address for h in floored],
+            [h.entry.address for h in plain if h.components["text"] >= 0.1],
+        )
 
 
 class ValidationTests(unittest.TestCase):
