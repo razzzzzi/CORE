@@ -1,12 +1,13 @@
 """Independent conformance re-verification (contract section 16, gates 1-8).
 
-These tests re-run every global acceptance gate against a **virgin-boot**
-registry (a fresh temp root bootstrapped from the bundled seed), using
-subprocess CLI probes plus direct library reads. They never weaken an
-assertion: a failure here is evidence.
+These tests re-run every global acceptance gate from scratch against the
+live workspace (real ``registry/``, real ``core3.key``, real index and seed),
+using subprocess CLI probes plus direct library reads. They never weaken an
+assertion to match a broken implementation: a failure here is evidence.
 
-Writable roots are plain temporary directories via ``helpers.tmp_root``
-(best-effort cleanup).
+Sandbox rule: writable roots live under plain ``tempfile/`` directories via
+``helpers.tmp_root`` (best-effort cleanup); ``tempfile`` roots are broken in
+this DSH Windows sandbox and are never used.
 
 One deliberate deviation from the verifier briefing: gate (j) asks for
 ``measure --predicted 1.1.1,1.2.1 --consumed 1.1.1`` to yield ``d == 0.5``.
@@ -16,10 +17,14 @@ conformance test therefore asserts the contract-correct ``1.0`` for the
 literal command and additionally asserts ``d == 0.5`` for the half-covered
 pair ``--predicted 1.1.1,1.2.1 --consumed 1.1.1,1.4.1``.
 
-Virgin-boot semantics: the registry is bootstrapped from the 17-entry
-seed in setUpClass, so seed == registry == index (superset semantics still
-hold trivially: every seed address is present, signed, and counted in
-all three views). Tamper, signature and chain checks are unchanged.
+Post-transfer reconciliation (Round 4.5): the registry is append-only and
+``next-work`` legitimately added ``7.2.1`` via the CLI, so the live
+registry (18) is a strict superset of the seed (17). Count asserts now use
+superset semantics: seed addresses must be a subset of registry/index
+addresses, registry count must be >= seed count, and the CLI ``stats``
+count, the index ``registry.count``/``stats.entries``, and the loaded
+registry length must all agree with each other (never with the seed).
+Tamper, signature and chain checks are unchanged.
 """
 
 from __future__ import annotations
@@ -36,13 +41,12 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.address import Address, address_sort_key
 from core3.canonical import hash_file, is_expired
 from core3.models import GATE_KINDS
 from core3.registry import Registry, load_key, verify_signature
-from helpers import FIXED_KEY, WORKSPACE_ROOT, cleanup, seed_path, tmp_root, virgin_root
+from helpers import WORKSPACE_ROOT, cleanup, seed_path, tmp_root
 
 PY = sys.executable or "python"
 ROOT = WORKSPACE_ROOT
@@ -85,30 +89,18 @@ def sha256_bytes(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def load_index(root: pathlib.Path) -> dict:
-    """Load the virgin CORE3_INDEX.json under ``root``."""
-    return json.loads((root / "CORE3_INDEX.json").read_text(encoding="utf-8"))
+def load_index() -> dict:
+    """Load the live CORE3_INDEX.json."""
+    return json.loads((ROOT / "CORE3_INDEX.json").read_text(encoding="utf-8"))
 
 
 def load_seed() -> dict:
-    """Load the fixture seed document."""
+    """Load the live seed document."""
     return json.loads(seed_path().read_text(encoding="utf-8"))
 
 
 class ConformanceGateTests(unittest.TestCase):
-    """Contract section 16 global acceptance gates, re-run independently
-    against a virgin-boot root (setUpClass bootstraps the bundled seed
-    with the pinned test key/clock via ``helpers.virgin_root``)."""
-
-    virgin: pathlib.Path
-
-    @classmethod
-    def setUpClass(cls):
-        cls.virgin = virgin_root("conformance")
-
-    @classmethod
-    def tearDownClass(cls):
-        cleanup(cls.virgin)
+    """Contract section 16 global acceptance gates, re-run independently."""
 
     # -- gate a ----------------------------------------------------------- #
     def test_a_discover_suite_passes(self):
@@ -132,8 +124,8 @@ class ConformanceGateTests(unittest.TestCase):
 
     # -- gate b ----------------------------------------------------------- #
     def test_b_live_verify_ok(self):
-        """(b) Virgin ``verify --json`` -> ok true, all four checks true."""
-        proc = run_cli("verify", "--root", str(self.virgin), "--json")
+        """(b) Live ``verify --json`` -> ok true, all four checks true."""
+        proc = run_cli("verify", "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
@@ -145,8 +137,7 @@ class ConformanceGateTests(unittest.TestCase):
     def test_c_get_canonical_top1(self):
         """(c) Canonical-JSON query k=1 -> 1.1.1."""
         proc = run_cli(
-            "get", "canonical JSON sorted keys sha256 pinning",
-            "--root", str(self.virgin), "--k", "1", "--json",
+            "get", "canonical JSON sorted keys sha256 pinning", "--k", "1", "--json"
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         hits = json.loads(proc.stdout)
@@ -157,8 +148,7 @@ class ConformanceGateTests(unittest.TestCase):
     def test_d_get_numeric_adjacency(self):
         """(d) Adjacency query must not return 1.13.7483; semantic tops win."""
         proc = run_cli(
-            "get", "numeric adjacency is not semantic similarity",
-            "--root", str(self.virgin), "--k", "3", "--json",
+            "get", "numeric adjacency is not semantic similarity", "--k", "3", "--json"
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         addresses = [h["address"] for h in json.loads(proc.stdout)]
@@ -169,11 +159,11 @@ class ConformanceGateTests(unittest.TestCase):
     # -- gate e ----------------------------------------------------------- #
     def test_e_index_shape_and_registry_hash(self):
         """(e) Index keys exact; registry sha == file hash == sidecar; count."""
-        index = load_index(self.virgin)
+        index = load_index()
         self.assertEqual(set(index.keys()), EXPECTED_INDEX_KEYS)
-        reg_bytes = (self.virgin / "registry" / "registry.json").read_bytes()
+        reg_bytes = (ROOT / "registry" / "registry.json").read_bytes()
         file_hash = hashlib.sha256(reg_bytes).hexdigest()
-        sidecar = (self.virgin / "registry" / "registry.json.sha256").read_text(
+        sidecar = (ROOT / "registry" / "registry.json.sha256").read_text(
             encoding="utf-8"
         ).strip()
         self.assertEqual(index["registry"]["sha256"], file_hash)
@@ -182,10 +172,10 @@ class ConformanceGateTests(unittest.TestCase):
 
     def test_e_index_entries_signed_sorted_stats(self):
         """(e) All index entries signed + sig verifies; sorted; stats consistent."""
-        index = load_index(self.virgin)
+        index = load_index()
         entries = index["entries"]
-        key = load_key(self.virgin / "core3.key")
-        registry = Registry.open(self.virgin, key=key)
+        key = load_key(ROOT / "core3.key")
+        registry = Registry.open(ROOT, key=key)
         report = registry.verify_integrity()
         self.assertTrue(report["ok"], report["errors"])
         for check in ("chain", "snapshot", "entries", "signatures"):
@@ -219,36 +209,30 @@ class ConformanceGateTests(unittest.TestCase):
         )
 
     def test_e_knowledge_hashes_match_disk(self):
-        """(e) Every pinned knowledge ref that exists on disk matches hash_file.
-
-        Virgin roots carry no repo files, so seed refs stay unpinned by
-        design; the gate asserts the invariant over whatever refs exist
-        (zero checked is the expected virgin shape, guarded by the
-        signed/verify gates above).
-        """
-        index = load_index(self.virgin)
+        """(e) Every pinned knowledge ref that exists on disk matches hash_file."""
+        index = load_index()
         checked = 0
         for raw in index["entries"]:
             for ref in raw.get("knowledge", []):
-                target = self.virgin / ref["ref"]
+                target = ROOT / ref["ref"]
                 if target.exists() and ref.get("sha256"):
                     self.assertEqual(
                         ref["sha256"], hash_file(target), f"{raw['address']}: {ref['ref']}"
                     )
                     checked += 1
-        self.assertGreaterEqual(checked, 0)
+        self.assertGreater(checked, 0)
 
     # -- gate f ----------------------------------------------------------- #
-    def _copy_virgin_root(self, label: str) -> pathlib.Path:
-        """Copy the virgin ``registry/`` + ``core3.key`` into a fresh temp root."""
+    def _copy_live_root(self, label: str) -> pathlib.Path:
+        """Copy live ``registry/`` + ``core3.key`` into a fresh scratch root."""
         dest = tmp_root(label)
-        shutil.copytree(self.virgin / "registry", dest / "registry")
-        shutil.copy2(self.virgin / "core3.key", dest / "core3.key")
+        shutil.copytree(ROOT / "registry", dest / "registry")
+        shutil.copy2(ROOT / "core3.key", dest / "core3.key")
         return dest
 
     def test_f_snapshot_tamper_detected(self):
         """(f-i) Appended byte in registry.json -> verify exit 1, no traceback."""
-        copy_root = self._copy_virgin_root("conf-snap")
+        copy_root = self._copy_live_root("conf-snap")
         try:
             snapshot = copy_root / "registry" / "registry.json"
             snapshot.write_bytes(snapshot.read_bytes() + b"X")
@@ -263,7 +247,7 @@ class ConformanceGateTests(unittest.TestCase):
 
     def test_f_events_tamper_detected(self):
         """(f-ii) Flipped byte in events.jsonl -> verify exit 1, ok false."""
-        copy_root = self._copy_virgin_root("conf-events")
+        copy_root = self._copy_live_root("conf-events")
         try:
             events = copy_root / "registry" / "events.jsonl"
             data = bytearray(events.read_bytes())
@@ -281,32 +265,33 @@ class ConformanceGateTests(unittest.TestCase):
 
     # -- gate g ----------------------------------------------------------- #
     def test_g_bootstrap_idempotent_live(self):
-        """(g) Second virgin bootstrap: written 0, hashes stable."""
-        reg_before = sha256_bytes(self.virgin / "registry" / "registry.json")
-        ev_before = sha256_bytes(self.virgin / "registry" / "events.jsonl")
+        """(g) Second live bootstrap: written 0, hashes stable (superset-safe)."""
+        reg_before = sha256_bytes(ROOT / "registry" / "registry.json")
+        ev_before = sha256_bytes(ROOT / "registry" / "events.jsonl")
         seed_count = len(load_seed()["entries"])
-        proc = run_cli("bootstrap", "--root", str(self.virgin), "--seed",
-                       str(seed_path()), "--json")
+        proc = run_cli("bootstrap", "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         payload = json.loads(proc.stdout)
         self.assertEqual(payload["written"], 0)
         # Bootstrap only ever sees the seed: every seed entry is skipped on
-        # rerun (pinned to the seed count).
+        # rerun. The registry may legitimately be larger (append-only
+        # superset, e.g. 7.2.1 added via CLI), so skipped is pinned to the
+        # seed count, never to the registry/index count.
         self.assertEqual(payload["skipped"], seed_count)
         self.assertEqual(payload["registry_sha256"], reg_before)
-        self.assertEqual(sha256_bytes(self.virgin / "registry" / "registry.json"), reg_before)
+        self.assertEqual(sha256_bytes(ROOT / "registry" / "registry.json"), reg_before)
         self.assertEqual(
-            sha256_bytes(self.virgin / "registry" / "events.jsonl"), ev_before
+            sha256_bytes(ROOT / "registry" / "events.jsonl"), ev_before
         )
-        # Bootstrap's own entry total must agree with the virgin index.
-        self.assertEqual(payload["entries"], load_index(self.virgin)["registry"]["count"])
+        # Bootstrap's own entry total must agree with the live index.
+        self.assertEqual(payload["entries"], load_index()["registry"]["count"])
 
     # -- gate h ----------------------------------------------------------- #
     def test_h_stdlib_only_ast(self):
-        """(h) AST scan of src/core3/ + tests/: stdlib + core3/tests/helpers only."""
+        """(h) AST scan of core3/ + tests/: stdlib + core3/tests/helpers only."""
         allowed_extra = {"core3", "tests", "helpers", "__future__"}
         offenders = []
-        roots = [ROOT / "src" / "core3", ROOT / "tests"]
+        roots = [ROOT / "core3", ROOT / "tests"]
         for base in roots:
             for path in sorted(base.glob("*.py")):
                 tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -324,7 +309,7 @@ class ConformanceGateTests(unittest.TestCase):
     def test_h_no_network_imports_core3(self):
         """(h) No socket/urllib/requests/http imports anywhere in core3/."""
         offenders = []
-        for path in sorted((ROOT / "src" / "core3").glob("*.py")):
+        for path in sorted((ROOT / "core3").glob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -356,12 +341,12 @@ class ConformanceGateTests(unittest.TestCase):
         gates = {e["acceptance"]["gate"] for e in entries}
         self.assertEqual(gates, set(GATE_KINDS))
 
-        # Virgin-boot semantics: the registry holds exactly the seed
-        # entries (superset semantics hold trivially).
-        key = load_key(self.virgin / "core3.key")
-        registry = Registry.open(self.virgin, key=key)
+        # Superset semantics: the append-only registry may hold entries
+        # beyond the seed (e.g. 7.2.1), so seed ⊆ registry/index, never ==.
+        key = load_key(ROOT / "core3.key")
+        registry = Registry.open(ROOT, key=key)
         self.assertGreaterEqual(len(registry.entries), len(entries))
-        index = load_index(self.virgin)
+        index = load_index()
         self.assertEqual(len(registry.entries), len(index["entries"]))
         self.assertEqual(len(registry.entries), index["registry"]["count"])
         self.assertEqual(len(registry.entries), index["stats"]["entries"])
@@ -383,11 +368,11 @@ class ConformanceGateTests(unittest.TestCase):
     # -- gate j ----------------------------------------------------------- #
     def test_j_show_and_predict(self):
         """(j) show 1.2.1 exits 0; predict 1.2.1 exits 0 with sane shape."""
-        show = run_cli("show", "1.2.1", "--root", str(self.virgin), "--json")
+        show = run_cli("show", "1.2.1", "--json")
         self.assertEqual(show.returncode, 0, show.stderr)
         self.assertEqual(json.loads(show.stdout)["address"], "1.2.1")
 
-        pred = run_cli("predict", "1.2.1", "--root", str(self.virgin), "--json")
+        pred = run_cli("predict", "1.2.1", "--json")
         self.assertEqual(pred.returncode, 0, pred.stderr)
         payload = json.loads(pred.stdout)
         for key in ("predicted", "probabilities", "confidence", "support", "mode"):
@@ -397,11 +382,11 @@ class ConformanceGateTests(unittest.TestCase):
         self.assertIsInstance(payload["probabilities"], dict)
 
     def test_j_measure_and_stats(self):
-        """(j) stats agrees with registry/index; measure d."""
-        stats = run_cli("stats", "--root", str(self.virgin), "--json")
+        """(j) stats agrees with registry/index (superset of seed); measure d."""
+        stats = run_cli("stats", "--json")
         self.assertEqual(stats.returncode, 0, stats.stderr)
         stats_entries = json.loads(stats.stdout)["entries"]
-        index = load_index(self.virgin)
+        index = load_index()
         # Three-way agreement among themselves, never pinned to the seed:
         # CLI stats == index stats == index registry count == len(entries).
         self.assertEqual(stats_entries, index["stats"]["entries"])

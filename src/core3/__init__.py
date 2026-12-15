@@ -6,7 +6,7 @@ memory, and the memory is the compounding asset.
 This package re-exports the public surface of every module (errors, address,
 canonical helpers, models, store, registry, retrieval, predictor, metrics,
 clusters, workflow, preconstruct, bootstrap, signatures_ed25519, pathpolicy,
-migrate and the CLI entry point) so callers can ``import core3`` and use
+migrate, schemexport, store_sqlite and the CLI entry point) so callers can ``import core3`` and use
 ``core3.Registry`` / ``core3.Entry`` / ... directly, while the submodules
 remain importable as ``core3.<module>``.
 All imports are standard-library only; nothing here touches the network.
@@ -14,7 +14,7 @@ All imports are standard-library only; nothing here touches the network.
 
 from __future__ import annotations
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 from . import (
     address,
@@ -31,8 +31,10 @@ from . import (
     preconstruct,
     registry,
     retrieval,
+    schemexport,
     signatures_ed25519,
     store,
+    store_sqlite,
     workflow,
     workpackage,
 )
@@ -66,7 +68,17 @@ from .canonical import (
     utc_now,
 )
 from .cli import build_parser, main
-from .clusters import ClusterModel, learned_sections, recluster, similar_addresses
+from .clusters import (
+    ClusterModel,
+    KSelection,
+    incremental_recluster,
+    learned_sections,
+    recluster,
+    select_k,
+    similar_addresses,
+    stability,
+    suggest_k,
+)
 from .errors import (
     ConflictError,
     Core3Error,
@@ -75,7 +87,22 @@ from .errors import (
     SignatureError,
     ValidationError,
 )
-from .metrics import d_score, full_cover, jit_retrievals_per_block, measure
+from .metrics import (
+    HISTORY_SCHEMA,
+    JIT_TABLE,
+    HistoryLog,
+    append_history,
+    calibrate_jit_table,
+    d_ci,
+    d_score,
+    dashboard_data,
+    full_cover,
+    jit_retrievals_per_block,
+    load_history,
+    measure,
+    sign_test_p,
+    significance,
+)
 from .models import (
     GATE_KINDS,
     VERIFY_STATUSES,
@@ -87,22 +114,49 @@ from .models import (
     VerifiedBy,
     WorkflowStep,
 )
-from .predictor import NeedPredictor, Prediction
+from .predictor import NeedPredictor, Prediction, blend_candidates
 from .preconstruct import (
     BUDGET_DEFAULTS,
-    P0_HASH,
+    BUDGET_TIERS,
+    AgentSpec,
     PreConstruct,
+    P0_HASH,
+    P0_LOOP,
+    P0_LOOP_TEXT,
+    budget_allocation,
     build_preconstruct,
+    complexity_budget,
+    dependency_order,
+    handoff_packet,
     render_agents_md,
     write_preconstruct,
 )
 from .migrate import (
+    AUTO_POLICIES,
+    INDEX_SCHEMA_V3,
+    MIGRATION_LOG_SCHEMA,
     MIGRATE_REPORT_SCHEMA,
+    PREDICTOR_SCHEMA_V3,
+    REGISTRY_SCHEMA_V3,
+    SEED_SCHEMA_V3,
+    append_migration_log,
+    auto_migrate_on_open,
+    maybe_migrate_on_open,
     migrate_all,
+    migrate_history,
     migrate_index,
     migrate_predictor,
     migrate_registry,
     migrate_seed,
+    migration_log_path,
+)
+from .schemexport import (
+    SCHEMA_DIALECT,
+    entry_json_schema,
+    entry_schema,
+    export_schemas,
+    model_json_schemas,
+    write_schemas,
 )
 from .pathpolicy import check_syntactic_ref, ref_parts, resolve_within_root
 from .registry import (
@@ -121,6 +175,8 @@ from .registry import (
 from .retrieval import (
     BM25Scorer,
     Corpus,
+    HashingVectorScorer,
+    HybridScorer,
     IndexCache,
     NeedQuery,
     Scored,
@@ -131,6 +187,7 @@ from .retrieval import (
     char_ngrams,
     corpus_fingerprint,
     entry_document,
+    light_stem,
     resolve_scorer,
     tokenize,
 )
@@ -146,9 +203,21 @@ from .signatures_ed25519 import (
     verify,
 )
 from .store import RegistryStore, atomic_write_bytes
+from .store_sqlite import SqliteEventStore
 from .workflow import (
+    BranchStep,
+    InducedStep,
+    LoopStep,
+    aligned_routine,
+    aligned_routine_similarity,
+    aligned_similarity,
+    describe_induced,
     describe_workflow,
+    induce_branching,
+    induce_from_events,
+    induce_with_confidence,
     induce_workflow,
+    parameterize_repeats,
     workflow_signature,
     workflow_similarity,
 )
@@ -177,7 +246,9 @@ __all__ = [
     "registry",
     "retrieval",
     "signatures_ed25519",
+    "schemexport",
     "store",
+    "store_sqlite",
     "workflow",
     "workpackage",
     # address
@@ -214,6 +285,14 @@ __all__ = [
     "ToolRef",
     "VerifiedBy",
     "WorkflowStep",
+    # schemexport / store_sqlite
+    "SCHEMA_DIALECT",
+    "entry_json_schema",
+    "entry_schema",
+    "model_json_schemas",
+    "export_schemas",
+    "write_schemas",
+    "SqliteEventStore",
     # store / registry
     "RegistryStore",
     "atomic_write_bytes",
@@ -242,11 +321,22 @@ __all__ = [
     "ref_parts",
     "resolve_within_root",
     "MIGRATE_REPORT_SCHEMA",
+    "MIGRATION_LOG_SCHEMA",
+    "AUTO_POLICIES",
+    "REGISTRY_SCHEMA_V3",
+    "SEED_SCHEMA_V3",
+    "INDEX_SCHEMA_V3",
+    "PREDICTOR_SCHEMA_V3",
+    "append_migration_log",
+    "auto_migrate_on_open",
+    "maybe_migrate_on_open",
     "migrate_all",
+    "migrate_history",
     "migrate_index",
     "migrate_predictor",
     "migrate_registry",
     "migrate_seed",
+    "migration_log_path",
     # retrieval
     "NeedQuery",
     "Scored",
@@ -254,6 +344,9 @@ __all__ = [
     "TfidfIndex",
     "TfidfScorer",
     "BM25Scorer",
+    "HashingVectorScorer",
+    "HybridScorer",
+    "light_stem",
     "Corpus",
     "IndexCache",
     "build_vectors",
@@ -265,28 +358,62 @@ __all__ = [
     # predictor / metrics / clusters
     "NeedPredictor",
     "Prediction",
+    "blend_candidates",
     "d_score",
     "full_cover",
     "measure",
     "jit_retrievals_per_block",
+    "JIT_TABLE",
+    "HISTORY_SCHEMA",
+    "HistoryLog",
+    "append_history",
+    "calibrate_jit_table",
+    "d_ci",
+    "dashboard_data",
+    "load_history",
+    "sign_test_p",
+    "significance",
     "ClusterModel",
+    "KSelection",
     "recluster",
+    "incremental_recluster",
+    "select_k",
+    "stability",
+    "suggest_k",
     "similar_addresses",
     "learned_sections",
     # workflow / preconstruct
+    "BranchStep",
+    "LoopStep",
+    "InducedStep",
+    "induce_branching",
+    "induce_from_events",
+    "induce_with_confidence",
+    "aligned_routine",
+    "aligned_routine_similarity",
+    "aligned_similarity",
+    "describe_induced",
+    "parameterize_repeats",
     "induce_workflow",
     "workflow_signature",
     "workflow_similarity",
     "describe_workflow",
+    "AgentSpec",
     "PreConstruct",
     "build_preconstruct",
+    "handoff_packet",
+    "complexity_budget",
+    "budget_allocation",
+    "dependency_order",
     "render_agents_md",
     "write_preconstruct",
     "BUDGET_DEFAULTS",
+    "BUDGET_TIERS",
     "P0_HASH",
+    "P0_LOOP",
+    "P0_LOOP_TEXT",
     # bootstrap / cli
     "load_seed",
-    "bootstrap",
     "generate_index",
     "render_index_md",
     "write_index",

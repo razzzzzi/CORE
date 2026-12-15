@@ -11,6 +11,21 @@ eight-step loop text and is computed once at module import; the structure
 ``content_hash`` pins everything else.  Writing a PRE_CONSTRUCT writes the
 canonical UTF-8 JSON bytes with no trailing newline, so the burst can be handed
 exact input.
+
+WORK027 adds two additive seams, both absent by default so a single-agent
+render and hash stay byte-identical to the pre-WORK027 shapes:
+
+* Multi-agent handoff: ``agents=[AgentSpec(...), ...]`` records disjoint
+  need ownership (overlap is a :class:`ValidationError`);
+  :func:`handoff_packet` slices one agent's packet -- owned needs in
+  :func:`dependency_order`, their pinned context, the acceptance gate and
+  a budget share.  An explicit ``handoff`` chain
+  ``{from_agent, to_agent, checkpoint_ref, need_graph}`` is validated and
+  rendered as a ``## Multi-agent handoff`` section.
+* Dynamic budget: ``token_budget="auto"`` picks a budget tier (S/M/L/XL,
+  :data:`BUDGET_TIERS`) from a deterministic complexity score; an explicit
+  caller ``budget`` always wins.  :func:`budget_allocation` splits the
+  budget across needs exactly.
 """
 
 from __future__ import annotations
@@ -59,6 +74,34 @@ DEFAULT_VERIFIED_BY: tuple[str, ...] = ("local_head", "deepseek_1214")
 
 _HASH_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
+#: Need-graph schema version pin (WORK027).  Version 2 keeps the
+#: ``need -> [dependencies]`` shape, restricts ordering edges to fellow
+#: needs, and rejects cycles (see :func:`dependency_order`).  The pin is
+#: documentation only -- it is not stored in ``to_dict`` -- so legacy
+#: payloads hash exactly as before.
+NEED_GRAPH_SCHEMA_VERSION = 2
+
+#: Dynamic-budget tiers for ``token_budget="auto"`` (WORK027).
+#:
+#: =========  ===========  ===========  =============  ==============
+#: tier       U_max        live_ctx     output_max     total_max
+#: =========  ===========  ===========  =============  ==============
+#: ``S``      10000        60000        200000         2000000
+#: ``M``      20000        120000       400000         4000000
+#: ``L``      40000        240000       800000         8000000
+#: ``XL``     80000        480000       1600000        16000000
+#: =========  ===========  ===========  =============  ==============
+#:
+#: ``S`` is exactly :data:`BUDGET_DEFAULTS` (the legacy fixed budget);
+#: each higher tier doubles every key, capped at ``XL`` (8x ``S``).  An
+#: explicit caller ``budget`` always wins over the chosen tier.
+BUDGET_TIERS: dict[str, dict[str, int]] = {
+    "S": dict(BUDGET_DEFAULTS),
+    "M": {key: amount * 2 for key, amount in BUDGET_DEFAULTS.items()},
+    "L": {key: amount * 4 for key, amount in BUDGET_DEFAULTS.items()},
+    "XL": {key: amount * 8 for key, amount in BUDGET_DEFAULTS.items()},
+}
+
 _LOOP_GUIDANCE: dict[str, str] = {
     "RESULT": "Write the done-state `R` first; every action must move toward it.",
     "PERCEIVE": "Compact what is true now; name the gap and the uncertainty.",
@@ -72,13 +115,20 @@ _LOOP_GUIDANCE: dict[str, str] = {
 
 __all__ = [
     "BUDGET_DEFAULTS",
+    "BUDGET_TIERS",
     "DEFAULT_ACCEPTANCE_SPEC",
     "DEFAULT_CHECKPOINT",
+    "NEED_GRAPH_SCHEMA_VERSION",
     "P0_HASH",
     "P0_LOOP",
     "P0_LOOP_TEXT",
+    "AgentSpec",
     "PreConstruct",
+    "budget_allocation",
     "build_preconstruct",
+    "complexity_budget",
+    "dependency_order",
+    "handoff_packet",
     "render_agents_md",
     "write_preconstruct",
 ]
@@ -223,6 +273,396 @@ def _format_list(values: Iterable[str]) -> str:
     return ", ".join(items) if items else "(none)"
 
 
+def dependency_order(need_graph: dict[str, list[str]]) -> list[str]:
+    """Return need addresses in dependency-first order (Kahn, deterministic).
+
+    Only edges between fellow needs constrain the order; a dependency on a
+    non-need address (a tag-shaped reference outside the graph) is a leaf and
+    is ignored.  Self-dependencies and cycles raise :class:`ValidationError`.
+    Ties break by address order, so the result is a pure function of the graph.
+    """
+    nodes = sorted(need_graph, key=address_sort_key)
+    node_set = set(nodes)
+    deps: dict[str, set[str]] = {}
+    for node in nodes:
+        edges = set(need_graph.get(node, [])) & node_set
+        if node in edges:
+            raise ValidationError(
+                f"need_graph[{node}]: self-dependency is not allowed"
+            )
+        deps[node] = edges
+    result: list[str] = []
+    placed: set[str] = set()
+    remaining = set(nodes)
+    while remaining:
+        ready = [
+            node for node in nodes
+            if node in remaining and deps[node] <= placed
+        ]
+        if not ready:
+            cyclic = ", ".join(sorted(remaining, key=address_sort_key))
+            raise ValidationError(
+                f"need_graph: dependency cycle among: {cyclic}"
+            )
+        for node in ready:
+            result.append(node)
+            placed.add(node)
+            remaining.discard(node)
+    return result
+
+
+def _graph_metrics(need_graph: dict[str, list[str]]) -> tuple[int, int]:
+    """Return ``(depth, width)`` of the need graph, ignoring external deps."""
+    order = dependency_order(need_graph)
+    node_set = set(need_graph)
+    level: dict[str, int] = {}
+    for node in order:
+        edges = [dep for dep in need_graph.get(node, []) if dep in node_set]
+        level[node] = 1 + max((level[dep] for dep in edges), default=0)
+    depth = max(level.values(), default=0)
+    width = max((list(level.values()).count(lvl) for lvl in set(level.values())), default=0)
+    return depth, width
+
+
+def _validate_handoff_chain(value: Any) -> list[dict[str, Any]]:
+    """Validate an optional handoff chain; ``[]`` when absent."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValidationError(
+            f"handoff: expected a list of handoff steps, got {type(value).__name__}"
+        )
+    chain: list[dict[str, Any]] = []
+    for position, step in enumerate(value):
+        where = f"handoff[{position}]"
+        if not isinstance(step, dict):
+            raise ValidationError(
+                f"{where}: expected a mapping, got {type(step).__name__}"
+            )
+        unknown = sorted(set(step) - {"from_agent", "to_agent", "checkpoint_ref", "need_graph"})
+        if unknown:
+            raise ValidationError(f"{where}: unknown key(s): {', '.join(unknown)}")
+        from_agent = _require_non_empty_text(step.get("from_agent"), f"{where}.from_agent")
+        to_agent = _require_non_empty_text(step.get("to_agent"), f"{where}.to_agent")
+        checkpoint_ref = step.get("checkpoint_ref", "")
+        if not isinstance(checkpoint_ref, str):
+            raise ValidationError(f"{where}.checkpoint_ref: expected a string")
+        raw_graph = step.get("need_graph", {})
+        if raw_graph is None:
+            raw_graph = {}
+        if not isinstance(raw_graph, dict):
+            raise ValidationError(
+                f"{where}.need_graph: expected a mapping, got {type(raw_graph).__name__}"
+            )
+        graph: dict[str, list[str]] = {}
+        for need_address, dependencies in raw_graph.items():
+            address = str(parse_address(need_address))
+            if isinstance(dependencies, (str, bytes)) or not isinstance(
+                dependencies, (list, tuple)
+            ):
+                raise ValidationError(
+                    f"{where}.need_graph[{address}]: expected a list of addresses"
+                )
+            graph[address] = sorted(
+                {str(parse_address(dep)) for dep in dependencies},
+                key=address_sort_key,
+            )
+        ordered_graph = {
+            address: graph[address] for address in sorted(graph, key=address_sort_key)
+        }
+        if ordered_graph:
+            dependency_order(ordered_graph)  # cycle / self-dep rejection
+        chain.append(
+            {
+                "from_agent": from_agent,
+                "to_agent": to_agent,
+                "checkpoint_ref": checkpoint_ref,
+                "need_graph": ordered_graph,
+            }
+        )
+    return chain
+
+
+@dataclass
+class AgentSpec:
+    """One agent's slice of a multi-agent PRE_CONSTRUCT (WORK027).
+
+    ``owns`` holds plain need addresses (no globs); ownership across agents
+    must be disjoint.  ``budget_share`` optionally pins this agent's total
+    token budget (``U_max_tokens`` basis); when absent the share is derived
+    from ``preconstruct.budget`` via :func:`budget_allocation`.
+    """
+
+    name: str
+    owns: tuple[str, ...] = ()
+    role: str = ""
+    budget_share: int | None = None
+
+    def __post_init__(self) -> None:
+        self.name = _require_non_empty_text(self.name, "AgentSpec.name")
+        if not isinstance(self.role, str):
+            raise ValidationError("AgentSpec.role: expected a string")
+        if isinstance(self.owns, (str, bytes)) or not isinstance(
+            self.owns, (list, tuple)
+        ):
+            raise ValidationError(
+                f"AgentSpec[{self.name}].owns: expected a list of need addresses, "
+                f"got {type(self.owns).__name__}"
+            )
+        normalized: list[str] = []
+        for position, item in enumerate(self.owns):
+            if not isinstance(item, str) or not item.strip():
+                raise ValidationError(
+                    f"AgentSpec[{self.name}].owns[{position}]: must be a non-empty address"
+                )
+            address = str(parse_address(item))
+            if address not in normalized:
+                normalized.append(address)
+        self.owns = tuple(sorted(normalized, key=address_sort_key))
+        if self.budget_share is not None:
+            if (
+                isinstance(self.budget_share, bool)
+                or not isinstance(self.budget_share, int)
+                or self.budget_share < 0
+            ):
+                raise ValidationError(
+                    f"AgentSpec[{self.name}].budget_share: expected a non-negative "
+                    f"integer or None, got {self.budget_share!r}"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the JSON-ready mapping for this agent spec."""
+        return {
+            "name": self.name,
+            "role": self.role,
+            "owns": list(self.owns),
+            "budget_share": self.budget_share,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "AgentSpec":
+        """Build an agent spec from a strict mapping or an AgentSpec."""
+        if isinstance(data, AgentSpec):
+            return data
+        if not isinstance(data, dict):
+            raise ValidationError(
+                f"AgentSpec: expected a mapping or AgentSpec, got {type(data).__name__}"
+            )
+        unknown = sorted(set(data) - {"name", "role", "owns", "budget_share"})
+        if unknown:
+            raise ValidationError(f"AgentSpec: unknown key(s): {', '.join(unknown)}")
+        return cls(
+            name=data.get("name", ""),
+            role=data.get("role", ""),
+            owns=tuple(data.get("owns") or ()),
+            budget_share=data.get("budget_share"),
+        )
+
+
+def _validate_agents(value: Any) -> list[AgentSpec]:
+    """Normalize agent specs and enforce disjoint ownership + unique names."""
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValidationError(
+            f"agents: expected an iterable of AgentSpec, got {type(value).__name__}"
+        )
+    agents: list[AgentSpec] = []
+    seen_names: set[str] = set()
+    claimed: dict[str, str] = {}
+    for position, item in enumerate(value):
+        spec = item if isinstance(item, AgentSpec) else AgentSpec.from_dict(item)
+        if spec.name in seen_names:
+            raise ValidationError(f"agents[{position}]: duplicate agent name {spec.name!r}")
+        seen_names.add(spec.name)
+        for address in spec.owns:
+            owner = claimed.get(address)
+            if owner is not None:
+                raise ValidationError(
+                    f"agents: need {address!r} is owned by both {owner!r} "
+                    f"and {spec.name!r} (ownership must be disjoint)"
+                )
+            claimed[address] = spec.name
+        agents.append(spec)
+    return agents
+
+
+def _complexity_score(
+    *,
+    need_count: int,
+    depth: int,
+    width: int,
+    knowledge_bytes: int,
+    needs: Iterable[Entry] = (),
+) -> int:
+    """Deterministic complexity score; higher is more complex (pure fn)."""
+    candidate_count = 0
+    workflow_steps = 0
+    for entry in needs:
+        candidate_count += len(entry.need_profile) + len(entry.tools)
+        workflow_steps += len(entry.workflow)
+    score = (
+        need_count * 10
+        + max(depth - 1, 0) * 15
+        + max(width - 1, 0) * 5
+        + workflow_steps * 2
+        + candidate_count
+        + knowledge_bytes // 4096
+    )
+    return score
+
+
+def complexity_budget(
+    *,
+    need_count: int = 0,
+    depth: int = 0,
+    width: int = 0,
+    knowledge_bytes: int = 0,
+    needs: Iterable[Entry] = (),
+) -> dict[str, Any]:
+    """Return the dynamic budget tier for a complexity shape (pure function).
+
+    The tier thresholds (score = needs*10 + (depth-1)*15 + (width-1)*5 +
+    workflow_steps*2 + candidates + knowledge_bytes//4096) are:
+    ``S`` < 40, ``M`` < 120, ``L`` < 300, else ``XL`` (capped).  Returns
+    ``{"tier", "score", "budget"}`` where ``budget`` is a copy of the tier's
+    :data:`BUDGET_TIERS` entry.
+    """
+    score = _complexity_score(
+        need_count=need_count,
+        depth=depth,
+        width=width,
+        knowledge_bytes=knowledge_bytes,
+        needs=needs,
+    )
+    if score < 40:
+        tier = "S"
+    elif score < 120:
+        tier = "M"
+    elif score < 300:
+        tier = "L"
+    else:
+        tier = "XL"
+    return {"tier": tier, "score": score, "budget": dict(BUDGET_TIERS[tier])}
+
+
+def budget_allocation(preconstruct: PreConstruct) -> dict[str, int]:
+    """Split ``preconstruct.budget["U_max_tokens"]`` exactly across its needs.
+
+    Each need's weight is ``10 + 2*len(dependencies) + (known pins ? 2 : 0)``;
+    shares are floored and the remainder goes to the largest-weight needs
+    (ties by address order), so the shares sum exactly to the budget.  With
+    no needs the whole budget is returned under the primary address.
+    """
+    if not isinstance(preconstruct, PreConstruct):
+        raise ValidationError(
+            f"budget_allocation: expected a PreConstruct, got {type(preconstruct).__name__}"
+        )
+    total = int(preconstruct.budget.get("U_max_tokens", 0) or 0)
+    if total < 0:
+        raise ValidationError("budget_allocation: budget.U_max_tokens must be non-negative")
+    nodes = sorted(preconstruct.need_graph, key=address_sort_key)
+    if not nodes:
+        return {preconstruct.core3_primary: total}
+    pinned_refs = {item["ref"] for item in preconstruct.context if item.get("sha256")}
+    # A need "has pins" when any context ref is pinned; per-need pinning needs
+    # mounted entries, which a bare PreConstruct does not carry, so the bonus
+    # applies uniformly when the mounted context is pinned at all.
+    pin_bonus = 2 if pinned_refs else 0
+    weights: dict[str, int] = {}
+    for node in nodes:
+        weights[node] = 10 + 2 * len(preconstruct.need_graph.get(node, [])) + pin_bonus
+    weight_sum = sum(weights.values())
+    shares: dict[str, int] = {}
+    for node in nodes:
+        shares[node] = (total * weights[node]) // weight_sum if weight_sum else 0
+    remainder = total - sum(shares.values())
+    ranked = sorted(nodes, key=lambda n: (-weights[n], address_sort_key(n)))
+    index = 0
+    while remainder > 0 and ranked:
+        shares[ranked[index % len(ranked)]] += 1
+        remainder -= 1
+        index += 1
+    return {node: shares[node] for node in nodes}
+
+
+def handoff_packet(
+    preconstruct: PreConstruct, agent_name: str, *, entries: Iterable[Entry] = ()
+) -> dict[str, Any]:
+    """Return one agent's canonical-serializable handoff packet.
+
+    Shape: ``{agent, role, R, needs, context, acceptance, budget, tier}`` --
+    ``needs`` are the agent's owned addresses in :func:`dependency_order`
+    (whole-graph order filtered to the slice), ``context`` is the pinned
+    knowledge for those needs, ``acceptance`` the gate mapping, and
+    ``budget`` the agent's share (its pinned ``budget_share`` if set, else
+    its :func:`budget_allocation` row).  A PreConstruct built without
+    ``agents=`` yields a single whole-graph packet for any name.
+    """
+    if not isinstance(preconstruct, PreConstruct):
+        raise ValidationError(
+            f"handoff_packet: expected a PreConstruct, got {type(preconstruct).__name__}"
+        )
+    _require_non_empty_text(agent_name, "handoff_packet.agent_name")
+    mounted = {entry.address: entry for entry in _need_entries(entries)}
+    spec = None
+    for candidate in preconstruct.agents:
+        if candidate.name == agent_name:
+            spec = candidate
+            break
+    if spec is None and preconstruct.agents:
+        known = ", ".join(a.name for a in preconstruct.agents)
+        raise ValidationError(
+            f"handoff_packet: unknown agent {agent_name!r}; known agents: {known}"
+        )
+    if spec is not None:
+        owned = [address for address in spec.owns if address in preconstruct.need_graph]
+    else:
+        owned = sorted(preconstruct.need_graph, key=address_sort_key)
+    ordered = [node for node in dependency_order(preconstruct.need_graph) if node in set(owned)]
+    # Context pins for the owned slice: mounted entries' knowledge first,
+    # then any preconstruct context whose ref is mounted under an owned need.
+    context_by_ref: dict[str, dict[str, str]] = {}
+    for address in ordered:
+        entry = mounted.get(address)
+        if entry is not None:
+            for reference in entry.knowledge:
+                data = reference.to_dict()
+                context_by_ref.setdefault(data["ref"], data)
+    if spec is None:
+        # Single-agent path: the full mounted context is the packet context.
+        for item in preconstruct.context:
+            context_by_ref.setdefault(item["ref"], dict(item))
+    else:
+        owned_refs: set[str] = set()
+        for address in ordered:
+            entry = mounted.get(address)
+            if entry is not None:
+                owned_refs.update(ref.ref for ref in entry.knowledge)
+        for item in preconstruct.context:
+            if item["ref"] in owned_refs:
+                context_by_ref.setdefault(item["ref"], dict(item))
+    context_slice = [context_by_ref[ref] for ref in sorted(context_by_ref)]
+    allocation = budget_allocation(preconstruct)
+    if spec is not None and spec.budget_share is not None:
+        budget_value: int = spec.budget_share
+    elif spec is not None:
+        budget_value = sum(allocation.get(address, 0) for address in owned)
+    else:
+        budget_value = int(preconstruct.budget.get("U_max_tokens", 0) or 0)
+    tier = preconstruct.budget_tier or "S"
+    return {
+        "agent": agent_name,
+        "role": spec.role if spec is not None else "",
+        "R": preconstruct.R,
+        "needs": ordered,
+        "context": context_slice,
+        "acceptance": preconstruct.acceptance.to_dict(),
+        "budget": budget_value,
+        "tier": tier,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # PreConstruct
 # --------------------------------------------------------------------------- #
@@ -250,6 +690,10 @@ class PreConstruct:
     owner_key: str = ""
     verified_by: list[str] = field(default_factory=lambda: list(DEFAULT_VERIFIED_BY))
     p0_hash: str = ""
+    # WORK027 additive fields (absent by default -> legacy payload shape).
+    agents: tuple[AgentSpec, ...] = ()
+    handoff: tuple[dict, ...] = ()
+    budget_tier: str = ""
 
     def __post_init__(self) -> None:
         self.R = _require_non_empty_text(self.R, "PreConstruct.R")
@@ -276,6 +720,11 @@ class PreConstruct:
         self.need_graph = {
             address: graph[address] for address in sorted(graph, key=address_sort_key)
         }
+        # WORK027/WORK018 seam: fellow-need edges only; external (tag-shaped)
+        # deps stay introspectable but never constrain ordering or form a
+        # cycle.  Self-deps and fellow-need cycles are rejected.
+        if self.need_graph:
+            dependency_order(self.need_graph)
 
         if isinstance(self.context, (str, bytes)) or not isinstance(
             self.context, (list, tuple)
@@ -334,6 +783,19 @@ class PreConstruct:
                 "PreConstruct.p0_hash: expected 64 lowercase hex characters or an empty string"
             )
 
+        self.agents = tuple(_validate_agents(self.agents if self.agents else None))
+        self.handoff = tuple(_validate_handoff_chain(self.handoff if self.handoff else None))
+        if not isinstance(self.budget_tier, str):
+            raise ValidationError(
+                f"PreConstruct.budget_tier: expected a string, "
+                f"got {type(self.budget_tier).__name__}"
+            )
+        if self.budget_tier and self.budget_tier not in BUDGET_TIERS:
+            raise ValidationError(
+                f"PreConstruct.budget_tier: unknown tier {self.budget_tier!r}; "
+                f"expected one of {', '.join(sorted(BUDGET_TIERS))} or ''"
+            )
+
     def to_dict(self, include_content_hash: bool = True) -> dict[str, Any]:
         """Return the JSON-ready mapping for this PRE_CONSTRUCT.
 
@@ -359,6 +821,25 @@ class PreConstruct:
             "verified_by": list(self.verified_by),
             "p0_hash": self.p0_hash,
         }
+        # WORK027: additive keys only when present, so a legacy (no agents /
+        # no handoff / no auto tier) payload hashes byte-identically.
+        if self.agents:
+            data["agents"] = [spec.to_dict() for spec in self.agents]
+        if self.handoff:
+            data["handoff"] = [
+                {
+                    "from_agent": step["from_agent"],
+                    "to_agent": step["to_agent"],
+                    "checkpoint_ref": step["checkpoint_ref"],
+                    "need_graph": {
+                        address: list(deps)
+                        for address, deps in step["need_graph"].items()
+                    },
+                }
+                for step in self.handoff
+            ]
+        if self.budget_tier:
+            data["budget_tier"] = self.budget_tier
         if include_content_hash:
             data["content_hash"] = self.content_hash
         return data
@@ -385,16 +866,25 @@ def build_preconstruct(
     owner_key: str = "",
     verified_by: Iterable[str] = DEFAULT_VERIFIED_BY,
     budget: dict | None = None,
+    agents: Iterable[Any] | None = None,
+    handoff: Iterable[Any] | None = None,
+    token_budget: str | dict | None = None,
 ) -> PreConstruct:
     """Assemble a PRE_CONSTRUCT from the routed discovery.
 
     The primary address and tags are parsed and normalized, the need graph maps
-    each discovered need address to its own tags, context bundles are collected
-    from the needs' knowledge refs (plus any explicit ``context``) and
+    each discovered need address to its tags (external refs stay leaf edges;
+    fellow-need edges order the graph), context bundles are collected from
+    the needs' knowledge refs (plus any explicit ``context``) and
     de-duplicated by ``ref``, and the budget is merged with
-    :data:`BUDGET_DEFAULTS`.  ``AGENTS.md`` is rendered from the temporary
-    structure with an empty body and then filled, so the returned object is
-    ready to hash and write.
+    :data:`BUDGET_DEFAULTS` unless ``token_budget="auto"`` selects a dynamic
+    tier via :func:`complexity_budget`.  ``agents`` records disjoint need
+    ownership (overlap raises :class:`ValidationError`) and ``handoff`` an
+    optional validated handoff chain; both are additive and absent by
+    default, so a single-agent render/hash is unchanged.  An explicit
+    caller ``budget`` always wins over ``token_budget="auto"``.
+    ``AGENTS.md`` is rendered from the temporary structure with an empty body
+    and then filled, so the returned object is ready to hash and write.
     """
     if not isinstance(result, str) or not result.strip():
         raise ValidationError(
@@ -408,6 +898,10 @@ def build_preconstruct(
         entry.address: sorted(set(entry.tags), key=address_sort_key)
         for entry in entries
     }
+    if need_graph:
+        dependency_order(need_graph)  # fellow-need cycle / self-dep rejection
+    agent_specs = _validate_agents(agents)
+    handoff_chain = _validate_handoff_chain(handoff)
 
     if acceptance is not None and not isinstance(acceptance, Acceptance):
         raise ValidationError(
@@ -449,6 +943,43 @@ def build_preconstruct(
             f"got {type(owner_key).__name__}"
         )
 
+    # WORK027 dynamic budget: explicit caller budget wins; "auto" scales by
+    # complexity; a mapping token_budget is treated as the budget override.
+    budget_tier = ""
+    if token_budget is not None and not isinstance(token_budget, (str, dict)):
+        raise ValidationError(
+            f"build_preconstruct.token_budget: expected 'auto', a mapping, or None, "
+            f"got {type(token_budget).__name__}"
+        )
+    if isinstance(token_budget, str) and token_budget != "auto":
+        raise ValidationError(
+            f"build_preconstruct.token_budget: unknown mode {token_budget!r}; "
+            f"expected 'auto' or None"
+        )
+    auto_budget: dict[str, int] | None = None
+    if token_budget == "auto":
+        depth, width = _graph_metrics(need_graph)
+        knowledge_bytes = len(canonical_bytes(context_bundles))
+        profile = complexity_budget(
+            need_count=len(need_graph),
+            depth=depth,
+            width=width,
+            knowledge_bytes=knowledge_bytes,
+            needs=entries,
+        )
+        auto_budget = dict(profile["budget"])
+        budget_tier = str(profile["tier"])
+    if budget is not None:
+        merged_budget = _merge_budget(budget)
+        # Explicit wins: the auto tier is discarded entirely.
+        budget_tier = ""
+    elif auto_budget is not None:
+        merged_budget = auto_budget
+    elif isinstance(token_budget, dict):
+        merged_budget = _merge_budget(token_budget)
+    else:
+        merged_budget = _merge_budget(budget)
+
     draft = PreConstruct(
         R=result,
         need_graph=need_graph,
@@ -457,12 +988,15 @@ def build_preconstruct(
         acceptance=gate,
         core3_primary=primary,
         core3_tags=normalized_tags,
-        budget=_merge_budget(budget),
+        budget=merged_budget,
         checkpoint=dict(DEFAULT_CHECKPOINT),
         retry_cap=DEFAULT_RETRY_CAP,
         owner_key=owner_key,
         verified_by=_normalize_verified_by(verified_by),
         p0_hash=P0_HASH,
+        agents=tuple(agent_specs),
+        handoff=tuple(handoff_chain),
+        budget_tier=budget_tier,
     )
 
     rendered = render_agents_md(draft, entries)
@@ -587,6 +1121,29 @@ def render_agents_md(
             lines.append(f"- `{address}` requires: {_format_list(dependencies)}")
     else:
         lines.append("- (none discovered - retrieval was thin; use the JIT fallback below)")
+
+    # WORK027: explicit handoff section, only when a chain is present
+    # (legacy single-agent renders stay byte-identical).
+    if preconstruct.handoff:
+        lines.extend(["", "## Multi-agent handoff", ""])
+        for step in preconstruct.handoff:
+            lines.append(
+                f"- `{step['from_agent']}` -> `{step['to_agent']}` "
+                f"(checkpoint: `{step['checkpoint_ref'] or '(none)'}`)"
+            )
+            if step["need_graph"]:
+                for address in sorted(step["need_graph"], key=address_sort_key):
+                    deps = step["need_graph"][address]
+                    lines.append(
+                        f"  - `{address}` requires: {_format_list(deps)}"
+                    )
+    if preconstruct.agents:
+        lines.extend(["", "### Agent ownership", ""])
+        for spec in preconstruct.agents:
+            owns = _format_list(spec.owns)
+            lines.append(
+                f"- `{spec.name}` ({spec.role or 'no role recorded'}) owns: {owns}"
+            )
 
     lines.extend(["", "## Need entries", ""])
     if addresses:

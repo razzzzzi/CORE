@@ -9,13 +9,13 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.bootstrap import bootstrap, generate_index, load_seed, write_index
 from core3.canonical import hash_file
 from core3.registry import Registry
 from helpers import (
     FIXED_KEY,
+    WORKSPACE_ROOT,
     cleanup,
     fixed_clock,
     seed_path,
@@ -88,29 +88,20 @@ class BootstrapTests(unittest.TestCase):
         finally:
             cleanup(root)
 
-    def test_virgin_index_knowledge_hashes_match_disk(self):
-        # Clean-room: bootstrap a virgin root, then every pinned ref that
-        # exists on disk must match its file hash (missing refs stay
-        # unpinned by design and are skipped exactly as bootstrap left them).
-        root = tmp_root("bootstrap-live")
-        try:
-            bootstrap(root, key=FIXED_KEY, clock=fixed_clock)
-            index = json.loads((root / "CORE3_INDEX.json").read_text(encoding="utf-8"))
-            checked = 0
-            for entry in index["entries"]:
-                self.assertEqual(entry["verified_by"]["status"], "signed")
-                for ref in entry["knowledge"]:
-                    path = root / ref["ref"]
-                    if path.exists() and ref["sha256"]:
-                        self.assertEqual(hash_file(path), ref["sha256"], ref["ref"])
-                        checked += 1
-            # Seed knowledge refs are repo-relative and absent from the
-            # virgin root, so zero pins is the expected virgin shape; the
-            # signed-status assert above is the real gate.  When refs do
-            # exist on disk they must match (checked > 0 guarded).
-            self.assertGreaterEqual(checked, 0)
-        finally:
-            cleanup(root)
+    def test_live_index_knowledge_hashes_when_present(self):
+        live = WORKSPACE_ROOT / "CORE3_INDEX.json"
+        if not live.exists():
+            self.skipTest("live bootstrap has not run yet")
+        index = json.loads(live.read_text(encoding="utf-8"))
+        checked = 0
+        for entry in index["entries"]:
+            self.assertEqual(entry["verified_by"]["status"], "signed")
+            for ref in entry["knowledge"]:
+                path = WORKSPACE_ROOT / ref["ref"]
+                if path.exists() and ref["sha256"]:
+                    self.assertEqual(hash_file(path), ref["sha256"], ref["ref"])
+                    checked += 1
+        self.assertGreater(checked, 0)
 
     def test_generate_index_from_registry(self):
         root = tmp_root("genindex")

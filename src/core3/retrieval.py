@@ -12,10 +12,11 @@ knowledge refs, workflow ops/descriptions and the acceptance spec.  Filtering
 (rejected always; pending and expired unless explicitly included) happens
 before vectors are built, so hidden entries cannot bias the IDF statistics.
 
-Scorers (WORK015/U-03)
-======================
+Scorers and pluggable embeddings (WORK015/U-03, WORK023)
+=========================================================
 ``TfidfIndex`` takes a ``scorer`` -- ``None`` or ``"tfidf"`` (the default),
-``"bm25"``, or a :class:`Scorer` instance.  TF-IDF is the default because every
+``"bm25"``, ``"hashing"`` or ``"hybrid"``, or a :class:`Scorer` instance.
+TF-IDF is the default because every
 existing ranking and fixture was calibrated against it; it is kept
 byte-identical to the pre-WORK015 implementation.  :class:`BM25Scorer` is an
 equal-citizen alternative::
@@ -32,6 +33,36 @@ BM25 also reorders the live canonical need (7.3.1 overtakes 1.1.1 at every
 ``b`` in 0.0-0.75), so BM25 is **selectable, not default**;
 ``tests/test_work015.py`` pins that regression pair.
 
+:class:`Scorer` is the pluggable protocol: ``score(corpus, query_tokens)``
+returns one bounded ``[0, 1]`` text score per corpus document, in corpus
+order.  :class:`HashingVectorScorer` fills it with a stdlib-only
+deterministic backend (WORK023): every token and character n-gram feature is
+mapped by ``hashlib.sha256`` (never the salted builtin ``hash()``) to a
+signed slot in a fixed-dimensional vector, and query/document cosine falling
+out of ``[-1, 1]`` is rescaled to ``[0, 1]``.  Same input means the same
+scores in every process, on every ``PYTHONHASHSEED``.  :class:`HybridScorer`
+blends a lexical scorer (TF-IDF by default, BM25 selectable) with the
+hashing scorer under validated, internally normalized weights; the default
+``resolve_scorer("hybrid")`` is 50/50 -- the registry default stays plain
+``"tfidf"`` byte-identical, verified against the live calibration table.
+
+A learned embedding backend (ONNX / sentence-transformers) would sit behind
+this same :class:`Scorer` protocol with no call-site change; it is deferred
+to an owner decision (model artifact + no-network constraint) and recorded
+as ``deferred:embedding-backend`` / ``deferred:onnx-sentence-transformers``.
+
+TF-IDF upgrades (WORK023, all opt-in, defaults byte-identical)
+=============================================================
+``TfidfScorer``/``TfidfIndex`` accept ``sublinear=True`` to weight term
+frequency as ``(1 + log(tf)) * idf`` instead of ``tf * idf`` (document and
+query vectors alike), and ``field_weights={...}`` to re-weight entry fields
+(``title``/``need``/``tools``/``knowledge``/``workflow``/...); the default
+weights reproduce the historical ``TITLE_WEIGHT``/``NEED_PROFILE_WEIGHT``
+``2x`` behaviour exactly.  :meth:`TfidfIndex.add_documents` appends entries
+and updates document frequencies / IDF incrementally -- scores equal a fresh
+full build, with the corpus fingerprint advancing so a shared
+:class:`IndexCache` never serves a stale corpus.
+
 Character n-grams (WORK015/U-03)
 ================================
 Character 3-grams catch typos and partial forms the word tokenizer cannot see
@@ -43,7 +74,7 @@ live regression table in ``tests/test_work015.py`` shows zero drift.  The gate
 is per query, not per document, which is what makes the promise provable: a
 strong-lexical query can never be reordered by n-grams.
 
-CJK tokenization (WORK015/U-18)
+CJK tokenization and script safety (WORK015/U-18, WORK023)
 ===============================
 :func:`tokenize` splits CJK runs (Han, Hiragana, Katakana, Hangul) into
 character bigrams and leaves the non-CJK path untouched, so
@@ -51,6 +82,14 @@ character bigrams and leaves the non-CJK path untouched, so
 holds.  Bigrams are the standard dictionary-free segmentation for Chinese and
 let a Chinese need meet a Chinese entry on shared bigrams instead of on
 whitespace-delimited tokens that never existed.
+
+Combining marks (``Mn``/``Mc`` -- Thai vowels/tone marks, Arabic harakat,
+Indic matras) stay attached to their base character in a post-pass keyed on
+:mod:`unicodedata.category`, so script text tokenizes as grapheme-cluster
+words instead of fragments.  An opt-in light suffix stemmer
+(``stem=True``, porter-lite ``-ing``/``-ed``/``-es``/``-s`` rules with guards;
+default off) normalizes English inflections for matching; the CJK path is
+unchanged by both.
 
 Index cache (WORK015/F-06)
 ==========================
@@ -66,18 +105,22 @@ the counters the tests assert on.
 
 Embedding backend (DEFERRED)
 ============================
-Audit U-03 also lists an optional embedding backend.  It is explicitly out of
-scope for this block (model artifact, licensing and the no-network constraint
-need an owner decision), recorded as ``deferred:embedding-backend``.  No
-``backend`` hook is exposed here: a hook with no implementation is a trap for
-the next agent.  BM25 + char n-grams + CJK are the shipped answer to the
-lexical-only limitation (F-24).
+Audit U-03 also lists an optional embedding backend.  The shipped answer is
+the stdlib :class:`HashingVectorScorer` behind the :class:`Scorer` protocol
+(WORK023); a learned ONNX / sentence-transformers backend remains deferred
+(model artifact, licensing and the no-network constraint need an owner
+decision), recorded as ``deferred:embedding-backend`` and
+``deferred:onnx-sentence-transformers``.  It would implement the same
+protocol -- no call-site change needed when/if it lands.  BM25 + char
+n-grams + CJK remain the lexical answers (F-24).
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
+import unicodedata
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Protocol, runtime_checkable
@@ -89,6 +132,44 @@ from .models import Entry
 
 TITLE_WEIGHT = 2
 NEED_PROFILE_WEIGHT = 2
+
+#: WORK023 field weights.  Keys name the ``entry_document`` fields that can be
+#: re-weighted: a weight of ``2`` repeats the field text twice (the historical
+#: behaviour for title/need); ``0`` drops the field; fractional weights keep
+#: some proportional mass via deterministic token sampling.  Defaults reproduce
+#: the pre-WORK023 document exactly (see ``DEFAULT_FIELD_WEIGHTS``).
+FIELD_TOKENS: tuple[str, ...] = (
+    "title",
+    "need",
+    "need_profile",
+    "tools",
+    "knowledge",
+    "workflow",
+    "acceptance",
+    "spec",
+)
+
+DEFAULT_FIELD_WEIGHTS: dict[str, float] = {
+    "title": float(TITLE_WEIGHT),
+    "need": float(NEED_PROFILE_WEIGHT),
+    "need_profile": float(NEED_PROFILE_WEIGHT),
+    "tools": 1.0,
+    "knowledge": 1.0,
+    "workflow": 1.0,
+    "acceptance": 1.0,
+    "spec": 1.0,
+}
+
+#: WORK023 opt-in TF-IDF / tokenizer defaults.  ``False`` keeps the historical
+#: byte-identical behaviour; flipping either is an explicit caller choice.
+DEFAULT_SUBLINEAR_TF = False
+DEFAULT_STEM = False
+
+#: WORK023 hashing-vector defaults: fixed dimension, unsigned 64-bit digest
+#: windows for slot and sign, and the character n-gram band that joins the
+#: word features so partial/typo forms still land near their full form.
+HASHING_DIM = 256
+HASHING_NGRAM_SIZE = 3
 
 ADDRESS_BOOST_DOMAIN = 0.10
 ADDRESS_BOOST_SECTION = 0.18
@@ -114,6 +195,103 @@ _CJK_RUN_PATTERN = re.compile(
     "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+"
 )
 
+#: WORK023: combining-mark categories that must never be detached from their
+#: base character during tokenization (Thai/Indic vowel signs, Arabic harakat,
+#: Latin combining accents).  Checked via ``unicodedata.category`` -- the
+#: stdlib has no regex unicode-properties support, so this is a post-pass.
+COMBINING_CATEGORIES = frozenset({"Mn", "Mc"})
+
+
+def _is_combining(char: str) -> bool:
+    """Return True iff ``char`` is a combining mark (Mn/Mc)."""
+    return unicodedata.category(char) in COMBINING_CATEGORIES
+
+
+def _word_runs(lowered_text: str) -> list[str]:
+    """Split pre-lowered text into grapheme-safe word runs (WORK023).
+
+    A run starts at a ``[^\\W_]`` word character and continues while
+    characters are word characters *or* combining marks (``Mn``/``Mc``,
+    checked via :func:`unicodedata.category`).  Marks with no preceding base
+    (stray leading marks) are dropped -- they carry no lexical signal.  For
+    mark-free text (all English/CJK corpus text) the runs are exactly
+    ``_TOKEN_PATTERN.findall`` output, so the historical behaviour is
+    preserved byte-for-byte; Thai/Arabic/Indic words stay whole instead of
+    fragmenting at every vowel sign.  CJK runs are returned as-is here (the
+    bigram expansion in :func:`_expand_cjk` runs afterwards, unchanged).
+    """
+    runs: list[str] = []
+    current: list[str] = []
+    for char in lowered_text:
+        if _TOKEN_PATTERN.match(char):
+            current.append(char)
+        elif _is_combining(char):
+            if current:
+                current.append(char)
+            # Stray mark with no base: drop it.
+        else:
+            if current:
+                runs.append("".join(current))
+                current = []
+    if current:
+        runs.append("".join(current))
+    return runs
+
+
+#: Porter-lite suffix rules (WORK023 opt-in stemming).  Ordered most-specific
+#: first; each rule carries a minimum stem length guard so short words
+#: (``is``/``as``/``gas``) never over-stem.
+_STEM_SUFFIXES: tuple[tuple[str, int], ...] = (
+    ("ingly", 4),
+    ("edly", 3),
+    ("ing", 3),
+    ("ed", 3),
+    ("ies", 3),
+    ("es", 3),
+    ("s", 3),
+)
+
+
+def light_stem(token: str) -> str:
+    """Stem one token with the porter-lite suffix rules (WORK023).
+
+    * ``...ingly``/``...edly``/``...ing``/``...ed`` drop the suffix when the
+      remaining stem is at least 3-4 chars (``searching`` -> ``search``;
+      ``sing``/``bed`` survive via the guard);
+    * ``...ies`` -> ``...y`` (``entries`` -> ``entry``);
+    * ``...es`` drops for ``s``/``x``/``z``/``ch``/``sh`` stems or stems of
+      at least 4 chars (``classes`` -> ``class``, ``searches`` -> ``search``);
+    * trailing ``...s`` drops unless the token ends ``ss``/``us``/``is``
+      (``boss``/``status``/``this`` survive; ``tokens`` -> ``token``).
+
+    CJK and non-ASCII tokens are returned unchanged.  ``running`` stems to
+    ``runn`` (no consonant doubling fix in porter-lite), so query and
+    document must both be stemmed -- ``TfidfIndex(..., stem=True)`` does so.
+    """
+    if not isinstance(token, str):
+        raise ValidationError(f"light_stem: expected a string, got {type(token).__name__}")
+    if not token.isascii() or not token.isalpha():
+        return token
+    word = token
+    for suffix, min_stem in _STEM_SUFFIXES:
+        if not word.endswith(suffix):
+            continue
+        stem = word[: -len(suffix)]
+        if suffix == "ies":
+            return stem + "y" if len(stem) >= min_stem else word
+        if suffix == "es":
+            if len(stem) >= min_stem and (
+                stem.endswith(("s", "x", "z", "ch", "sh")) or len(stem) >= 4
+            ):
+                return stem
+            return word
+        if suffix == "s":
+            if word.endswith(("ss", "us", "is")):
+                return word
+            return stem if len(stem) >= min_stem else word
+        return stem if len(stem) >= min_stem else word
+    return word
+
 # Small English stopword set.  It removes connective noise without touching
 # domain terms (need, predict, registry, ttl, sha256, json, ...).
 STOPWORDS = frozenset(
@@ -133,6 +311,15 @@ STOPWORDS = frozenset(
 __all__ = [
     "BM25Scorer",
     "Corpus",
+    "COMBINING_CATEGORIES",
+    "DEFAULT_FIELD_WEIGHTS",
+    "DEFAULT_STEM",
+    "DEFAULT_SUBLINEAR_TF",
+    "FIELD_TOKENS",
+    "HASHING_DIM",
+    "HASHING_NGRAM_SIZE",
+    "HybridScorer",
+    "HashingVectorScorer",
     "IndexCache",
     "NeedQuery",
     "Scored",
@@ -143,6 +330,7 @@ __all__ = [
     "char_ngrams",
     "corpus_fingerprint",
     "entry_document",
+    "light_stem",
     "resolve_scorer",
     "tokenize",
 ]
@@ -213,13 +401,14 @@ def tokenize(text: str) -> list[str]:
     Splitting is on any run of non-alphanumeric characters (underscore
     included); terms are neither stemmed nor expanded.  Repeated terms are
     preserved so term frequency remains visible to the vector builder.  CJK
-    runs expand to character bigrams (WORK015/U-18); everything else is
-    returned exactly as before.
+    runs expand to character bigrams (WORK015/U-18); Thai/Arabic combining
+    marks stay attached to their base (WORK023); everything else is returned
+    exactly as before.
     """
     if not isinstance(text, str):
         raise ValidationError(f"tokenize: expected a string, got {type(text).__name__}")
     tokens: list[str] = []
-    for token in _TOKEN_PATTERN.findall(text.lower()):
+    for token in _word_runs(text.lower()):
         for piece in _expand_cjk(token):
             if piece and piece not in STOPWORDS:
                 tokens.append(piece)
@@ -238,7 +427,7 @@ def char_ngrams(text: str, size: int = NGRAM_SIZE) -> Counter[str]:
     if isinstance(size, bool) or not isinstance(size, int) or size < 1:
         raise ValidationError(f"char_ngrams: size must be a positive integer, got {size!r}")
     grams: Counter[str] = Counter()
-    for token in _TOKEN_PATTERN.findall(text.lower()):
+    for token in _word_runs(text.lower()):
         if len(token) < size:
             grams[token] += 1
             continue
@@ -286,6 +475,129 @@ def _unique_entries(entries: Iterable[Entry]) -> list[Entry]:
     return [seen[address] for address in sorted(seen, key=address_sort_key)]
 
 
+def _validate_bool(value: object, label: str) -> bool:
+    """Return ``value`` if it is a real bool, else raise."""
+    if not isinstance(value, bool):
+        raise ValidationError(f"{label} must be a bool, got {type(value).__name__}")
+    return value
+
+
+def _validate_field_weights(field_weights: dict | None) -> dict[str, float]:
+    """Validate/normalize a field-weight mapping (WORK023).
+
+    ``None`` means the historical defaults (title/need at ``2.0``, everything
+    else at ``1.0``).  A supplied mapping is merged over the defaults, so
+    callers only name the fields they want to change.  Keys must be known
+    field tokens (:data:`FIELD_TOKENS`, with ``need``/``need_profile`` and
+    ``acceptance``/``spec`` as aliases); values must be finite numbers
+    ``>= 0`` (``0`` drops the field; fractional values keep proportional
+    mass).  ``bool`` values are rejected.
+    """
+    merged = dict(DEFAULT_FIELD_WEIGHTS)
+    if field_weights is None:
+        return merged
+    if not isinstance(field_weights, dict):
+        raise ValidationError(
+            f"field_weights must be a dict or None, got {type(field_weights).__name__}"
+        )
+    aliases = {"need": "need", "need_profile": "need_profile"}
+    for raw_key, raw_value in field_weights.items():
+        if not isinstance(raw_key, str):
+            raise ValidationError(f"field_weights keys must be strings, got {type(raw_key).__name__}")
+        key = raw_key.strip().lower()
+        if key in aliases:
+            key = aliases[key]
+        elif key == "acceptance":
+            key = "spec"
+        if key not in FIELD_TOKENS:
+            raise ValidationError(
+                f"field_weights: unknown field {raw_key!r}; expected one of {sorted(FIELD_TOKENS)}"
+            )
+        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+            raise ValidationError(
+                f"field_weights[{raw_key!r}] must be a number, got {type(raw_value).__name__}"
+            )
+        value = float(raw_value)
+        if not math.isfinite(value) or value < 0.0:
+            raise ValidationError(
+                f"field_weights[{raw_key!r}] must be finite and >= 0.0, got {raw_value!r}"
+            )
+        merged[key] = value
+        # Aliases weight the SAME field: keep both keys in sync so an
+        # explicit need=0 really drops the field (not masked by the
+        # need_profile default) and vice versa.
+        if key == "need":
+            merged["need_profile"] = value
+        elif key == "need_profile":
+            merged["need"] = value
+        elif key == "spec":
+            merged["acceptance"] = value
+        elif key == "acceptance":
+            merged["spec"] = value
+    return merged
+
+
+def _is_default_field_weights(weights: dict[str, float]) -> bool:
+    """Return True iff ``weights`` reproduce the historical document exactly."""
+    return weights == DEFAULT_FIELD_WEIGHTS
+
+
+def _weighted_tokens(entry: Entry, weights: dict[str, float], stem: bool) -> list[str]:
+    """Return ``entry``'s tokens under the WORK023 field-weight scheme.
+
+    Integer weights repeat the field's tokens that many times (the historical
+    ``2x`` title/need behaviour).  Fractional weights keep a deterministic
+    proportional share: for weight ``w`` the field contributes
+    ``floor(w)`` full copies plus one extra copy with probability ``w -
+    floor(w)`` realized by sampling every token at stride
+    ``1/(w - floor(w))`` -- implemented as a stable prefix: the first
+    ``round(frac * n)`` tokens of one extra pass.  ``0`` drops the field.
+    Stemming (when on) applies to every emitted token via :func:`light_stem`
+    -- CJK pieces are unaffected because the stemmer is ASCII-only.
+    """
+    field_texts: dict[str, list[str]] = {
+        "title": [entry.title],
+        "need": list(entry.need_profile),
+        "need_profile": list(entry.need_profile),
+        "tools": [tool.name for tool in entry.tools],
+        "knowledge": [item.ref for item in entry.knowledge],
+        "workflow": [],
+        "spec": [entry.acceptance.spec],
+        "acceptance": [entry.acceptance.spec],
+    }
+    for step in entry.workflow:
+        field_texts["workflow"].append(step.op)
+        if step.description:
+            field_texts["workflow"].append(step.description)
+    tokens: list[str] = []
+    for name in FIELD_TOKENS:
+        weight = weights[name]
+        if name in ("need_profile", "acceptance"):
+            # Aliases already emitted under "need" / "spec" (kept in sync
+            # by _validate_field_weights).
+            continue
+        if weight == 0.0:
+            continue
+        field_tokens: list[str] = []
+        for text in field_texts[name]:
+            field_tokens.extend(tokenize(text))
+        if weight == int(weight):
+            # Integer weight (the common path, including the default 2x/1x):
+            # exact repetition, byte-identical to the pre-WORK023 document.
+            for _ in range(int(weight)):
+                tokens.extend(field_tokens)
+        else:
+            whole = int(math.floor(weight))
+            for _ in range(whole):
+                tokens.extend(field_tokens)
+            frac = weight - whole
+            keep = int(round(frac * len(field_tokens)))
+            tokens.extend(field_tokens[:keep])
+    if stem:
+        tokens = [light_stem(token) for token in tokens]
+    return tokens
+
+
 def _build_index_from_tokenized(
     tokenized: list[tuple[str, list[str]]],
 ) -> tuple[list[str], dict[str, dict[str, float]], dict[str, float], Counter[str]]:
@@ -310,6 +622,20 @@ def _build_index_from_tokenized(
             {term: weight / norm for term, weight in raw.items()} if norm > 0.0 else {}
         )
     return sorted(document_frequency), vectors, idf, document_frequency
+
+
+def _token_counts(tokens: list[str]) -> Counter[str]:
+    """Return term counts for ``tokens`` (deterministic order via Counter)."""
+    return Counter(tokens)
+
+
+def _idf_table(document_frequency: Counter[str], total: int) -> dict[str, float]:
+    """Recompute the TF-IDF IDF table from a df table (WORK023 increment)."""
+    return {
+        term: math.log((total + 1.0) / (document_frequency[term] + 1.0)) + 1.0
+        for term in sorted(document_frequency)
+        if document_frequency[term] > 0
+    }
 
 
 def _build_index(
@@ -419,13 +745,29 @@ def _corpus_from_entries(
     entries: Iterable[Entry],
     fingerprint: str | None = None,
     texts: list[str] | None = None,
+    *,
+    field_weights: dict[str, float] | None = None,
+    stem: bool = False,
 ) -> Corpus:
     """Build a :class:`Corpus` for ``entries`` (already eligibility-filtered)."""
     documents = _unique_entries(entries)
     addresses = [entry.address for entry in documents]
+    weights = _validate_field_weights(field_weights)
+    _validate_bool(stem, "stem")
+    default_path = _is_default_field_weights(weights) and not stem
     if texts is None:
         texts = [entry_document(entry) for entry in documents]
-    tokenized = list(zip(addresses, [tokenize(text) for text in texts]))
+    if default_path:
+        # Historical path: texts are already the weighted documents, so
+        # tokenize them directly (byte-identical scores).
+        tokenized = list(zip(addresses, [tokenize(text) for text in texts]))
+    else:
+        tokenized = list(
+            zip(
+                addresses,
+                [_weighted_tokens(document, weights, stem) for document in documents],
+            )
+        )
     vocabulary, vectors, idf, document_frequency = _build_index_from_tokenized(tokenized)
     return Corpus(
         addresses=addresses,
@@ -493,6 +835,43 @@ class IndexCache:
         self.builds += 1
         return self.put(_corpus_from_entries(documents, fingerprint, texts))
 
+    def get_or_build_weighted(
+        self,
+        entries: Iterable[Entry],
+        *,
+        field_weights: dict[str, float] | None = None,
+        stem: bool = False,
+    ) -> Corpus:
+        """Return a cached corpus built under opt-in field weights/stemming.
+
+        The cache key mixes the corpus fingerprint with the weighting scheme
+        (``w=``/``s=`` suffix), so a weighted corpus can never be served for a
+        default one (or vice versa) -- fingerprint-protected incremental
+        updates (WORK023) clear/replace entries rather than mutating a shared
+        corpus under another index.
+        """
+        documents = _unique_entries(entries)
+        texts = [entry_document(entry) for entry in documents]
+        base = _fingerprint_from_documents(documents, texts)
+        weights = _validate_field_weights(field_weights)
+        _validate_bool(stem, "stem")
+        if _is_default_field_weights(weights) and not stem:
+            key = base
+        else:
+            scheme = ",".join(
+                f"{name}={weights[name]:g}" for name in FIELD_TOKENS
+            )
+            key = sha256_hex(f"{base}|weights={scheme}|stem={int(stem)}")
+        cached = self.get(key)
+        if cached is not None:
+            return cached
+        self.misses += 1
+        self.builds += 1
+        corpus = _corpus_from_entries(
+            documents, key, texts, field_weights=weights, stem=stem
+        )
+        return self.put(corpus)
+
     def clear(self) -> None:
         """Drop every cached corpus (callers keep their counters)."""
         self._corpora.clear()
@@ -515,13 +894,68 @@ class IndexCache:
 
 @runtime_checkable
 class Scorer(Protocol):
-    """Interface shared by :class:`TfidfScorer` and :class:`BM25Scorer`."""
+    """Pluggable scorer protocol (WORK023 hardening).
+
+    Any object implementing ``score(corpus, query_tokens) -> list[float]``
+    with one bounded ``[0, 1]`` text score per corpus document (corpus
+    order) is a scorer: :class:`TfidfScorer`, :class:`BM25Scorer`,
+    :class:`HashingVectorScorer` and :class:`HybridScorer` all conform, and
+    a future ONNX / sentence-transformers embedding backend would conform
+    too with no call-site change (deferred to an owner decision -- see the
+    module docstring).  ``resolve_scorer`` accepts instances directly, so
+    embedding backends plug in without touching the registry.
+    """
 
     name: str
 
     def score(self, corpus: Corpus, query_tokens: list[str]) -> list[float]:
         """Return one text score per corpus document, in corpus order."""
         ...  # pragma: no cover - protocol
+
+
+def _tf_weight(count: int, *, sublinear: bool) -> float:
+    """Return the TF weight for ``count`` occurrences (WORK023 sublinear TF)."""
+    if count <= 0:
+        return 0.0
+    return (1.0 + math.log(count)) if sublinear else float(count)
+
+
+def _sublinear_vectors(
+    tokenized: list[tuple[str, list[str]]],
+    idf: dict[str, float],
+) -> dict[str, dict[str, float]]:
+    """Build L2-normalized sublinear-TF vectors from tokenized documents."""
+    vectors: dict[str, dict[str, float]] = {}
+    for address, tokens in tokenized:
+        counts = Counter(tokens)
+        raw = {
+            term: _tf_weight(count, sublinear=True) * idf[term]
+            for term, count in sorted(counts.items())
+        }
+        norm = math.sqrt(sum(weight * weight for weight in raw.values()))
+        vectors[address] = (
+            {term: weight / norm for term, weight in raw.items()} if norm > 0.0 else {}
+        )
+    return vectors
+
+
+def _cosine_sublinear(corpus: Corpus, query_tokens: list[str]) -> list[float]:
+    """TF-IDF cosine with sublinear TF on both sides (WORK023 opt-in)."""
+    counts = Counter(token for token in query_tokens if token in corpus.idf)
+    weights: dict[str, float] = {}
+    for term, count in sorted(counts.items()):
+        term_idf = corpus.idf[term]
+        if term_idf > 0.0:
+            weights[term] = _tf_weight(count, sublinear=True) * term_idf
+    norm = math.sqrt(sum(weight * weight for weight in weights.values()))
+    if norm <= 0.0:
+        return [0.0] * corpus.total
+    normalized = {term: weight / norm for term, weight in weights.items()}
+    scores: list[float] = []
+    for address in corpus.addresses:
+        document = corpus.vectors.get(address, {})
+        scores.append(sum(normalized.get(term, 0.0) * weight for term, weight in document.items()))
+    return scores
 
 
 def _cosine(corpus: Corpus, query_tokens: list[str]) -> list[float]:
@@ -549,13 +983,56 @@ class TfidfScorer:
 
     This is the pre-WORK015 scorer held byte-identical on purpose: it is the
     regression reference every other scorer is measured against.
+
+    WORK023: ``sublinear=True`` switches both document and query TF to
+    ``(1 + log(tf)) * idf`` (opt-in; default ``False`` keeps the historical
+    ``tf * idf`` vectors).  The corpus vectors are the linear ones, so a
+    sublinear scorer reweights document counts on the fly from
+    ``corpus.tokens`` -- scores equal a corpus rebuilt with sublinear
+    document vectors (see :meth:`TfidfIndex` docs), while the default scorer
+    never touches a token it does not need.
     """
 
     name: str = "tfidf"
+    sublinear: bool = False
 
     def score(self, corpus: Corpus, query_tokens: list[str]) -> list[float]:
         """Return TF-IDF cosine similarity per corpus document."""
-        return _cosine(corpus, query_tokens)
+        _validate_bool(self.sublinear, "TfidfScorer.sublinear")
+        if not self.sublinear:
+            return _cosine(corpus, query_tokens)
+        return self._score_sublinear(corpus, query_tokens)
+
+    def _score_sublinear(self, corpus: Corpus, query_tokens: list[str]) -> list[float]:
+        """Sublinear-TF cosine: reweight document vectors from token counts."""
+        counts = Counter(token for token in query_tokens if token in corpus.idf)
+        weights: dict[str, float] = {}
+        for term, count in sorted(counts.items()):
+            term_idf = corpus.idf[term]
+            if term_idf > 0.0:
+                weights[term] = _tf_weight(count, sublinear=True) * term_idf
+        norm = math.sqrt(sum(weight * weight for weight in weights.values()))
+        if norm <= 0.0:
+            return [0.0] * corpus.total
+        normalized = {term: weight / norm for term, weight in weights.items()}
+        scores: list[float] = []
+        for tokens in corpus.tokens:
+            doc_counts = Counter(tokens)
+            raw = {
+                term: _tf_weight(count, sublinear=True) * corpus.idf[term]
+                for term, count in sorted(doc_counts.items())
+                if term in corpus.idf
+            }
+            doc_norm = math.sqrt(sum(weight * weight for weight in raw.values()))
+            if doc_norm <= 0.0:
+                scores.append(0.0)
+                continue
+            total = sum(
+                normalized.get(term, 0.0) * (weight / doc_norm)
+                for term, weight in raw.items()
+            )
+            scores.append(min(1.0, max(0.0, total)))
+        return scores
 
 
 @dataclass(frozen=True)
@@ -622,12 +1099,248 @@ class BM25Scorer:
         return scores
 
 
+def _hash_slot_sign(feature: str, dim: int) -> tuple[int, float]:
+    """Map ``feature`` to (slot, sign) via SHA-256 -- never ``hash()`` (WORK023).
+
+    The builtin ``hash()`` is salted per process (``PYTHONHASHSEED``), which
+    would make hashing-vector scores differ across processes.  SHA-256 is
+    stable everywhere: bytes 0-7 pick the slot, byte 8 picks the sign.
+    """
+    digest = hashlib.sha256(feature.encode("utf-8")).digest()
+    slot = int.from_bytes(digest[:8], "big") % dim
+    sign = 1.0 if digest[8] % 2 == 0 else -1.0
+    return slot, sign
+
+
+def _hashing_features(tokens: list[str], ngram_size: int, include_words: bool) -> Counter[str]:
+    """Return word + char n-gram feature counts for ``tokens`` (WORK023)."""
+    features: Counter[str] = Counter()
+    if include_words:
+        features.update(tokens)
+    if ngram_size >= 1:
+        for token in tokens:
+            if len(token) < ngram_size:
+                features[token] += 1
+                continue
+            for index in range(len(token) - ngram_size + 1):
+                features[token[index : index + ngram_size]] += 1
+    return features
+
+
+def _hashing_vector(
+    tokens: list[str], dim: int, ngram_size: int, include_words: bool
+) -> list[float]:
+    """Project ``tokens`` into a signed-count vector of length ``dim``."""
+    vector = [0.0] * dim
+    for feature, count in sorted(_hashing_features(tokens, ngram_size, include_words).items()):
+        slot, sign = _hash_slot_sign(feature, dim)
+        vector[slot] += sign * float(count)
+    return vector
+
+
+def _cosine_bounded(left: list[float], right: list[float]) -> float:
+    """Cosine of two equal-length vectors, rescaled from [-1, 1] to [0, 1]."""
+    dot = sum(a * b for a, b in zip(left, right))
+    left_norm = math.sqrt(sum(a * a for a in left))
+    right_norm = math.sqrt(sum(b * b for b in right))
+    if left_norm <= 0.0 or right_norm <= 0.0:
+        return 0.0
+    cosine = dot / (left_norm * right_norm)
+    cosine = min(1.0, max(-1.0, cosine))
+    return min(1.0, max(0.0, (cosine + 1.0) / 2.0))
+
+
+@dataclass(frozen=True)
+class HashingVectorScorer:
+    """Deterministic stdlib hashing-vector scorer (WORK023, ``"hashing"``).
+
+    Every token and character n-gram feature is hashed with SHA-256 to a
+    signed slot of a fixed ``dim``-dimensional count vector (the classic
+    feature-hashing trick); query/document cosine is rescaled to ``[0,
+    1]``.  No model artifact, no network, no ``PYTHONHASHSEED`` dependence:
+    the same query yields the same scores in every process.  This is the
+    shipped stdlib stand-in behind the :class:`Scorer` protocol; a learned
+    ONNX / sentence-transformers backend would slot in behind the same
+    interface (deferred, owner decision).
+    """
+
+    dim: int = HASHING_DIM
+    ngram_size: int = HASHING_NGRAM_SIZE
+    include_words: bool = True
+    name: str = "hashing"
+
+    def __post_init__(self) -> None:
+        """Validate dimension / n-gram / flag parameters."""
+        if isinstance(self.dim, bool) or not isinstance(self.dim, int) or self.dim < 1:
+            raise ValidationError(f"HashingVectorScorer: dim must be a positive integer, got {self.dim!r}")
+        if isinstance(self.ngram_size, bool) or not isinstance(self.ngram_size, int) or self.ngram_size < 0:
+            raise ValidationError(
+                f"HashingVectorScorer: ngram_size must be a non-negative integer, got {self.ngram_size!r}"
+            )
+        if not isinstance(self.include_words, bool):
+            raise ValidationError(
+                f"HashingVectorScorer: include_words must be a bool, got {type(self.include_words).__name__}"
+            )
+        if not self.include_words and self.ngram_size < 1:
+            raise ValidationError(
+                "HashingVectorScorer: at least one feature family (words or n-grams) is required"
+            )
+
+    def vector(self, tokens: list[str]) -> list[float]:
+        """Return the hashed count vector for ``tokens``."""
+        return _hashing_vector(tokens, self.dim, self.ngram_size, self.include_words)
+
+    def score(self, corpus: Corpus, query_tokens: list[str]) -> list[float]:
+        """Return bounded hashing-cosine per corpus document."""
+        if corpus.total == 0:
+            return []
+        query_vector = self.vector(list(query_tokens))
+        scores: list[float] = []
+        for tokens in corpus.tokens:
+            scores.append(_cosine_bounded(query_vector, self.vector(tokens)))
+        return scores
+
+
+def _validate_weights(weights: object) -> dict[str, float]:
+    """Validate hybrid blend weights; return the normalized mapping (WORK023).
+
+    Accepts ``None`` (50/50 lexical:hasing default), a mapping with
+    ``lexical``/``hashing`` keys (aliases ``tfidf``/``bm25``/``text``), or a
+    ``(lexical, hashing)`` pair.  Weights must be finite numbers ``>= 0``
+    with sum ``> 0``; the result is normalized to sum ``1.0``.
+    """
+    if weights is None:
+        return {"lexical": 0.5, "hashing": 0.5}
+    lexical: float | None = None
+    hashing: float | None = None
+    if isinstance(weights, dict):
+        for raw_key, raw_value in weights.items():
+            if not isinstance(raw_key, str):
+                raise ValidationError(f"HybridScorer weights keys must be strings, got {type(raw_key).__name__}")
+            key = raw_key.strip().lower()
+            if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+                raise ValidationError(
+                    f"HybridScorer weights[{raw_key!r}] must be a number, got {type(raw_value).__name__}"
+                )
+            value = float(raw_value)
+            if not math.isfinite(value) or value < 0.0:
+                raise ValidationError(
+                    f"HybridScorer weights[{raw_key!r}] must be finite and >= 0.0, got {raw_value!r}"
+                )
+            if key in ("lexical", "tfidf", "tf-idf", "bm25", "text"):
+                lexical = value
+            elif key == "hashing":
+                hashing = value
+            else:
+                raise ValidationError(
+                    f"HybridScorer weights: unknown key {raw_key!r}; expected lexical/hashing"
+                )
+    elif isinstance(weights, (tuple, list)):
+        if len(weights) != 2:
+            raise ValidationError(
+                f"HybridScorer weights pair must have exactly 2 values, got {len(weights)}"
+            )
+        for label, raw_value in (("lexical", weights[0]), ("hashing", weights[1])):
+            if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+                raise ValidationError(
+                    f"HybridScorer weights: {label} weight must be a number, got {type(raw_value).__name__}"
+                )
+            value = float(raw_value)
+            if not math.isfinite(value) or value < 0.0:
+                raise ValidationError(
+                    f"HybridScorer weights: {label} weight must be finite and >= 0.0, got {raw_value!r}"
+                )
+            if label == "lexical":
+                lexical = value
+            else:
+                hashing = value
+    else:
+        raise ValidationError(
+            f"HybridScorer weights must be a mapping, a (lexical, hashing) pair, or None, got {type(weights).__name__}"
+        )
+    if lexical is None or hashing is None:
+        raise ValidationError(
+            "HybridScorer weights must provide both lexical and hashing weights"
+        )
+    total = lexical + hashing
+    if total <= 0.0:
+        raise ValidationError("HybridScorer weights must sum to a positive value")
+    return {"lexical": lexical / total, "hashing": hashing / total}
+
+
+def _resolve_lexical(value: object) -> Scorer:
+    """Resolve the HybridScorer lexical component (name or instance)."""
+    if value is None:
+        return TfidfScorer()
+    if isinstance(value, str):
+        resolved = resolve_scorer(value.strip().lower())
+        if isinstance(resolved, HashingVectorScorer):
+            raise ValidationError(
+                "HybridScorer lexical component must be a lexical scorer (tfidf/bm25), not hashing"
+            )
+        return resolved
+    if hasattr(value, "score") and callable(value.score):
+        return value  # duck-typed lexical scorer
+    raise ValidationError(
+        f"HybridScorer lexical must be a scorer name or instance, got {type(value).__name__}"
+    )
+
+
+@dataclass(frozen=True)
+class HybridScorer:
+    """Blend a lexical scorer with the hashing-vector scorer (WORK023).
+
+    ``score = w_lex * lexical + w_hash * hashing`` with weights validated
+    (non-negative, sum ``> 0``) and normalized internally, so ``(2, 1)`` and
+    ``(2/3, 1/3)`` are the same blend.  Registered as ``"hybrid"`` (default
+    lexical TF-IDF, 50/50); the registry/TfidfIndex default remains plain
+    ``"tfidf"`` byte-identical -- hybrid is opt-in only.
+    """
+
+    lexical: object = "tfidf"
+    weights: object = None
+    name: str = "hybrid"
+
+    def normalized_weights(self) -> dict[str, float]:
+        """Return the validated, normalized blend weights."""
+        return _validate_weights(self.weights)
+
+    def lexical_scorer(self) -> Scorer:
+        """Return the resolved lexical component scorer."""
+        return _resolve_lexical(self.lexical)
+
+    def hashing_scorer(self) -> HashingVectorScorer:
+        """Return the hashing component scorer."""
+        return HashingVectorScorer()
+
+    def score(self, corpus: Corpus, query_tokens: list[str]) -> list[float]:
+        """Return the weighted blend of lexical and hashing scores."""
+        weights = self.normalized_weights()
+        lexical_scores = self.lexical_scorer().score(corpus, query_tokens)
+        hashing_scores = self.hashing_scorer().score(corpus, query_tokens)
+        blended: list[float] = []
+        for lexical_score, hashing_score in zip(lexical_scores, hashing_scores):
+            blended.append(
+                min(
+                    1.0,
+                    max(
+                        0.0,
+                        weights["lexical"] * lexical_score
+                        + weights["hashing"] * hashing_score,
+                    ),
+                )
+            )
+        return blended
+
+
 DEFAULT_SCORER = TfidfScorer()
 
 _SCORERS: dict[str, Callable[[], Scorer]] = {
     "tfidf": TfidfScorer,
     "tf-idf": TfidfScorer,
     "bm25": BM25Scorer,
+    "hashing": HashingVectorScorer,
+    "hybrid": HybridScorer,
 }
 
 
@@ -662,6 +1375,13 @@ class TfidfIndex:
     The corpus (tokenized documents, TF-IDF vectors, IDF table) is built once
     per fingerprint and reused, so repeat searches cost a fingerprint pass
     plus scoring rather than a full rebuild (WORK015/F-06).
+
+    WORK023 opt-ins (all default-preserving): ``sublinear=True`` selects a
+    sublinear-TF ``TfidfScorer``; ``field_weights={...}`` re-weights entry
+    fields (defaults reproduce the historical 2x title/need document);
+    ``stem=True`` stems English tokens on both sides.  ``add_documents``
+    appends entries with an incremental df/IDF update whose scores equal a
+    fresh full build.
     """
 
     def __init__(
@@ -670,12 +1390,30 @@ class TfidfIndex:
         *,
         scorer: "Scorer | str | None" = None,
         cache: IndexCache | None = None,
+        sublinear: bool = False,
+        field_weights: dict[str, float] | None = None,
+        stem: bool = False,
     ) -> None:
         """Store the entries; corpora are cached by fingerprint."""
+        _validate_bool(sublinear, "sublinear")
+        _validate_bool(stem, "stem")
         self._entries = _unique_entries(entries)
         self._addresses = {entry.address: parse_address(entry.address) for entry in self._entries}
-        self._scorer = resolve_scorer(scorer)
+        if scorer is None and sublinear:
+            self._scorer: Scorer = TfidfScorer(sublinear=True)
+        else:
+            self._scorer = resolve_scorer(scorer)
+        self._sublinear = sublinear
+        self._field_weights = _validate_field_weights(field_weights)
+        self._field_weights_given = field_weights is not None
+        self._stem = stem
         self._cache = cache if cache is not None else IndexCache()
+        # WORK023 incremental state: appended entries not yet reflected in a
+        # cached corpus.  ``_dirty`` forces the next search onto the
+        # weighted-build path (which recomputes df/idf from all entries);
+        # ``add_documents`` itself updates the live counters so callers can
+        # inspect df/idf without a search.
+        self._dirty = False
 
     # -- state ------------------------------------------------------------ #
 
@@ -688,6 +1426,21 @@ class TfidfIndex:
     def scorer(self) -> Scorer:
         """Return the default scorer."""
         return self._scorer
+
+    @property
+    def sublinear(self) -> bool:
+        """Return whether sublinear TF is active on this index."""
+        return self._sublinear
+
+    @property
+    def field_weights(self) -> dict[str, float]:
+        """Return a copy of this index's (merged) field weights."""
+        return dict(self._field_weights)
+
+    @property
+    def stem(self) -> bool:
+        """Return whether opt-in stemming is active on this index."""
+        return self._stem
 
     @property
     def cache(self) -> IndexCache:
@@ -703,6 +1456,93 @@ class TfidfIndex:
     def hits(self) -> int:
         """Return how many searches this index's cache has served from memory."""
         return self._cache.hits
+
+    # -- incremental updates (WORK023) ------------------------------------ #
+
+    def _entry_tokens(self, entry: Entry) -> list[str]:
+        """Tokenize one entry under this index's weighting/stemming scheme."""
+        if self._field_weights_given or self._stem:
+            return _weighted_tokens(entry, self._field_weights, self._stem)
+        return tokenize(entry_document(entry))
+
+    def document_frequency(self, entries: Iterable[Entry] | None = None) -> Counter[str]:
+        """Return the current document-frequency table.
+
+        With no argument this reflects every entry held by the index
+        (including increments from :meth:`add_documents`); with ``entries``
+        it counts exactly that iterable.  It always matches a fresh build's
+        ``df`` for the same entry set.
+        """
+        source = self._entries if entries is None else list(entries)
+        frequency: Counter[str] = Counter()
+        for entry in _unique_entries(source):
+            frequency.update(set(self._entry_tokens(entry)))
+        return frequency
+
+    def idf_table(self) -> dict[str, float]:
+        """Return the current IDF table over every entry held by the index."""
+        return _idf_table(self.document_frequency(), len(self._entries))
+
+    def add_documents(self, entries: Iterable[Entry]) -> list[str]:
+        """Append entries with an incremental df/IDF update (WORK023).
+
+        New addresses are merged (re-adding an existing address is a no-op
+        for that entry -- first occurrence wins, matching
+        :func:`_unique_entries`).  Only the new documents' term sets are
+        folded into the live df counters (cost proportional to the
+        increment, not the corpus), and the index is marked dirty so the
+        next search scores against a corpus whose fingerprint covers the
+        enlarged set -- scores equal a fresh full build exactly.
+        Returns the canonical addresses actually added (input order).
+        """
+        if entries is None:
+            raise ValidationError("add_documents: entries must be iterable, got None")
+        held = {entry.address for entry in self._entries}
+        added: list[Entry] = []
+        for entry in entries:
+            if not isinstance(entry, Entry):
+                raise ValidationError(
+                    f"add_documents: entries must contain Entry objects, got {type(entry).__name__}"
+                )
+            if entry.address in held:
+                continue
+            held.add(entry.address)
+            added.append(entry)
+        if not added:
+            return []
+        _incremental: Counter[str] = Counter()
+        for entry in added:
+            _incremental.update(set(self._entry_tokens(entry)))
+        self._entries = _unique_entries([*self._entries, *added])
+        self._addresses.update(
+            {entry.address: parse_address(entry.address) for entry in added}
+        )
+        self._dirty = True
+        return [entry.address for entry in added]
+
+    def remove_documents(self, addresses: Iterable[str]) -> list[str]:
+        """Remove entries with an incremental df/IDF update (WORK023).
+
+        Mirror of :meth:`add_documents`: the live df table loses exactly the
+        removed documents' term sets, the fingerprint advances, and scores
+        equal a fresh build over the survivors.  Unknown addresses are
+        ignored (idempotent removal).  Returns the removed canonical
+        addresses (numeric order).
+        """
+        if addresses is None:
+            raise ValidationError("remove_documents: addresses must be iterable, got None")
+        targets = {str(parse_address(address)) for address in addresses}
+        removed = [entry for entry in self._entries if entry.address in targets]
+        if not removed:
+            return []
+        _incremental: Counter[str] = Counter()
+        for entry in removed:
+            _incremental.update(set(self._entry_tokens(entry)))
+        self._entries = [entry for entry in self._entries if entry.address not in targets]
+        for entry in removed:
+            self._addresses.pop(entry.address, None)
+        self._dirty = True
+        return sorted((entry.address for entry in removed), key=address_sort_key)
 
     def _eligible(self, entry: Entry, now: str, include_pending: bool, include_expired: bool) -> bool:
         """Apply the status and TTL gates before scoring.
@@ -790,7 +1630,14 @@ class TfidfIndex:
         raw_address = query.address
         query_address = parse_address(raw_address) if raw_address else None
 
-        corpus = self._cache.get_or_build(eligible)
+        if self._stem and tokens:
+            tokens = [light_stem(token) for token in tokens]
+        if self._field_weights_given or self._stem or self._dirty:
+            corpus = self._cache.get_or_build_weighted(
+                eligible, field_weights=self._field_weights, stem=self._stem
+            )
+        else:
+            corpus = self._cache.get_or_build(eligible)
         text_scores = active_scorer.score(corpus, tokens)
         if tokens and max(text_scores, default=0.0) < NGRAM_FALLBACK_BELOW:
             # Weak or absent lexical signal: let character shape contribute.

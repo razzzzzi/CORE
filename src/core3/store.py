@@ -91,9 +91,15 @@ CHECKPOINT_VERSION = "0.0.0"
 #: ``_READABLE_SCHEMAS``); writes keep emitting the pinned v1 ``SCHEMA``
 #: string until a deliberate ``migrate_registry(..., apply=True)`` stamps v2.
 #: ``SCHEMA_V1``/``SCHEMA_V2``/``SCHEMA_LADDER`` name the ladder explicitly.
+#: WORK033 seam (WORK031): the stamp-only v3 rung ``core3.registry/3`` joins
+#: the ladder and the readable set; writes still emit the pinned v1 ``SCHEMA``
+#: until an explicit migration stamps v2/v3.  ``core3.migrate`` keeps working
+#: (its v3 apply delegates to :meth:`RegistryStore.migrate` when the store
+#: natively validates the rung).
 SCHEMA_V1 = "core3.registry/1"
 SCHEMA_V2 = "core3.registry/2"
-SCHEMA_LADDER = (SCHEMA_V1, SCHEMA_V2)
+SCHEMA_V3 = "core3.registry/3"
+SCHEMA_LADDER = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3)
 _READABLE_SCHEMAS = SCHEMA_LADDER
 
 #: WORK019: ``migrate_registry`` report schema (see ``core3.migrate``).
@@ -396,6 +402,39 @@ class RegistryStore:
             level = nxt
         return level[0]
 
+    @staticmethod
+    def _merkle_proof_path(hashes: list[str], index: int) -> tuple[list[tuple[str, str]], str]:
+        """Sibling path for leaf ``index`` plus the level-0..n root.
+
+        Mirrors :meth:`_merkle_root` exactly: odd-count levels duplicate
+        the last node into its own partner slot, which is recorded as a
+        self-sibling so verification re-derives the same parent hash.
+        Each step is ``(sibling_hash, side)`` with ``side`` in
+        ``{"left", "right"}`` -- the side the *sibling* sits on.
+        """
+        if not 0 <= index < len(hashes):
+            raise ValidationError(
+                f"merkle proof: leaf index {index} out of range for {len(hashes)} leaves"
+            )
+        path: list[tuple[str, str]] = []
+        level = list(hashes)
+        pos = index
+        while len(level) > 1:
+            if pos % 2 == 0:
+                sibling_pos = pos + 1
+                sibling = level[sibling_pos] if sibling_pos < len(level) else level[pos]
+                path.append((sibling, "right"))
+            else:
+                path.append((level[pos - 1], "left"))
+            nxt: list[str] = []
+            for i in range(0, len(level), 2):
+                left = level[i]
+                right = level[i + 1] if i + 1 < len(level) else left
+                nxt.append(sha256_hex(bytes.fromhex(left) + bytes.fromhex(right)))
+            level = nxt
+            pos //= 2
+        return path, level[0]
+
     def segments(self, events: list[dict] | None = None) -> list[dict]:
         """Return the segment descriptors for ``events`` (this log by default).
 
@@ -464,12 +503,17 @@ class RegistryStore:
         if not events and not self.events_path.exists():
             return None
         head = str(events[-1]["hash"]) if events else GENESIS_PREV
+        # WORK024: preserve any GC record already in the manifest so a
+        # plain manifest refresh never erases the segment-GC history.
+        gc_record = self._gc_record_from_manifest()
         manifest = {
             "schema": LOG_MANIFEST_SCHEMA,
             "events": len(events),
             "head": head,
             "segments": self.segments(events),
         }
+        if gc_record:
+            manifest["gc"] = gc_record
         try:
             with self.locked():
                 self.registry_dir.mkdir(parents=True, exist_ok=True)
@@ -477,6 +521,234 @@ class RegistryStore:
         except Exception:  # noqa: BLE001 - advisory cache, never load-bearing
             return None
         return manifest
+
+    # -- segment archive GC (WORK024) -------------------------------------- #
+
+    @staticmethod
+    def _archive_index(path: pathlib.Path) -> int | None:
+        """Parse the ``<n>`` from ``events.pre-compact.<n>.jsonl`` or ``None``."""
+        parts = path.name.split(".")
+        if (
+            len(parts) == 4
+            and parts[0] == "events"
+            and parts[1] == "pre-compact"
+            and parts[3] == "jsonl"
+            and parts[2].isdigit()
+        ):
+            return int(parts[2])
+        return None
+
+    def _gc_record_from_manifest(self) -> dict | None:
+        """Return the manifest's previous ``gc`` record (or ``None``)."""
+        manifest = self.read_manifest()
+        if not isinstance(manifest, dict):
+            return None
+        record = manifest.get("gc")
+        return record if isinstance(record, dict) else None
+
+    def _gc_candidates(self) -> list[dict]:
+        """Superseded pre-compact archives eligible for collection.
+
+        Safety rule (the ONLY deletion set GC ever touches): an archive
+        ``events.pre-compact.<n>.jsonl`` is a candidate iff ``n`` is not
+        the newest archive (the newest is retained as rollback evidence,
+        "pre-current-head") and the live log does not still need it --
+        proven by the retained checkpoint anchor: the live log's head
+        event carries ``compacted_head`` naming the head the log was
+        compacted from, so every archive older than the newest is
+        unreachable for replay/verify.  The live ``events.jsonl`` is
+        never a candidate.  When no archive exists or the newest is the
+        only one, the candidate list is empty (a no-op, e.g. an open
+        segment with no compaction history).
+        """
+        if not self.registry_dir.exists():
+            return []
+        archives: list[tuple[int, pathlib.Path]] = []
+        for path in self.registry_dir.glob("events.pre-compact.*.jsonl"):
+            index = self._archive_index(path)
+            if index is not None and path.is_file():
+                archives.append((index, path))
+        archives.sort(key=lambda item: item[0])
+        if len(archives) < 2:
+            return []
+        newest_index = archives[-1][0]
+        anchor_ok = False
+        try:
+            events = self.read_events()
+            if events and events[0].get("op") == "checkpoint" and events[0].get("compacted_head"):
+                anchor_ok = True
+        except IntegrityError:
+            anchor_ok = False
+        if not anchor_ok:
+            # No retained checkpoint anchor proves reachability: retain all.
+            return []
+        candidates: list[dict] = []
+        for index, path in archives:
+            if index == newest_index:
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            candidates.append({"path": str(path), "index": index, "bytes": size})
+        return candidates
+
+    def gc_segments(self, *, dry_run: bool = True) -> dict:
+        """Collect superseded pre-compact archives (WORK024); return a report.
+
+        ``dry_run=True`` (the default) deletes nothing and returns
+        ``{"dry_run": True, "candidates": [{"path", "index", "bytes"}...],
+        "bytes": <total>, "applied": False}``.  ``dry_run=False`` deletes
+        each candidate under the writer lock, fsyncs the directory, and
+        rewrites the manifest with an additive ``gc`` record
+        (``{"collected": [...], "bytes": N, "schema": "core3.logmanifest/1"
+        }`` shape -- the manifest schema itself is unchanged; the record
+        is an extra key old readers ignore), then re-verifies the chain
+        so ``verify_chain()`` holds post-GC.  Only archives proven
+        unreachable by :meth:`_gc_candidates` are deleted: the live log,
+        the newest archive, and (when no anchor proves reachability)
+        every archive survive untouched.  GC never edits the live log,
+        so ``replay()`` equality pre/post GC holds by construction and
+        is asserted before anything is unlinked.
+        """
+        candidates = self._gc_candidates()
+        total = sum(int(item["bytes"]) for item in candidates)
+        report: dict[str, Any] = {
+            "dry_run": bool(dry_run),
+            "candidates": candidates,
+            "bytes": total,
+            "applied": False,
+        }
+        if dry_run or not candidates:
+            return report
+        with self.locked():
+            # Assert replay equality is preserved (GC touches no live
+            # bytes, but a corrupt log must fail BEFORE any unlink).
+            pre_replay = self.replay()
+            self._verify_events(self.read_events())
+            removed: list[dict] = []
+            for item in candidates:
+                path = pathlib.Path(item["path"])
+                try:
+                    path.unlink()
+                    removed.append(dict(item))
+                except OSError as exc:
+                    raise IntegrityError(f"{path}: gc_segments cannot remove archive: {exc}") from exc
+            _fsync_dir(self.registry_dir)
+            post_replay = self.replay()
+            if post_replay != pre_replay:
+                raise IntegrityError(
+                    "gc_segments: replay diverged after collection; "
+                    "archives were removed but the live log is untouched -- investigate"
+                )
+            self._verify_events(self.read_events())
+            record = {
+                "schema": LOG_MANIFEST_SCHEMA,
+                "collected": [
+                    {"index": int(item["index"]), "bytes": int(item["bytes"]), "path": str(item["path"])}
+                    for item in removed
+                ],
+                "bytes": total,
+                "dry_run": False,
+            }
+            events = self.read_events()
+            manifest: dict[str, Any] = {
+                "schema": LOG_MANIFEST_SCHEMA,
+                "events": len(events),
+                "head": str(events[-1]["hash"]) if events else GENESIS_PREV,
+                "segments": self.segments(events),
+                "gc": record,
+            }
+            self.registry_dir.mkdir(parents=True, exist_ok=True)
+            self._atomic_write(self.manifest_path, canonical_bytes(manifest) + b"\n")
+            report["applied"] = True
+            report["removed"] = removed
+            report["gc"] = record
+            return report
+
+    # -- merkle inclusion proofs (WORK024) --------------------------------- #
+
+    def inclusion_proof(self, seq: int) -> dict:
+        """Inclusion proof for the event at ``seq`` (1-based).
+
+        Returns ``{"leaf", "path", "root", "segment_index", "seq"}`` where
+        ``leaf`` is the event's recorded hash, ``path`` is a list of
+        ``(sibling_hash, side)`` pairs (``side`` = the sibling's side,
+        ``"left"``/``"right"``) from the leaf up to ``root``, and ``root``
+        is the WORK016 segment merkle root for the event's segment (the
+        segment containing ``seq`` -- a checkpoint-anchor seq proves
+        against its own segment like any leaf).  Raises
+        :class:`ValidationError` when ``seq`` is out of range or the log
+        is empty.  The proof is verifiable stdlib-only via
+        :meth:`verify_proof`.
+        """
+        if isinstance(seq, bool) or not isinstance(seq, int):
+            raise ValidationError(f"inclusion_proof: seq must be an int, got {type(seq).__name__}")
+        events = self.read_events()
+        self._verify_events(events)
+        if not events:
+            raise ValidationError("inclusion_proof: event log is empty; no proof for any seq")
+        if seq < 1 or seq > len(events):
+            raise ValidationError(
+                f"inclusion_proof: seq {seq} out of range 1..{len(events)}"
+            )
+        descriptors = self.segments(events)
+        target = None
+        for descriptor in descriptors:
+            if int(descriptor["first_seq"]) <= seq <= int(descriptor["last_seq"]):
+                target = descriptor
+                break
+        if target is None:  # pragma: no cover - segments partition the log
+            raise ValidationError(f"inclusion_proof: seq {seq} is in no segment")
+        offset = seq - int(target["first_seq"])
+        chunk = events[int(target["first_seq"]) - 1 : int(target["last_seq"])]
+        hashes = [str(item.get("hash") or "") for item in chunk]
+        path, root = self._merkle_proof_path(hashes, offset)
+        if root != target["merkle_root"]:  # pragma: no cover - same algorithm
+            raise IntegrityError("inclusion_proof: recomputed root diverges from segment root")
+        return {
+            "leaf": hashes[offset],
+            "path": list(path),
+            "root": root,
+            "segment_index": int(target["index"]),
+            "seq": seq,
+        }
+
+    @staticmethod
+    def verify_proof(proof: dict, event_hash: str) -> bool:
+        """Verify an inclusion proof against ``event_hash``; never raises on bad input.
+
+        Folds ``event_hash`` up the path (pairwise SHA-256, lone-node
+        duplication as encoded in the path) and compares with
+        ``proof["root"]``.  Any malformed proof, non-hex hash, wrong
+        leaf, or tampered sibling yields ``False``.
+        """
+        try:
+            if not isinstance(proof, dict) or not isinstance(event_hash, str):
+                return False
+            if len(event_hash) != 64:
+                return False
+            bytes.fromhex(event_hash)
+            current = event_hash
+            path = proof.get("path")
+            root = proof.get("root")
+            if not isinstance(path, (list, tuple)) or not isinstance(root, str) or len(root) != 64:
+                return False
+            bytes.fromhex(root)
+            for step in path:
+                if not isinstance(step, (list, tuple)) or len(step) != 2:
+                    return False
+                sibling, side = step
+                if not isinstance(sibling, str) or len(sibling) != 64 or side not in ("left", "right"):
+                    return False
+                bytes.fromhex(sibling)
+                if side == "right":
+                    current = sha256_hex(bytes.fromhex(current) + bytes.fromhex(sibling))
+                else:
+                    current = sha256_hex(bytes.fromhex(sibling) + bytes.fromhex(current))
+            return current == root
+        except (ValueError, TypeError):
+            return False
 
     # -- single-writer lock ------------------------------------------------- #
 
@@ -728,7 +1000,7 @@ class RegistryStore:
                     pass
             return event
 
-    def replay(self) -> dict[str, dict]:
+    def replay(self, *, from_checkpoint: int | None = None) -> dict[str, dict]:
         """Rebuild ``address -> entry`` from the event log, verifying the chain.
 
         One read, one hash pass (WORK016 single-pass verify): the events are
@@ -740,14 +1012,76 @@ class RegistryStore:
         tail's fingerprint still matches the log exactly; otherwise the
         full from-scratch replay runs.  Either way the result is the live
         set of the whole log.
+
+        WORK024: ``from_checkpoint=<seq>`` resumes from the live set at
+        that seq (the prefix replayed from scratch, then the tail applied)
+        -- the chain is still verified in full first, so the result is
+        exactly the full-replay live set; the resume only skips the
+        double application of the prefix when a caller already holds the
+        checkpoint set.  ``from_checkpoint=0`` is a full replay;
+        out-of-range seqs raise :class:`ValidationError`.
         """
+        if from_checkpoint is not None:
+            if isinstance(from_checkpoint, bool) or not isinstance(from_checkpoint, int):
+                raise ValidationError(
+                    f"replay: from_checkpoint must be an int or None, got {type(from_checkpoint).__name__}"
+                )
+            if from_checkpoint < 0:
+                raise ValidationError("replay: from_checkpoint must be >= 0")
         events = self.read_events()
         self._verify_events(events)
+        if from_checkpoint is not None and from_checkpoint > len(events):
+            raise ValidationError(
+                f"replay: from_checkpoint {from_checkpoint} is ahead of the "
+                f"event log ({len(events)} events)"
+            )
+        # WORK024 resume: a prefix replay to the checkpoint seq followed by
+        # applying the remaining tail.  The full chain was verified above,
+        # so this equals the full replay by construction; the prefix is
+        # materialized explicitly (not via the snapshot fast path) so the
+        # resume is correct even when no snapshot checkpoint exists.
+        if from_checkpoint:
+            entries = {}
+            for event in events[:from_checkpoint]:
+                if event.get("op") == "checkpoint":
+                    continue
+                entry = event.get("entry")
+                address = str(event.get("address", ""))
+                if entry is None:
+                    entries.pop(address, None)
+                elif isinstance(entry, dict):
+                    entries[address] = entry
+            start = from_checkpoint
+            for index, event in enumerate(events[start:], start=start + 1):
+                if event.get("op") == "checkpoint":
+                    continue
+                try:
+                    address = str(parse_address(event["address"]))
+                except ValidationError as exc:
+                    raise IntegrityError(f"event {index}: invalid address {event['address']!r}") from exc
+                entry = event.get("entry")
+                if entry is None:
+                    entries.pop(address, None)
+                    continue
+                if not isinstance(entry, dict):
+                    raise IntegrityError(f"event {index}: entry is not an object")
+                try:
+                    entry_address = str(parse_address(entry.get("address")))
+                except ValidationError as exc:
+                    raise IntegrityError(f"event {index}: entry has an invalid address") from exc
+                if entry_address != address:
+                    raise IntegrityError(
+                        f"event {index}: entry address {entry_address} does not match "
+                        f"event address {address}"
+                    )
+                entries[address] = entry
+            self._seed_tail(events)
+            return entries
         # Effective-live-set fast path: cached tail at the snapshot seq plus
         # the remaining events.  The seed is only trusted when the cached
         # fingerprint matches the file exactly (same guard as append).
         snap_seq = self._snapshot_seq()
-        entries: dict[str, dict] = {}
+        entries = {}
         start = 0
         if (
             snap_seq is not None
@@ -1346,6 +1680,7 @@ __all__ = [
     "SCHEMA_LADDER",
     "SCHEMA_V1",
     "SCHEMA_V2",
+    "SCHEMA_V3",
     "RegistryStore",
     "atomic_write_bytes",
 ]

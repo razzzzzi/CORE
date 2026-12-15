@@ -19,13 +19,170 @@ import math
 import pathlib
 import unicodedata
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterable
 
 from .errors import ValidationError
 
 TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _READ_CHUNK = 1 << 16
 NUMBER_MODES = ("python", "jcs")
+
+#: WORK029: streaming reads/writes use 64 KiB chunks (``1 << 16``, the same
+#: value :func:`hash_file` has always used) unless a caller opts into a
+#: different positive chunk size.
+STREAM_CHUNK_SIZE = 65536
+
+#: WORK029: selectable pin algorithms.  ``"sha256"`` is the one and only
+#: default: every pre-existing call site keeps producing byte-identical
+#: SHA-256 pins.  The other two are *opt-in* pins only -- a caller must name
+#: them explicitly via ``algo=`` and the resulting digest length differs
+#: (blake2b is 128 hex chars at the default 64-byte digest size, sha3_256
+#: and sha256 are 64 hex chars), so pins made under different algorithms
+#: are never silently interchangeable.  BLAKE3 is deliberately absent: it
+#: is not in the Python standard library, and this module never fakes a
+#: digest it cannot compute with :mod:`hashlib`.
+HASH_ALGOS = ("sha256", "blake2b", "sha3_256")
+DEFAULT_HASH_ALGO = "sha256"
+
+
+def _normalize_algo(algo: str) -> str:
+    """Return the canonical lowercase hash algorithm name or raise.
+
+    Only the stdlib-backed names in :data:`HASH_ALGOS` are accepted
+    (case-insensitively).  ``"blake3"`` gets a dedicated message because it
+    is a real algorithm people reach for, but it has no stdlib
+    implementation.
+    """
+    if not isinstance(algo, str) or not algo.strip():
+        raise ValidationError(
+            f"hash algo: expected one of {HASH_ALGOS}, got {algo!r}"
+        )
+    normalized = algo.strip().lower()
+    if normalized == "blake3":
+        raise ValidationError(
+            "hash algo: 'blake3' is not available in the Python standard "
+            "library (no hashlib.blake3); refusing to fake a digest. "
+            f"Supported algorithms: {', '.join(HASH_ALGOS)}"
+        )
+    if normalized not in HASH_ALGOS:
+        raise ValidationError(
+            f"hash algo: expected one of {HASH_ALGOS}, got {algo!r}"
+        )
+    return normalized
+
+
+def _new_hasher(algo: str = DEFAULT_HASH_ALGO):
+    """Return a fresh hashlib object for a validated algorithm name."""
+    normalized = _normalize_algo(algo)
+    if normalized == "blake2b":
+        return hashlib.blake2b()
+    if normalized == "sha3_256":
+        return hashlib.sha3_256()
+    return hashlib.sha256()
+
+
+def _validate_chunk_size(chunk_size: int) -> int:
+    """Return ``chunk_size`` or raise unless it is a positive integer."""
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+        raise ValidationError(
+            f"chunk_size: expected a positive integer, got {chunk_size!r}"
+        )
+    return chunk_size
+
+
+class StreamingHasher:
+    """Incremental hasher (update/finalize) for large documents.
+
+    WORK029 adds this so a caller can hash a document far larger than
+    memory in bounded chunks instead of materialising it whole.  The
+    result is identical to the one-shot digest of the concatenated bytes
+    for every supported algorithm; the interaction with the default
+    ``algo="sha256"`` is byte-identical to :func:`sha256_hex`.
+
+    ``update`` accepts ``bytes``/``bytearray``/``memoryview`` or ``str``
+    (UTF-8 encoded, exactly like :func:`sha256_hex`).  ``hexdigest`` may be
+    inspected at any time without disturbing the stream; ``finalize`` is
+    the terminal spelling -- after it, further ``update`` calls raise
+    :class:`ValidationError` rather than silently extending a digest the
+    caller already took as final.
+    """
+
+    def __init__(self, algo: str = DEFAULT_HASH_ALGO) -> None:
+        self.algo = _normalize_algo(algo)
+        self._hasher = _new_hasher(self.algo)
+        self._finalized = False
+
+    def update(self, data: bytes | str) -> "StreamingHasher":
+        """Feed one chunk into the hash; returns ``self`` for chaining."""
+        if self._finalized:
+            raise ValidationError(
+                "StreamingHasher.update: hasher already finalized; "
+                "create a new StreamingHasher for more data"
+            )
+        if isinstance(data, str):
+            payload = data.encode("utf-8")
+        elif isinstance(data, (bytes, bytearray, memoryview)):
+            payload = bytes(data)
+        else:
+            raise ValidationError(
+                f"StreamingHasher.update: expected bytes or str, got {type(data).__name__}"
+            )
+        self._hasher.update(payload)
+        return self
+
+    def hexdigest(self) -> str:
+        """Return the current lowercase hex digest without finalizing."""
+        return self._hasher.hexdigest()
+
+    def digest(self) -> bytes:
+        """Return the current raw digest bytes without finalizing."""
+        return self._hasher.digest()
+
+    def finalize(self) -> str:
+        """Return the hex digest and mark the stream closed to updates."""
+        result = self._hasher.hexdigest()
+        self._finalized = True
+        return result
+
+
+# Friendly alias: the R text speaks of a "chunked update/finalize" API.
+ChunkedHasher = StreamingHasher
+
+
+def hash_stream(chunks: Iterable[bytes | str], *, algo: str = DEFAULT_HASH_ALGO) -> str:
+    """Return the hex digest of the concatenation of ``chunks``.
+
+    Each chunk is fed to a :class:`StreamingHasher` in order, so the result
+    equals the one-shot digest of the joined bytes for any chunking.
+    """
+    hasher = StreamingHasher(algo)
+    for chunk in chunks:
+        hasher.update(chunk)
+    return hasher.finalize()
+
+
+def sha256_hex_stream(
+    fileobj,
+    *,
+    algo: str = DEFAULT_HASH_ALGO,
+    chunk_size: int = STREAM_CHUNK_SIZE,
+) -> str:
+    """Return the hex digest of a binary stream read in ``chunk_size`` pieces.
+
+    Despite the historical name, ``algo`` selects any algorithm in
+    :data:`HASH_ALGOS`; the default ``"sha256"`` preserves the original
+    meaning exactly.  The stream is read until EOF and is *not* closed
+    (ownership stays with the caller).  Chunking never affects the result:
+    it equals the one-shot digest of the same bytes.
+    """
+    size = _validate_chunk_size(chunk_size)
+    hasher = StreamingHasher(algo)
+    while True:
+        chunk = fileobj.read(size)
+        if not chunk:
+            break
+        hasher.update(chunk)
+    return hasher.finalize()
 
 
 def _jcs_number(value: float) -> str:
@@ -207,19 +364,68 @@ def sha256_hex(data: bytes | str) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def hash_obj(obj: Any) -> str:
-    """Return the SHA-256 hex digest of the canonical JSON of ``obj``."""
-    return sha256_hex(canonical_bytes(obj))
+def hash_bytes(data: bytes | str, *, algo: str = DEFAULT_HASH_ALGO) -> str:
+    """Return the hex digest of ``data`` under ``algo`` (default sha256).
+
+    The default is byte-identical to :func:`sha256_hex`; non-default
+    algorithms are opt-in pins (see :data:`HASH_ALGOS`).
+    """
+    return StreamingHasher(algo).update(data).finalize()
 
 
-def hash_file(path: pathlib.Path | str) -> str:
-    """Return the SHA-256 hex digest of a file's raw bytes."""
-    digest = hashlib.sha256()
+def hash_obj(
+    obj: Any,
+    *,
+    algo: str = DEFAULT_HASH_ALGO,
+    number_mode: str = "python",
+) -> str:
+    """Return the hex digest of the canonical JSON of ``obj``.
+
+    WORK029: ``algo`` defaults to ``"sha256"`` and ``number_mode`` defaults
+    to ``"python"``, so every existing call produces byte-identical pins.
+    Naming ``algo="blake2b"``/``"sha3_256"`` (or a non-default
+    ``number_mode``) is a deliberate opt-in for interoperating tools; the
+    digest is then over the same canonical bytes under that algorithm.
+    """
+    payload = canonical_bytes(obj, number_mode=number_mode)
+    if _normalize_algo(algo) == DEFAULT_HASH_ALGO:
+        return sha256_hex(payload)
+    return hash_bytes(payload, algo=algo)
+
+
+def hash_file(
+    path: pathlib.Path | str,
+    *,
+    algo: str = DEFAULT_HASH_ALGO,
+    chunk_size: int = _READ_CHUNK,
+) -> str:
+    """Return the hex digest of a file's raw bytes, read in chunks.
+
+    Defaults are unchanged from the original SHA-256-only helper (same
+    algorithm, same 64 KiB read chunk), so existing pins are
+    byte-identical; ``algo``/``chunk_size`` are additive opt-ins.
+    """
+    size = _validate_chunk_size(chunk_size)
+    hasher = StreamingHasher(algo)
     target = pathlib.Path(path)
     with target.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(_READ_CHUNK), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        for chunk in iter(lambda: handle.read(size), b""):
+            hasher.update(chunk)
+    return hasher.finalize()
+
+
+def hash_file_algo(
+    path: pathlib.Path | str,
+    algo: str = DEFAULT_HASH_ALGO,
+    *,
+    chunk_size: int = _READ_CHUNK,
+) -> str:
+    """Return the hex digest of a file under an explicitly named algorithm.
+
+    Thin, explicit spelling of :func:`hash_file` with ``algo`` positional
+    (the name the WORK029 R text pins); results are identical.
+    """
+    return hash_file(path, algo=algo, chunk_size=chunk_size)
 
 
 def utc_now() -> str:

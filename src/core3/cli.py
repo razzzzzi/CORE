@@ -32,18 +32,20 @@ import verified before the target is touched.
 from __future__ import annotations
 
 import argparse
+import cmd
 import dataclasses
 import hashlib
 import io
 import json
 import pathlib
+import shlex
 import shutil
 import sys
 import zipfile
 from typing import Any, Callable
 
 from . import __version__
-from .bootstrap import INDEX_JSON_NAME, INDEX_MD_NAME
+from .bootstrap import INDEX_JSON_NAME, INDEX_MD_NAME, index_diff
 from .bootstrap import bootstrap as bootstrap_registry
 from .bootstrap import write_index
 from .canonical import canonical_bytes, canonical_json, sha256_hex, strict_loads, utc_now
@@ -365,17 +367,27 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_index(args: argparse.Namespace) -> int:
-    """Regenerate ``CORE3_INDEX.json`` and ``CORE3_INDEX.md``."""
+    """Regenerate ``CORE3_INDEX.json`` and ``CORE3_INDEX.md``.
+
+    ``--incremental`` (WORK033) refreshes only the changed tail: unchanged
+    entry blocks are reused byte-identically and an unchanged snapshot is
+    a no-op write (see :func:`core3.bootstrap.write_index`).  Default
+    (no flag) remains the full regeneration, byte-identical to before.
+    The JSON summary gains additive ``incremental`` / ``unchanged`` keys.
+    """
     root = _root_arg(args.root)
     registry = _open_registry(root)
     out_dir = pathlib.Path(args.out) if args.out else None
-    artifacts = write_index(registry, root, out_dir=out_dir)
+    incremental = bool(getattr(args, "incremental", False))
+    artifacts = write_index(registry, root, out_dir=out_dir, incremental=incremental)
     summary = {
         "json": artifacts["json"],
         "md": artifacts["md"],
         "sha256": artifacts["sha256"],
         "entries": artifacts["index"]["stats"]["entries"],
         "signed": artifacts["index"]["stats"]["signed"],
+        "incremental": artifacts.get("incremental", incremental),
+        "unchanged": artifacts.get("unchanged", False),
     }
     if args.json:
         _print_json(summary)
@@ -744,6 +756,249 @@ def cmd_migrate(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# WORK033: REPL (cmd.Cmd, guarded) + shell completion (generated from parser)
+# --------------------------------------------------------------------------- #
+
+_REPL_READONLY = ("get", "show", "verify", "stats")
+_REPL_USAGE = (
+    "core3> get <need> [--k N] [--json] | show <address> [--json] | "
+    "verify [--json] | stats [--json] | help | exit"
+)
+
+
+class _Core3Repl(cmd.Cmd):
+    """Interactive core3 shell over read-only verbs (WORK033).
+
+    Delegates to the existing ``cmd_*`` handlers with ``--json`` support;
+    mutating verbs are never auto-executed -- only explicit subcommands
+    run, and only the read-only set plus ``help``/``exit`` is exposed.
+    """
+
+    prompt = "core3> "
+    intro = "core3 repl -- read-only verbs only (get/show/verify/stats); 'help' or 'exit'."
+
+    def __init__(self, root: pathlib.Path, *, json_mode: bool = False) -> None:
+        super().__init__()
+        self._root = root
+        self._json_mode = json_mode
+
+    # -- plumbing ---------------------------------------------------------- #
+    def _run(self, argv: list[str]) -> int:
+        """Dispatch one REPL line through the real parser + handlers."""
+        line = list(argv)
+        if self._json_mode and "--json" not in line:
+            line.append("--json")
+        parser = build_parser()
+        try:
+            namespace = parser.parse_args(line)
+        except SystemExit:
+            return 2
+        handler = _COMMANDS.get(namespace.command)
+        if handler is None:
+            self.stdout.write(f"error: unknown command: {line[0] if line else ''}\n")
+            return 2
+        try:
+            return int(handler(namespace))
+        except Core3Error as exc:
+            self.stdout.write(f"error: {exc}\n")
+            return 1
+        except (OSError, ValueError) as exc:
+            self.stdout.write(f"error: {exc}\n")
+            return 1
+
+    # -- commands ---------------------------------------------------------- #
+    def do_get(self, arg: str) -> None:
+        """get <need> [--k N] [--json]"""
+        try:
+            parts = shlex.split(arg)
+        except ValueError:
+            self.stdout.write("error: unbalanced quotes\n")
+            return
+        self._run(["get", *parts, "--root", str(self._root)])
+
+    def do_show(self, arg: str) -> None:
+        """show <address> [--json]"""
+        try:
+            parts = shlex.split(arg)
+        except ValueError:
+            self.stdout.write("error: unbalanced quotes\n")
+            return
+        self._run(["show", *parts, "--root", str(self._root)])
+
+    def do_verify(self, arg: str) -> None:
+        """verify [--json]"""
+        parts = shlex.split(arg) if arg.strip() else []
+        self._run(["verify", *parts, "--root", str(self._root)])
+
+    def do_stats(self, arg: str) -> None:
+        """stats [--json]"""
+        parts = shlex.split(arg) if arg.strip() else []
+        self._run(["stats", *parts, "--root", str(self._root)])
+
+    def do_help(self, arg: str) -> None:
+        """help [command]"""
+        self.stdout.write(_REPL_USAGE + "\n")
+
+    def do_exit(self, arg: str) -> bool:
+        """exit"""
+        return True
+
+    def do_quit(self, arg: str) -> bool:
+        """quit"""
+        return True
+
+    def emptyline(self) -> None:
+        """Ignore empty lines (no repeat of the previous command)."""
+        return None
+
+
+def _stdin_is_interactive_terminal() -> bool:
+    """True only when stdin is a real interactive console (WORK033 guard).
+
+    ``sys.stdin.isatty()`` alone is not sufficient: under
+    ``subprocess.DEVNULL`` on Windows Python reports ``isatty() == True``
+    for the null device, which would hang ``cmdloop`` forever instead of
+    refusing.  The guard therefore also requires the fd-0 handle to be a
+    genuine console: ``os.fstat(0)`` reports a character device for both
+    a console and the null device, so the distinguishing check is the
+    handle type via ``msvcrt`` on Windows (console handles report
+    ``_get_osfhandle`` successfully as a CONSOLE) and the POSIX
+    ``isatty`` result elsewhere.  Fail-closed: any probe error means
+    "not interactive".
+    """
+    try:
+        if not sys.stdin.isatty():
+            return False
+    except Exception:
+        return False
+    try:
+        import os
+
+        fd = os.fstat(0)
+        import stat as _stat
+
+        if _stat.S_ISREG(fd.st_mode) or _stat.S_ISFIFO(fd.st_mode):
+            return False
+    except Exception:
+        return False
+    if sys.platform.startswith("win"):
+        try:
+            import msvcrt
+
+            handle = msvcrt.get_osfhandle(0)
+            # A real console stdin has file type FILE_TYPE_CHAR (0x0002)
+            # AND a GetFileType of a console; the null device also reports
+            # CHAR, so additionally require the console screen-buffer
+            # probe to succeed via ctypes-free path: msvcrt consoles
+            # support _isatty through the C runtime the shim lies about,
+            # so fall back to checking the handle is not the null device
+            # by attempting GetConsoleMode through kernel32.
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            mode = ctypes.c_ulong(0)
+            ok = kernel32.GetConsoleMode(handle, ctypes.byref(mode))
+            return bool(ok)
+        except Exception:
+            return False
+    return True
+
+
+def cmd_repl(args: argparse.Namespace) -> int:
+    """Guarded interactive REPL over read-only verbs (WORK033).
+
+    Refuses cleanly (exit 1, ``repl requires interactive terminal``) when
+    stdin is not a TTY unless ``--allow-scripted`` is given -- the
+    scripted mode exists for tests/CI smokes and still only exposes the
+    read-only verb set.  ``--json`` makes every delegated reply canonical
+    JSON.  Mutating verbs are never auto-executed: the REPL only runs
+    ``get``/``show``/``verify``/``stats``/``help``/``exit`` lines the
+    operator types explicitly.
+    """
+    allow_scripted = bool(getattr(args, "allow_scripted", False))
+    if not allow_scripted and not _stdin_is_interactive_terminal():
+        sys.stderr.write("error: repl requires interactive terminal\n")
+        return 1
+    root = _root_arg(args.root)
+    shell = _Core3Repl(root, json_mode=bool(getattr(args, "json", False)))
+    shell.cmdloop()
+    return 0
+
+
+def _parser_verb_names() -> list[str]:
+    """Return every subcommand verb of ``build_parser()`` in declared order."""
+    parser = build_parser()
+    for action in parser._actions:  # noqa: SLF001 - argparse internals
+        if getattr(action, "dest", None) == "command":
+            return list(action.choices)
+    return []  # pragma: no cover - build_parser always declares subparsers
+
+
+def _parser_prog() -> str:
+    """Return the parser program name (``core3``)."""
+    return build_parser().prog or "core3"
+
+
+def _completion_script(shell: str) -> str:
+    """Build a deterministic shell-completion script from the parser.
+
+    The verb list comes from :func:`build_parser` (declared order); the
+    generated script is a pure function of the parser, so re-running
+    ``completion`` always emits identical bytes.
+    """
+    prog = _parser_prog()
+    verbs = _parser_verb_names()
+    verb_line = " ".join(verbs)
+    if shell == "bash":
+        return (
+            f"# core3 completion (bash) -- generated from the argparse parser; do not edit.\n"
+            f"# verbs: {verb_line}\n"
+            f"_{prog}() {{\n"
+            f'    local cur="${{COMP_WORDS[COMP_CWORD]}}"\n'
+            f'    COMPREPLY=( $(compgen -W "{verb_line}" -- "$cur") )\n'
+            f"}}\n"
+            f"complete -F _{prog} {prog}\n"
+        )
+    if shell == "zsh":
+        return (
+            f"#compdef {prog}\n"
+            f"# core3 completion (zsh) -- generated from the argparse parser; do not edit.\n"
+            f"# verbs: {verb_line}\n"
+            f"_{prog}() {{\n"
+            f"  local -a verbs\n"
+            f"  verbs=({verb_line})\n"
+            f'  compadd -- "${{verbs}}" "$@"\n'
+            f"}}\n"
+            f"_{prog} \"$@\"\n"
+        )
+    if shell == "powershell":
+        lines = [
+            f"# core3 completion (powershell) -- generated from the argparse parser; do not edit.",
+            f"# verbs: {verb_line}",
+            f"Register-ArgumentCompleter -CommandName {prog} -ScriptBlock {{",
+            "    param($wordToComplete, $commandAst, $cursorPosition)",
+            f'    @({", ".join(repr(verb) for verb in verbs)}).Where{{ $_ -like "$wordToComplete*" }} | ForEach-Object {{',
+            "        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)",
+            "    }",
+            "}",
+            "",
+        ]
+        return "\n".join(lines)
+    raise Core3Error(f"completion: unknown shell {shell!r}")  # pragma: no cover
+
+
+def cmd_completion(args: argparse.Namespace) -> int:
+    """Emit a static shell completion script (WORK033).
+
+    Generated deterministically from :func:`build_parser`: the same
+    parser always produces the same script bytes.
+    """
+    shell = getattr(args, "shell", None) or "bash"
+    sys.stdout.write(_completion_script(shell))
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # Argument parsing
 # --------------------------------------------------------------------------- #
 
@@ -766,6 +1021,8 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "workflow": cmd_workflow,
     "preconstruct": cmd_preconstruct,
     "migrate": cmd_migrate,
+    "repl": cmd_repl,
+    "completion": cmd_completion,
 }
 
 
@@ -788,19 +1045,30 @@ def build_parser() -> argparse.ArgumentParser:
     boot_p = sub.add_parser(
         "bootstrap",
         help="seed the registry and write the index",
-        epilog="resolution order: --seed > bundled package seed.json "
-        "> cwd examples/seed/entries.json",
+        epilog="examples:\n"
+        "  python -m core3 bootstrap --json\n"
+        "  python -m core3 bootstrap --root . --seed data/seed/entries.json --json\n"
+        "resolution order: --seed > bundled package seed.json "
+        "> cwd examples/seed/entries.json > workspace-compat data/seed/entries.json",
     )
     _add_root(boot_p)
     boot_p.add_argument(
         "--seed",
         default=None,
         help="seed file (default: bundled package seed.json, "
-        "then cwd examples/seed/entries.json)",
+        "then cwd examples/seed/entries.json, "
+        "then workspace-compat data/seed/entries.json)",
     )
     boot_p.add_argument("--json", action="store_true")
 
-    get_p = sub.add_parser("get", help="retrieve entries by need")
+    get_p = sub.add_parser(
+        "get",
+        help="retrieve entries by need",
+        epilog="examples:\n"
+        '  python -m core3 get "canonical JSON sorted keys sha256 pinning" --k 1 --json\n'
+        '  python -m core3 get "hash pinned snapshot" --k 5 --address 1.2.1 --tags 1.3.2 --json\n'
+        '  python -m core3 get "need" --min-text 0.10 --json   # floor on the text score component',
+    )
     get_p.add_argument("need", help="plain-language need")
     _add_root(get_p)
     get_p.add_argument("--k", type=int, default=5)
@@ -845,13 +1113,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     meas_p.add_argument("--json", action="store_true")
 
-    ver_p = sub.add_parser("verify", help="verify chain, snapshot, entries, signatures")
+    ver_p = sub.add_parser(
+        "verify",
+        help="verify chain, snapshot, entries, signatures",
+        epilog="examples:\n"
+        "  python -m core3 verify --json\n"
+        "  python -m core3 verify --root . --json   # exit 0 iff ok:true",
+    )
     _add_root(ver_p)
     ver_p.add_argument("--json", action="store_true")
 
-    idx_p = sub.add_parser("index", help="regenerate CORE3_INDEX.json/.md")
+    idx_p = sub.add_parser(
+        "index",
+        help="regenerate CORE3_INDEX.json/.md",
+        epilog="examples:\n"
+        "  python -m core3 index\n"
+        "  python -m core3 index --incremental   # reuse unchanged entry blocks; no-op when snapshot head unchanged\n"
+        "  python -m core3 index --out . --json",
+    )
     _add_root(idx_p)
     idx_p.add_argument("--out", default=None, help="output directory (default: root)")
+    idx_p.add_argument(
+        "--incremental",
+        action="store_true",
+        help="refresh only the changed tail (/work033: reuses unchanged entry blocks, no-op fast path when the snapshot head is unchanged)",
+    )
     idx_p.add_argument("--json", action="store_true")
 
     stats_p = sub.add_parser("stats", help="registry counts")
@@ -864,7 +1150,14 @@ def build_parser() -> argparse.ArgumentParser:
     stale_p.add_argument("--within-days", type=int, default=30, help="expiring window in days")
     stale_p.add_argument("--json", action="store_true")
 
-    sign_p = sub.add_parser("sign", help="seal and sign an entry JSON file")
+    sign_p = sub.add_parser(
+        "sign",
+        help="seal and sign an entry JSON file",
+        epilog="examples:\n"
+        "  python -m core3 sign new_entry.json --out signed.json\n"
+        "  python -m core3 sign new_entry.json --method ed25519 --out signed.json\n"
+        "  python -m core3 sign new_entry.json --root . --by local_head --json",
+    )
     sign_p.add_argument("file")
     sign_p.add_argument("--key-file", default=None)
     _add_root(sign_p)
@@ -878,7 +1171,14 @@ def build_parser() -> argparse.ArgumentParser:
     sign_p.add_argument("--out", default=None)
     sign_p.add_argument("--json", action="store_true", help="accepted; sign always prints JSON")
 
-    put_p = sub.add_parser("put", help="write a signed entry into the registry")
+    put_p = sub.add_parser(
+        "put",
+        help="write a signed entry into the registry",
+        epilog="examples:\n"
+        "  python -m core3 put signed.json\n"
+        "  python -m core3 put signed.json --root . --json\n"
+        "  python -m core3 index   # refresh CORE3_INDEX after a put (or --incremental)",
+    )
     put_p.add_argument("file")
     _add_root(put_p)
     put_p.add_argument("--allow-unsigned", action="store_true")
@@ -930,6 +1230,34 @@ def build_parser() -> argparse.ArgumentParser:
     mig_mode.add_argument("--apply", action="store_true", help="perform the verified migration")
     mig_p.add_argument("--to-version", default=None, help="schema stamp to move to (default: ladder head)")
     mig_p.add_argument("--json", action="store_true")
+
+    repl_p = sub.add_parser(
+        "repl",
+        help="interactive read-only shell (TTY-guarded; see --allow-scripted)",
+        epilog="examples:\n"
+        "  python -m core3 repl\n"
+        "  python -m core3 repl --json\n"
+        "  python -m core3 repl --allow-scripted   # CI smoke: stdin lines, read-only verbs only\n"
+        "commands inside: get/show/verify/stats/help/exit",
+    )
+    _add_root(repl_p)
+    repl_p.add_argument(
+        "--allow-scripted",
+        action="store_true",
+        help="allow non-TTY stdin (tests/CI); still read-only verbs only",
+    )
+    repl_p.add_argument("--json", action="store_true", help="canonical JSON replies")
+
+    comp_p = sub.add_parser(
+        "completion",
+        help="print a shell completion script (bash|zsh|powershell)",
+        epilog="examples:\n"
+        "  python -m core3 completion bash >> ~/.bashrc\n"
+        "  python -m core3 completion zsh > /usr/local/share/zsh/site-functions/_core3\n"
+        "  python -m core3 completion powershell >> $PROFILE",
+    )
+    comp_p.add_argument("shell", choices=["bash", "zsh", "powershell"], nargs="?", default="bash")
+    comp_p.add_argument("--json", action="store_true", help="accepted; completion always prints the script")
 
     return parser
 

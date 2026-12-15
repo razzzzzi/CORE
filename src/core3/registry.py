@@ -44,6 +44,24 @@ outcome line per retrieval (``core3.journal/1``) under the store lock, and
 predictor (``<root>/predictor.json``) with a dry-run report that writes
 nothing.  The journal is off by default (``journal_path=None``): no file is
 created and the snapshot hash never moves from journaling alone.
+
+WORK022 atomic batch-put and categorized verify: :meth:`Registry.put_batch`
+pre-validates and seals every entry (version gate against the live set,
+signature gate, duplicate-address rejection) under the single-writer lock
+before any append, then commits the batch as one contiguous group of
+``put`` events sharing one ``batch_id`` (stamped into each event under the
+same lock), refreshing the snapshot checkpoint once.  ``atomic=True``
+(default) is all-or-nothing: any pre-validation failure appends nothing, so
+the snapshot hash and event count are unchanged; ``atomic=False`` commits
+only the valid entries and reports per-entry verdicts.  :meth:`verify_integrity`
+keeps its ``ok``/``checks``/``errors`` shapes byte-compatible (``errors``
+entries are :class:`CategorizedError`, a ``str`` subclass carrying an
+additive ``category``) and adds an additive per-category summary
+(``chain``/``snapshot``/``entries``/``signatures``/``knowledge``) plus
+optional ``parallel=True`` signature sweeps and a checkpoint-aware
+``verify_manifest`` fast path whose verdict equals the full path's.  No
+async write queue: the store lock + CAS already serialize writers, and a
+queue would only add lifecycle risk (see the WORK022 report).
 """
 
 from __future__ import annotations
@@ -53,6 +71,7 @@ import hmac
 import os
 import pathlib
 import re
+import uuid
 from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Callable, Iterable
@@ -62,6 +81,7 @@ from .canonical import (
     canonical_bytes,
     format_iso,
     hash_file,
+    hash_obj,
     parse_iso,
     strict_loads,
     utc_now,
@@ -104,6 +124,69 @@ JOURNAL_TRAIN_SCHEMA = "core3.journal-train/1"
 #: characters and address lists to this many entries (after de-duplication).
 _JOURNAL_MAX_TEXT = 500
 _JOURNAL_MAX_ITEMS = 200
+
+# --------------------------------------------------------------------------- #
+# WORK022: categorized verify errors + batch-put
+# --------------------------------------------------------------------------- #
+#: Categories ``verify_integrity`` assigns to every error string.  The first
+#: four mirror the ``checks`` keys; ``knowledge`` splits the pin failures out
+#: of ``entries`` (they still fail the ``entries`` check, unchanged).
+VERIFY_CATEGORIES = ("chain", "snapshot", "entries", "signatures", "knowledge")
+
+#: Schema of the ``put_batch`` report mapping.
+BATCH_REPORT_SCHEMA = "core3.batch-put/1"
+
+
+class CategorizedError(str):
+    """A verify error string carrying an additive ``category``.
+
+    It *is* its message: ``str`` equality, substring tests, ``repr`` and JSON
+    encoding behave exactly like the plain strings verify historically
+    returned (existing tests compare ``errors`` entries with ``in`` and
+    ``== []`` and keep passing).  The category rides along as an attribute
+    and as ``error["category"]`` (``__getitem__`` with ``"category"`` is
+    intercepted; integer/slice indexing stays string indexing).
+    """
+
+    category: str
+
+    def __new__(cls, message: str, category: str) -> "CategorizedError":
+        if category not in VERIFY_CATEGORIES:
+            raise ValidationError(
+                f"CategorizedError: unknown category {category!r}; "
+                f"expected one of {', '.join(VERIFY_CATEGORIES)}"
+            )
+        obj = str.__new__(cls, message)
+        obj.category = category
+        return obj
+
+    def __getitem__(self, key: object) -> object:  # type: ignore[override]
+        if key == "category":
+            return self.category
+        return str.__getitem__(self, key)  # type: ignore[arg-type]
+
+    def get(self, key: object, default: object = None) -> object:
+        """``error.get("category")`` convenience (dict-like access)."""
+        if key == "category":
+            return self.category
+        return default
+
+    def to_dict(self) -> dict:
+        """Return ``{"error": message, "category": category}``."""
+        return {"error": str(self), "category": self.category}
+
+
+def _error_category(message: str) -> str:
+    """Best-effort category for a bare verify message (prefix/keyword rules)."""
+    if message.startswith("chain:"):
+        return "chain"
+    if message.startswith("snapshot:"):
+        return "snapshot"
+    if "knowledge pin" in message:
+        return "knowledge"
+    if "signature" in message or "unverifiable" in message or "not in keyring" in message:
+        return "signatures"
+    return "entries"
 
 Clock = Callable[[], str]
 AddressLike = "Address | str | tuple[int, int, int]"
@@ -916,6 +999,240 @@ class Registry:
             f"entry {address}: put could not commit after one CAS retry"
         )
 
+    def put_batch(
+        self,
+        entries: Iterable[Entry | dict],
+        *,
+        atomic: bool = True,
+        actor: str = DEFAULT_ACTOR,
+    ) -> dict:
+        """Commit many entries in one locked batch (WORK022).
+
+        Every entry is coerced and pre-validated *before any append*: version
+        monotonicity against the live set (the WORK016 tombstone rule --
+        tombstoned addresses are not live, so the version gate does not pin
+        them), signature verification via the same gate :meth:`put` uses,
+        content-hash sealing, and duplicate-address rejection (a repeated
+        address inside the batch is rejected, first occurrence wins in
+        partial mode).  The accepted entries are then appended under one
+        hold of the store's single-writer lock as one contiguous event
+        group (consecutive ``seq`` values) sharing one ``batch_id`` --
+        stamped as an additive event key (the chain hash covers it, so it
+        is tamper-evident, and ``_verify_events`` tolerates extra keys) --
+        and the snapshot checkpoint is flushed once for the whole batch.
+
+        ``atomic=True`` (default) is all-or-nothing: any validation or
+        signature failure raises the first failure's exception and *nothing*
+        is appended -- event count and snapshot hash are unchanged.
+        ``atomic=False`` is the partial-recovery mode: valid entries commit
+        and failures are returned per-entry; the chain verifies exactly as
+        after sequential ``put`` calls.
+
+        Returns ``{"schema": "core3.batch-put/1", "atomic": bool,
+        "actor", "batch_id", "applied": [addresses in commit order],
+        "rejected": [{"address", "error"}...], "events_appended": int,
+        "seqs": [first, last] or None, "entries": [(sealed entries...)]}``.
+        A rejected entry whose address cannot even be coerced reports
+        ``address=None``; ``error`` is ``str(exception)``.  An empty batch
+        commits nothing and still returns a report with ``batch_id=None``.
+        Duplicates inside the batch are rejected in *both* modes (in atomic
+        mode the batch raises before appending).
+
+        No async write queue is provided (deferred, WORK022): the store
+        lock + CAS already serialize every writer, so a queue would only
+        add lifecycle/shutdown and ordering risks on top of a mechanism
+        that is already safe.
+        """
+        global _module_clock
+        _module_clock = self._clock  # duration TTLs resolve on this clock
+        if not isinstance(actor, str) or not actor.strip():
+            raise ValidationError("put_batch: actor must be a non-empty string")
+        if isinstance(entries, (str, bytes, dict)) or not isinstance(entries, Iterable):
+            raise ValidationError("put_batch: entries must be an iterable of Entry/mapping")
+        raw_items = list(entries)
+        atomic_flag = bool(atomic)
+
+        for attempt in range(2):
+            with self._store.locked():
+                if attempt == 0:
+                    try:
+                        self.reload()
+                    except NotFoundError:
+                        pass
+                applied: list[Entry] = []
+                rejected: list[dict] = []
+                seen_addresses: set[str] = set()
+                for raw in raw_items:
+                    address_of: str | None = None
+                    try:
+                        candidate = self._coerce_entry(raw)
+                        address_of = candidate.address
+                        if address_of in seen_addresses:
+                            raise ConflictError(
+                                f"put_batch: duplicate address {address_of} in batch"
+                            )
+                        seen_addresses.add(address_of)
+                        sealed = self._prepare_batch_entry(candidate)
+                    except Exception as exc:  # noqa: BLE001 - per-entry verdict collected below
+                        if atomic_flag:
+                            raise
+                        rejected.append(
+                            {"address": address_of, "error": str(exc)}
+                        )
+                        continue
+                    applied.append(sealed)
+
+                if not applied:
+                    return {
+                        "schema": BATCH_REPORT_SCHEMA,
+                        "atomic": atomic_flag,
+                        "actor": actor,
+                        "batch_id": None,
+                        "applied": [],
+                        "rejected": rejected,
+                        "events_appended": 0,
+                        "seqs": None,
+                        "entries": [],
+                    }
+
+                batch_id = uuid.uuid4().hex
+                stamp = self._clock()
+                start_seq: int | None = None
+                try:
+                    for sealed in applied:
+                        event = self._store.append(
+                            op="put",
+                            address=sealed.address,
+                            version=sealed.version,
+                            entry=sealed.to_dict(),
+                            actor=actor,
+                            at=stamp,
+                        )
+                        if start_seq is None:
+                            start_seq = int(event["seq"])
+                        last_seq = int(event["seq"])
+                except ConflictError:
+                    if attempt == 1:
+                        raise
+                    continue  # one CAS retry after reload, like put()
+                self._stamp_batch_tail(batch_id, start_seq, last_seq)
+                for sealed in applied:
+                    self._entries[sealed.address] = sealed
+                self._loaded_fingerprint = self._load_fingerprint()
+                self.clear_index_cache()
+                # One snapshot flush for the whole batch (WORK022): the
+                # checkpoint now names the post-batch seq exactly once.
+                try:
+                    self._store.flush_snapshot()
+                except Exception:  # noqa: BLE001 - deferred flush still reads correctly
+                    pass
+                return {
+                    "schema": BATCH_REPORT_SCHEMA,
+                    "atomic": atomic_flag,
+                    "actor": actor,
+                    "batch_id": batch_id,
+                    "applied": [entry.address for entry in applied],
+                    "rejected": rejected,
+                    "events_appended": len(applied),
+                    "seqs": [start_seq, last_seq],
+                    "entries": list(applied),
+                }
+        raise ConflictError(  # pragma: no cover - loop always returns or raises
+            "put_batch: batch could not commit after one CAS retry"
+        )
+
+    def _prepare_batch_entry(self, candidate: Entry) -> Entry:
+        """Seal one batch candidate exactly as :meth:`put` does (no append).
+
+        Version gate against the live set (tombstoned addresses are not
+        live, so re-putting them at any semver is allowed -- WORK016), then
+        created_at carry-over, sealing, and the signature gate.
+        """
+        address = candidate.address
+        existing = self._entries.get(address)
+        if (
+            existing is not None
+            and _semver_key(candidate.version) <= _semver_key(existing.version)
+        ):
+            raise ConflictError(
+                f"entry {address}: version {candidate.version} must be strictly greater "
+                f"than the stored version {existing.version}"
+            )
+        stamp = self._clock()
+        created_at = candidate.created_at or (
+            existing.created_at if existing is not None else ""
+        )
+        if not created_at:
+            created_at = stamp
+        sealed = replace(candidate, created_at=created_at, updated_at=stamp).seal()
+        self._require_signature(sealed)
+        return sealed
+
+    def _stamp_batch_tail(self, batch_id: str, first_seq: int, last_seq: int) -> None:
+        """Stamp ``batch_id`` onto the just-appended contiguous tail events.
+
+        Runs while the store lock is still held (the caller holds it for the
+        whole batch), so no other writer can interleave: the tail lines are
+        rewritten in place, one at a time, each gaining the additive
+        ``batch_id`` key and a recomputed chain hash.  Because the hash of
+        the first stamped event changes, every later event's ``prev`` must
+        be re-linked too -- the rewrite walks the batch in order, updating
+        ``prev``/``hash`` -- then the store's tail cache and fingerprint are
+        reseeded from the rewritten lines so subsequent appends stay O(1)
+        and chain onto the new head.  A rewrite failure raises
+        :class:`IntegrityError`; the exception propagates *after* the events
+        are durable, so ``put_batch`` does not report success for a batch
+        whose tail could not be stamped (the chain still verifies, un- or
+        partially stamped, and a retry via fingerprint-mismatch reseed
+        keeps serving correct state).
+        """
+        path = self._store.events_path
+        try:
+            lines = path.read_bytes().splitlines()
+        except OSError as exc:
+            raise IntegrityError(f"{path}: cannot read event tail for batch stamp: {exc}") from exc
+        non_blank = [i for i, raw in enumerate(lines) if raw.strip()]
+        tail_positions = non_blank[len(non_blank) - (last_seq - first_seq + 1):]
+        if len(lines) != len(non_blank):
+            # Blank interior lines would shift seq<->line mapping; refuse
+            # the in-place rewrite rather than corrupt the log.
+            raise IntegrityError(
+                f"{path}: blank lines in event log; batch_id stamp refused"
+            )
+        events: list[dict] = []
+        previous: str | None = None
+        for position in tail_positions:
+            event = strict_loads(lines[position].decode("utf-8"))
+            if int(event["seq"]) != first_seq + len(events):
+                raise IntegrityError(
+                    f"{path}: event seq {event['seq']!r} does not match tail "
+                    f"position; batch_id stamp refused"
+                )
+            event["batch_id"] = batch_id
+            if previous is not None:
+                event["prev"] = previous
+            if "hash" in event:
+                event["hash"] = hash_obj({k: v for k, v in event.items() if k != "hash"})
+            previous = str(event["hash"])
+            events.append(event)
+        try:
+            with path.open("wb") as handle:
+                prefix = lines[: tail_positions[0]] if tail_positions else []
+                for position, raw in enumerate(prefix):
+                    handle.write(raw + b"\n")
+                for event, position in zip(events, tail_positions):
+                    handle.write(canonical_bytes(event) + b"\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise IntegrityError(f"{path}: cannot rewrite event tail for batch stamp: {exc}") from exc
+        # Reseed the tail cache from the exact bytes now on disk.
+        try:
+            self._store._tail_fingerprint = None
+            self._store._seed_tail(self._store.read_events())
+        except Exception:  # noqa: BLE001 - next append falls back to full verified read
+            self._store._tail_fingerprint = None
+
     @staticmethod
     def _coerce_entry(value: Entry | dict) -> Entry:
         """Accept a validated Entry or a strict entry mapping."""
@@ -1270,11 +1587,27 @@ class Registry:
 
     # -- reporting -------------------------------------------------------- #
 
-    def verify_integrity(self) -> dict:
+    def verify_integrity(
+        self,
+        *,
+        parallel: bool = False,
+        workers: int = 4,
+        verify_manifest: dict | None = None,
+    ) -> dict:
         """Verify chain, snapshot, entries, and signatures; never raises.
 
         Returns ``{"ok": bool, "checks": {chain, snapshot, entries, signatures},
-        "errors": [...], "pending": int, "pending_addresses": [...]}``.
+        "errors": [...], "pending": int, "pending_addresses": [...],
+        "categories": {...}}``.  ``ok``/``checks``/``errors`` keep their
+        historical shapes exactly: ``errors`` entries are strings (a
+        :class:`CategorizedError` ``str`` subclass carrying an additive
+        ``category``), so every existing substring/equality test passes
+        unchanged.  The additive ``categories`` summary maps each of
+        ``chain``/``snapshot``/``entries``/``signatures``/``knowledge`` to
+        ``{"ok": bool, "count": int, "errors": [...]}`` -- knowledge pin
+        failures are split out of ``entries`` for reporting but still fail
+        the ``entries`` check exactly as before.
+
         Content hashes and the event chain are always checked.  When no key is
         available, any ``signed`` entry makes the signatures check fail closed
         (``signatures=False``, ``ok=False``): a consistent-but-forged registry
@@ -1293,20 +1626,48 @@ class Registry:
         Knowledge pins must also resolve inside the registry root
         (WORK013/F-04): a pin escaping via symlink/junction fails the
         ``entries`` check as ``knowledge pin ... escapes root``.
+
+        WORK022 additions (all opt-in, verdict-identical):
+
+        * ``parallel=True, workers=N`` runs the per-entry signature sweep
+          on a ``ThreadPoolExecutor`` with ``N`` workers; results are
+          collected in address order, so the verdict, error strings and
+          order are identical to the sequential default.  Invalid
+          ``workers`` values raise :class:`ValidationError`.
+        * ``verify_manifest=<manifest dict>`` enables the checkpoint-aware
+          fast path: when the supplied manifest's head matches the live
+          chain head and its segment checkpoints verify (per-segment
+          merkle roots recomputed), the chain check trusts the checkpoint
+          and re-verifies only the open tail segment.  Any mismatch,
+          staleness or absent manifest falls back to the full path -- the
+          verdict is identical either way (a tampered log never passes on
+          a stale manifest: the head check forces the full path).
         """
+        if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+            raise ValidationError(
+                f"verify_integrity: workers must be a positive int, got {workers!r}"
+            )
         checks = {"chain": False, "snapshot": False, "entries": False, "signatures": False}
-        errors: list[str] = []
+        errors: list[CategorizedError] = []
         seen: set[str] = set()
 
-        def note(message: str) -> None:
+        def note(message: str, category: str | None = None) -> None:
             if message not in seen:
                 seen.add(message)
-                errors.append(message)
+                errors.append(
+                    CategorizedError(message, category or _error_category(message))
+                )
+
+        def _chain_ok() -> bool:
+            if verify_manifest is not None and self._verify_via_manifest(verify_manifest):
+                return True
+            self._store.verify_chain()
+            return True
 
         try:
-            self._store.verify_chain()
+            _chain_ok()
         except Exception as exc:  # noqa: BLE001 - a report must never raise
-            note(f"chain: {exc}")
+            note(f"chain: {exc}", "chain")
         else:
             checks["chain"] = True
 
@@ -1320,19 +1681,27 @@ class Registry:
             if recorded != replayed:
                 raise IntegrityError("snapshot diverges from the event log replay")
         except Exception as exc:  # noqa: BLE001
-            note(f"snapshot: {exc}")
+            note(f"snapshot: {exc}", "snapshot")
         else:
             checks["snapshot"] = True
 
-        entry_errors: list[str] = []
+        entry_errors: list[CategorizedError] = []
         for address in sorted(self._entries, key=address_sort_key):
             entry = self._entries[address]
             if entry.address != address:
-                entry_errors.append(f"entry {address}: declares address {entry.address}")
+                entry_errors.append(
+                    CategorizedError(
+                        f"entry {address}: declares address {entry.address}", "entries"
+                    )
+                )
             if not entry.content_hash:
-                entry_errors.append(f"entry {address}: missing content hash")
+                entry_errors.append(
+                    CategorizedError(f"entry {address}: missing content hash", "entries")
+                )
             elif not entry.verify_content():
-                entry_errors.append(f"entry {address}: content hash mismatch")
+                entry_errors.append(
+                    CategorizedError(f"entry {address}: content hash mismatch", "entries")
+                )
             # Knowledge pins: recheck every non-empty pin against the file
             # under the registry root.  A drifted or deleted pinned file is
             # stale knowledge and must fail the entries check.
@@ -1347,13 +1716,19 @@ class Registry:
                     target = resolve_within_root(self.root, ref.ref, "knowledge pin")
                 except ValidationError:
                     entry_errors.append(
-                        f"entry {address}: knowledge pin {ref.ref!r} escapes root; "
-                        "pin unverifiable"
+                        CategorizedError(
+                            f"entry {address}: knowledge pin {ref.ref!r} escapes root; "
+                            "pin unverifiable",
+                            "knowledge",
+                        )
                     )
                     continue
                 except OSError as exc:
                     entry_errors.append(
-                        f"entry {address}: knowledge pin {ref.ref!r} unresolvable: {exc}"
+                        CategorizedError(
+                            f"entry {address}: knowledge pin {ref.ref!r} unresolvable: {exc}",
+                            "knowledge",
+                        )
                     )
                     continue
                 try:
@@ -1362,71 +1737,49 @@ class Registry:
                     exists = False
                 if not exists:
                     entry_errors.append(
-                        f"entry {address}: knowledge pin {ref.ref!r} file missing; pin unverifiable"
+                        CategorizedError(
+                            f"entry {address}: knowledge pin {ref.ref!r} file missing; pin unverifiable",
+                            "knowledge",
+                        )
                     )
                     continue
                 try:
                     actual = hash_file(target)
                 except OSError as exc:
-                    entry_errors.append(f"entry {address}: knowledge pin {ref.ref!r} unreadable: {exc}")
+                    entry_errors.append(
+                        CategorizedError(
+                            f"entry {address}: knowledge pin {ref.ref!r} unreadable: {exc}",
+                            "knowledge",
+                        )
+                    )
                     continue
                 if actual != ref.sha256:
-                    entry_errors.append(f"entry {address}: knowledge pin mismatch for {ref.ref!r}")
+                    entry_errors.append(
+                        CategorizedError(
+                            f"entry {address}: knowledge pin mismatch for {ref.ref!r}",
+                            "knowledge",
+                        )
+                    )
         if replayed is not None:
             in_memory = {address: entry.to_dict() for address, entry in self._entries.items()}
             if in_memory != replayed:
-                entry_errors.append("in-memory entries diverge from the event log replay")
+                entry_errors.append(
+                    CategorizedError(
+                        "in-memory entries diverge from the event log replay", "entries"
+                    )
+                )
         if entry_errors:
             for message in entry_errors:
-                note(message)
+                note(str(message), message.category)
         else:
             checks["entries"] = True
 
-        signature_errors: list[str] = []
-        signed_count = 0
-        for address in sorted(self._entries, key=address_sort_key):
-            entry = self._entries[address]
-            verified = entry.verified_by
-            if verified.status != "signed":
-                continue
-            signed_count += 1
-            sig = verified.sig or ""
-            ed_match = ED25519_SIG_PATTERN.match(sig)
-            if ed_match is not None:
-                # ed25519 extended scope: keyring only, fail closed when the
-                # named key is absent (never downgrade to the HMAC path).
-                public = self._keyring.get(ed_match.group(1))
-                if public is None:
-                    signature_errors.append(
-                        f"entry {address}: ed25519 key id {ed_match.group(1)!r} "
-                        "not in keyring; unverifiable (fail closed)"
-                    )
-                elif not _verify_ed25519_entry(entry, public):
-                    signature_errors.append(
-                        f"entry {address}: ed25519 signature does not match "
-                        "extended payload (provenance tamper or wrong key)"
-                    )
-                continue
-            if sig.startswith("ed25519:"):
-                signature_errors.append(f"entry {address}: malformed ed25519 signature")
-                continue
-            if not _HASH_PATTERN.match(sig):
-                signature_errors.append(f"entry {address}: malformed signature")
-                continue
-            # Legacy HMAC scope (content_hash only), unchanged.
-            if self._key is not None and not verify_signature(
-                self._key, entry.content_hash, sig
-            ):
-                signature_errors.append(f"entry {address}: signature does not match content hash")
-        if signed_count and self._key is None and not self._keyring:
-            signature_errors.append(
-                f"no key loaded; {signed_count} signed entr"
-                + ("y" if signed_count == 1 else "ies")
-                + " unverifiable"
-            )
+        signature_errors, signed_count = self._signature_sweep(
+            parallel=bool(parallel), workers=workers
+        )
         if signature_errors:
             for message in signature_errors:
-                note(message)
+                note(str(message), message.category)
         else:
             checks["signatures"] = True
 
@@ -1435,12 +1788,25 @@ class Registry:
             for address in sorted(self._entries, key=address_sort_key)
             if _is_pending(self._entries[address])
         ]
+        # WORK022 additive per-category summary: each category carries
+        # {ok, count, errors[]}; knowledge errors are the pin subset of the
+        # entries failures (they still fail checks["entries"], unchanged).
+        categories: dict[str, dict] = {
+            name: {"ok": True, "count": 0, "errors": []} for name in VERIFY_CATEGORIES
+        }
+        for error in errors:
+            bucket = categories[error.category]
+            bucket["errors"].append(error)
+            bucket["count"] = len(bucket["errors"])
+        for bucket in categories.values():
+            bucket["ok"] = bucket["count"] == 0
         result: dict[str, Any] = {
             "ok": all(checks.values()),
             "checks": checks,
             "errors": errors,
             "pending": len(pending_addresses),
             "pending_addresses": pending_addresses,
+            "categories": categories,
         }
         # WORK016/F-05: additive tombstone visibility (present only when
         # tombstones exist); never affects ok/checks/errors.
@@ -1449,6 +1815,149 @@ class Registry:
             result["tombstoned"] = len(tombstoned)
             result["tombstoned_addresses"] = sorted(tombstoned, key=address_sort_key)
         return result
+
+    def _signature_sweep(
+        self, *, parallel: bool, workers: int
+    ) -> tuple[list[CategorizedError], int]:
+        """Check every signed entry's signature; return ``(errors, signed_count)``.
+
+        Extracted verbatim from the historical verify loop (same messages,
+        same order).  ``parallel=True`` fans the per-entry checks over a
+        ``ThreadPoolExecutor`` and collects them in the same sorted-address
+        order, so the verdict is identical; the default sequential path is
+        untouched.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        addresses = sorted(self._entries, key=address_sort_key)
+        signed_addresses = [
+            address
+            for address in addresses
+            if self._entries[address].verified_by.status == "signed"
+        ]
+        signed_count = len(signed_addresses)
+
+        def check(address: str) -> CategorizedError | None:
+            entry = self._entries[address]
+            verified = entry.verified_by
+            sig = verified.sig or ""
+            ed_match = ED25519_SIG_PATTERN.match(sig)
+            if ed_match is not None:
+                # ed25519 extended scope: keyring only, fail closed when the
+                # named key is absent (never downgrade to the HMAC path).
+                public = self._keyring.get(ed_match.group(1))
+                if public is None:
+                    return CategorizedError(
+                        f"entry {address}: ed25519 key id {ed_match.group(1)!r} "
+                        "not in keyring; unverifiable (fail closed)",
+                        "signatures",
+                    )
+                if not _verify_ed25519_entry(entry, public):
+                    return CategorizedError(
+                        f"entry {address}: ed25519 signature does not match "
+                        "extended payload (provenance tamper or wrong key)",
+                        "signatures",
+                    )
+                return None
+            if sig.startswith("ed25519:"):
+                return CategorizedError(
+                    f"entry {address}: malformed ed25519 signature", "signatures"
+                )
+            if not _HASH_PATTERN.match(sig):
+                return CategorizedError(
+                    f"entry {address}: malformed signature", "signatures"
+                )
+            # Legacy HMAC scope (content_hash only), unchanged.
+            if self._key is not None and not verify_signature(
+                self._key, entry.content_hash, sig
+            ):
+                return CategorizedError(
+                    f"entry {address}: signature does not match content hash",
+                    "signatures",
+                )
+            return None
+
+        errors: list[CategorizedError] = []
+        if parallel and signed_addresses:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for result in pool.map(check, signed_addresses):
+                    if result is not None:
+                        errors.append(result)
+        else:
+            for address in signed_addresses:
+                result = check(address)
+                if result is not None:
+                    errors.append(result)
+        if signed_count and self._key is None and not self._keyring:
+            errors.append(
+                CategorizedError(
+                    f"no key loaded; {signed_count} signed entr"
+                    + ("y" if signed_count == 1 else "ies")
+                    + " unverifiable",
+                    "signatures",
+                )
+            )
+        return errors, signed_count
+
+    def _verify_via_manifest(self, manifest: dict) -> bool:
+        """Checkpoint-aware fast path (WORK022); True iff fully verified.
+
+        ``manifest`` is a ``core3.logmanifest/1`` mapping (see
+        :meth:`core3.store.RegistryStore.read_manifest`) or a
+        ``{"checkpoint_seq": N, "checkpoint_head": H}`` checkpoint claim.
+        The fast path is taken only when *every* anchor agrees with the
+        live log: the manifest head equals the current chain head, each
+        segment's recomputed merkle root and head match its log slice,
+        and the open tail's ``prev`` links into the last checkpoint.  Any
+        disagreement (stale head, tampered event, malformed manifest)
+        returns ``False`` and the caller runs the full ``verify_chain``
+        -- so the verdict is identical to the full path in all cases.
+        """
+        try:
+            events = self._store.read_events()
+            self._store._verify_events(events)
+            if not events:
+                return True
+            live_head = str(events[-1]["hash"])
+            checkpoint_seq: int | None = None
+            checkpoint_head: str | None = None
+            if isinstance(manifest, dict) and manifest.get("segments"):
+                if manifest.get("head") != live_head:
+                    return False
+                segments = self._store.segments(events)
+                claimed = manifest["segments"]
+                if len(segments) != len(claimed):
+                    return False
+                for actual, expect in zip(segments, claimed):
+                    for key in ("head", "merkle_root", "events"):
+                        if expect.get(key) != actual.get(key):
+                            return False
+                closed = [s for s in segments if s.get("checkpoint_hash")]
+                if closed:
+                    checkpoint_seq = int(closed[-1]["last_seq"])
+                    checkpoint_head = str(closed[-1]["checkpoint_hash"])
+            elif isinstance(manifest, dict) and "checkpoint_seq" in manifest:
+                checkpoint_seq = int(manifest["checkpoint_seq"])
+                checkpoint_head = str(manifest.get("checkpoint_head") or "")
+                if checkpoint_head != live_head and checkpoint_seq != len(events):
+                    return False
+                if checkpoint_seq < 0 or checkpoint_seq > len(events):
+                    return False
+                if checkpoint_seq < len(events):
+                    following = events[checkpoint_seq]
+                    if following.get("prev") != checkpoint_head:
+                        return False
+            else:
+                return False
+            # The tail from the checkpoint linked into the verified head
+            # above (_verify_events ran in full on this read); confirm the
+            # checkpoint really is a prefix boundary of the live chain.
+            if checkpoint_seq is not None and checkpoint_seq > 0:
+                if str(events[checkpoint_seq - 1]["hash"]) != checkpoint_head:
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 - any doubt falls back to the full path
+            return False
 
     def stats(self) -> dict:
         """Return counts over the current entries plus the snapshot hash.
@@ -1552,6 +2061,9 @@ __all__ = [
     "HMAC_METHOD",
     "JOURNAL_SCHEMA",
     "JOURNAL_TRAIN_SCHEMA",
+    "BATCH_REPORT_SCHEMA",
+    "VERIFY_CATEGORIES",
+    "CategorizedError",
     "Registry",
     "generate_key",
     "load_key",

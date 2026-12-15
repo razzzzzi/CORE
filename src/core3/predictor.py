@@ -44,10 +44,55 @@ where ``n`` is the number of retained outcomes, instead of the lifetime
 bucket counts.  Decay is derived from the stored outcomes on every
 ``predict`` -- nothing time-based is cached -- so it stays deterministic
 and replayable from state alone.  ``decay = 1`` (the default) is v1.
+
+Per-domain channel weights (WORK025, opt-in).  The constructor ``weights``
+mapping may carry ``"domain:<x>"`` keys (``x`` the positive-integer domain,
+i.e. the first address segment) whose values are partial channel-weight
+mappings merged over the resolved *global* weights when the queried block
+address is in that domain (see :meth:`NeedPredictor._effective_weights`).
+Validation matches the global channels exactly (positive finite numbers,
+unknown channels and malformed domain keys rejected).  Overrides are
+constructor configuration persisted in state only when non-default (the
+written schema stays ``core3.predictor/1`` and default ``to_dict`` shape
+is unchanged; v1/v2 files without config keys load exactly as before, and
+an explicit constructor ``weights`` kwarg wins over persisted values).
+With no overrides the merge is the WORK017/v1 merge bit-for-bit.
+
+Domain-aware prior (WORK025, opt-in).  ``domain_prior_min`` (default 0 =
+off) gates a per-domain replacement for the pooled ``global`` bucket: the
+merged prior counts needs consumed by distinct learned blocks in the
+queried domain, falling back to the pooled ``global`` counts when the
+domain has fewer than ``domain_prior_min`` distinct contributing blocks
+(sparse-domain fallback; see :meth:`NeedPredictor._domain_global_counts`).
+At the default 0 the pooled bucket is used exactly as before.
+
+Hybrid blend (WORK025).  :func:`blend_candidates` is a pure, deterministic
+blend of predictor probabilities with normalized retrieval text scores
+over the union of candidates (formula in its docstring; ``alpha`` is the
+retrieval weight).  :meth:`NeedPredictor.predict` accepts
+``retrieval_hits=``/``blend_alpha=`` (alias ``blend=``) and, when hits are
+supplied and the weight is > 0, replaces the channel probabilities with
+the blend before the floor/confidence gate.  The support and
+specific-match gates are unchanged, so low support still returns
+``mode="search"`` exactly as today; with no hits (or weight 0) the result
+is the pure channel prediction, bit-identical to WORK017.
+
+Idempotent journal feed (WORK025).  :meth:`NeedPredictor.learn_journal_lines`
+replays ``core3.journal/1`` lines with the same block derivation as
+``Registry.train_from_journal`` (block = ``hits[0]``, via
+``record_outcome`` -- no second learner), deduplicated by the SHA-256
+content hash of each line: feeding the same lines twice on one instance
+equals feeding them once (``to_dict`` equal).  The seen-hash set is
+in-memory only and is deliberately not persisted (persisting it would
+change the pinned ``/1`` write shape), so dedupe covers repeated feeds
+within one process lifetime; malformed, wrong-schema, no-hit and
+empty-consumed lines are skipped with returned warnings, mirroring
+``train_from_journal``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 import pathlib
 import re
@@ -80,8 +125,12 @@ SCHEMA = "core3.predictor/1"
 # ladder rungs.
 SCHEMA_V1 = "core3.predictor/1"
 SCHEMA_V2 = "core3.predictor/2"
-SCHEMA_LADDER = (SCHEMA_V1, SCHEMA_V2)
-_READABLE_SCHEMAS = (SCHEMA_V1, SCHEMA_V2)
+# WORK033 seam (WORK031): stamp-only v3 rung; ``_load_state`` ignores the
+# stamp beyond the readable-set check and ``_STATE_KEYS`` is unchanged, so
+# adding the rung is safe.  Writes still emit pinned v1 (``SCHEMA``).
+SCHEMA_V3 = "core3.predictor/3"
+SCHEMA_LADDER = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3)
+_READABLE_SCHEMAS = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3)
 OUTCOME_CAP = 100
 PROBABILITY_FLOOR = 0.05
 
@@ -102,6 +151,18 @@ DEFAULT_SMOOTHING_ALPHA = 0.0
 DEFAULT_DECAY = 1.0
 DEFAULT_OUTCOME_CAP = OUTCOME_CAP
 
+# WORK025 defaults: per-domain overrides/prior off unless configured, so
+# the default merge is the WORK017/v1 merge bit-for-bit.
+DEFAULT_DOMAIN_PRIOR_MIN = 0
+DEFAULT_BLEND_ALPHA = 0.5
+#: Outcome-journal schema replayed by ``NeedPredictor.learn_journal_lines``
+#: (written by ``Registry.record_retrieval``).  Kept as a predictor-local
+#: copy so this module never imports the registry (no import cycle, and
+#: the registry stays read-only for this work).
+JOURNAL_SCHEMA = "core3.journal/1"
+_DOMAIN_WEIGHT_KEY_PATTERN = re.compile(r"^domain:([1-9][0-9]*)$")
+_DOMAIN_KEY_PATTERN = re.compile(r"^[1-9][0-9]*$")
+
 _SECTION_PATTERN = re.compile(r"^[1-9][0-9]*\.[1-9][0-9]*$")
 _STATE_KEYS = (
     "schema",
@@ -113,20 +174,29 @@ _STATE_KEYS = (
     "by_tag",
     "global",
     "outcomes",
+    # WORK025 persisted config (additive; written only when non-default).
+    "weights",
+    "domain_weights",
+    "domain_prior_min",
 )
 
 __all__ = [
     "NeedPredictor",
     "Prediction",
+    "blend_candidates",
     "SCHEMA",
     "SCHEMA_LADDER",
     "SCHEMA_V1",
     "SCHEMA_V2",
+    "SCHEMA_V3",
     "DEFAULT_WEIGHTS",
+    "DEFAULT_BLEND_ALPHA",
+    "DEFAULT_DOMAIN_PRIOR_MIN",
     "DEFAULT_PROBABILITY_FLOOR",
     "DEFAULT_SMOOTHING_ALPHA",
     "DEFAULT_DECAY",
     "DEFAULT_OUTCOME_CAP",
+    "JOURNAL_SCHEMA",
     "OUTCOME_CAP",
     "PROBABILITY_FLOOR",
     "ADDRESS_WEIGHT",
@@ -218,24 +288,22 @@ def _clean_sections(value) -> dict[str, dict[str, int]]:
     return cleaned
 
 
-def _validate_weights(weights) -> dict[str, float]:
-    """Validate the channel-weight mapping; missing channels use defaults.
+def _clean_partial_weights(mapping, where: str) -> dict[str, float]:
+    """Validate supplied channel weights; return only the supplied channels.
 
     Each of ``address``/``section``/``tags``/``global`` must be a positive
     finite number when supplied.  Unknown keys are rejected so a typo such
     as ``{"tag": 0.4}`` fails loudly instead of silently keeping 0.4.
     """
-    cleaned = dict(DEFAULT_WEIGHTS)
-    if weights is None:
-        return cleaned
-    if not isinstance(weights, dict):
+    if not isinstance(mapping, dict):
         raise ValidationError(
-            f"NeedPredictor.weights: expected an object or None, got {type(weights).__name__}"
+            f"{where}: expected an object, got {type(mapping).__name__}"
         )
-    unknown = sorted(str(key) for key in weights if key not in DEFAULT_WEIGHTS)
+    unknown = sorted(str(key) for key in mapping if key not in DEFAULT_WEIGHTS)
     if unknown:
-        raise ValidationError(f"NeedPredictor.weights: unknown channel(s): {', '.join(unknown)}")
-    for channel, value in weights.items():
+        raise ValidationError(f"{where}: unknown channel(s): {', '.join(unknown)}")
+    cleaned: dict[str, float] = {}
+    for channel, value in mapping.items():
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
@@ -243,10 +311,92 @@ def _validate_weights(weights) -> dict[str, float]:
             or float(value) <= 0.0
         ):
             raise ValidationError(
-                f"NeedPredictor.weights[{channel!r}]: expected a positive finite number, "
+                f"{where}[{channel!r}]: expected a positive finite number, "
                 f"got {value!r}"
             )
         cleaned[channel] = float(value)
+    return cleaned
+
+
+def _validate_weights(
+    weights,
+) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
+    """Validate global channel weights plus per-domain overrides (WORK025).
+
+    The mapping may carry the four global channels (``address`` /
+    ``section`` / ``tags`` / ``global``), merged over
+    :data:`DEFAULT_WEIGHTS`, and ``"domain:<x>"`` keys (``x`` a positive
+    integer domain) whose values are partial channel-weight mappings
+    merged over the resolved global weights for block addresses in domain
+    ``x`` (see :meth:`NeedPredictor._effective_weights`).  Every supplied
+    value must be a positive finite number; unknown channels, malformed
+    domain keys (``"domain:*"`` with no ``<x>``) and non-mapping overrides
+    are rejected.
+
+    Returns ``(global_weights, domain_weights)`` where ``domain_weights``
+    maps domain strings to *partial* channel mappings (only supplied
+    channels).  With no ``domain:`` keys the second element is ``{}`` and
+    the first is exactly the WORK017 resolution.
+    """
+    where = "NeedPredictor.weights"
+    if weights is None:
+        return dict(DEFAULT_WEIGHTS), {}
+    if not isinstance(weights, dict):
+        raise ValidationError(
+            f"{where}: expected an object or None, got {type(weights).__name__}"
+        )
+    global_part: dict = {}
+    domain_weights: dict[str, dict[str, float]] = {}
+    for key, value in weights.items():
+        if isinstance(key, str) and key.startswith("domain:"):
+            match = _DOMAIN_WEIGHT_KEY_PATTERN.match(key)
+            if match is None:
+                raise ValidationError(
+                    f"{where}: invalid domain key {key!r}; "
+                    "expected 'domain:<positive integer>'"
+                )
+            if not isinstance(value, dict):
+                raise ValidationError(
+                    f"{where}[{key!r}]: expected an object of channel weights, "
+                    f"got {type(value).__name__}"
+                )
+            domain_weights[match.group(1)] = _clean_partial_weights(
+                value, f"{where}[{key!r}]"
+            )
+        else:
+            global_part[key] = value
+    resolved = dict(DEFAULT_WEIGHTS)
+    resolved.update(_clean_partial_weights(global_part, where))
+    return resolved, domain_weights
+
+
+def _validate_persisted_domain_weights(value) -> dict[str, dict[str, float]]:
+    """Validate a persisted ``domain_weights`` mapping (WORK025 loader).
+
+    Keys are domain strings (``"<x>"``; a ``"domain:<x>"`` prefix is also
+    accepted) and values are partial channel-weight mappings, validated
+    exactly like constructor overrides.
+    """
+    if not isinstance(value, dict):
+        raise ValidationError(
+            f"NeedPredictor.domain_weights: expected an object, got {type(value).__name__}"
+        )
+    cleaned: dict[str, dict[str, float]] = {}
+    for key, numbers in value.items():
+        domain = key[7:] if isinstance(key, str) and key.startswith("domain:") else key
+        if not isinstance(domain, str) or not _DOMAIN_KEY_PATTERN.match(domain):
+            raise ValidationError(
+                f"NeedPredictor.domain_weights: invalid domain key {key!r}; "
+                "expected a positive integer domain"
+            )
+        if not isinstance(numbers, dict):
+            raise ValidationError(
+                f"NeedPredictor.domain_weights[{key!r}]: expected an object of "
+                f"channel weights, got {type(numbers).__name__}"
+            )
+        cleaned[domain] = _clean_partial_weights(
+            numbers, f"NeedPredictor.domain_weights[{key!r}]"
+        )
     return cleaned
 
 
@@ -283,6 +433,14 @@ def _safe_section(value) -> str:
         return ""
 
 
+def _safe_domain(value) -> str:
+    """Return the domain (first segment) of ``value`` or ``""`` (WORK025)."""
+    try:
+        return str(parse_address(value).x) if value else ""
+    except ValidationError:
+        return ""
+
+
 def _validate_outcome_cap(value) -> int:
     """Validate the retained-outcome cap: a non-negative integer.
 
@@ -294,6 +452,187 @@ def _validate_outcome_cap(value) -> int:
             f"NeedPredictor.outcome_cap: expected a non-negative integer, got {value!r}"
         )
     return value
+
+
+def _validate_domain_prior_min(value) -> int:
+    """Validate the domain-prior gate: a non-negative integer (0 = off)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValidationError(
+            f"NeedPredictor.domain_prior_min: expected a non-negative integer, got {value!r}"
+        )
+    return value
+
+
+def _blend_address_of(item) -> str:
+    """Return the canonical address carried by one retrieval hit (WORK025)."""
+    entry = getattr(item, "entry", None)
+    if entry is not None and hasattr(entry, "address"):
+        return str(parse_address(entry.address))
+    if isinstance(item, dict):
+        nested = item.get("entry")
+        if nested is not None and hasattr(nested, "address"):
+            return str(parse_address(nested.address))
+        if "address" in item:
+            return str(parse_address(item["address"]))
+        raise ValidationError(
+            "blend_candidates: retrieval hit mapping needs 'address' or 'entry'"
+        )
+    if hasattr(item, "address"):
+        return str(parse_address(item.address))
+    raise ValidationError(
+        f"blend_candidates: cannot read an address from retrieval hit {item!r}"
+    )
+
+
+def _blend_text_score(item) -> float:
+    """Return the retrieval text score of one hit (WORK025).
+
+    ``components["text"]`` wins when present (the ``Scored`` shape from
+    :class:`core3.retrieval.Scored`); otherwise a ``text`` key, else the
+    hit ``score``.  Boosts (address/tag components) never enter the blend.
+    """
+    components = getattr(item, "components", None)
+    if isinstance(item, dict):
+        components = item.get("components", components)
+    if isinstance(components, dict) and components.get("text") is not None:
+        raw = components["text"]
+    elif isinstance(item, dict) and item.get("text") is not None:
+        raw = item["text"]
+    elif isinstance(item, dict) and item.get("score") is not None:
+        raw = item["score"]
+    else:
+        raw = getattr(item, "score", None)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValidationError(
+            f"blend_candidates: retrieval text score must be a number, got {raw!r}"
+        )
+    numeric = float(raw)
+    if not math.isfinite(numeric) or numeric < 0.0:
+        raise ValidationError(
+            f"blend_candidates: retrieval text score must be finite and >= 0, got {raw!r}"
+        )
+    return numeric
+
+
+def blend_candidates(predicted_probs, retrieval_results, alpha) -> dict[str, float]:
+    """Blend predictor probabilities with retrieval scores (WORK025).
+
+    Pure and deterministic: no predictor state is read or mutated.  Let
+    ``p`` be ``predicted_probs`` (address -> probability; needs missing on
+    a side get 0 there) L1-normalized to sum 1, and ``r`` the retrieval
+    text scores (``components["text"]`` when present, else the hit
+    ``score``) over the union of candidates, likewise L1-normalized
+    (duplicate addresses keep their largest text score; an all-zero
+    retrieval side stays all-zero).  With retrieval weight ``alpha`` in
+    [0, 1] the blended probability of need ``i`` is::
+
+        blended[i] = (1 - alpha) * p[i] + alpha * r[i]
+
+    returned ordered by probability descending with numeric-address
+    tie-breaking.  ``alpha=0`` returns the normalized predictor
+    distribution; ``alpha=1`` the normalized retrieval distribution.
+    ``retrieval_results`` accepts ``Scored``-like hits
+    (``.entry.address`` / ``.components["text"]`` / ``.score``), mappings
+    with ``address``/``entry`` plus ``text``/``score``/``components``, or
+    a mapping of address -> score / address -> ``{"text": ...}``.
+    Invalid addresses, non-finite or negative scores and ``alpha``
+    outside [0, 1] raise :class:`ValidationError`.
+    """
+    weight = _validate_unit_interval(
+        alpha, "blend_candidates.alpha", allow_zero=True
+    )
+    if predicted_probs is None:
+        predicted_probs = {}
+    if not isinstance(predicted_probs, dict):
+        raise ValidationError(
+            f"blend_candidates.predicted_probs: expected an object, "
+            f"got {type(predicted_probs).__name__}"
+        )
+    predictor_side: dict[str, float] = {}
+    for need, value in predicted_probs.items():
+        address = str(parse_address(need))
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValidationError(
+                f"blend_candidates.predicted_probs[{need!r}]: expected a "
+                f"number, got {value!r}"
+            )
+        numeric = float(value)
+        if not math.isfinite(numeric) or numeric < 0.0:
+            raise ValidationError(
+                f"blend_candidates.predicted_probs[{need!r}]: expected a "
+                f"finite number >= 0, got {value!r}"
+            )
+        predictor_side[address] = predictor_side.get(address, 0.0) + numeric
+    retrieval_side: dict[str, float] = {}
+    if retrieval_results is not None:
+        if isinstance(retrieval_results, dict):
+            items: list = []
+            for address, value in retrieval_results.items():
+                if isinstance(value, dict):
+                    hit = dict(value)
+                    hit.setdefault("address", address)
+                    items.append(hit)
+                else:
+                    items.append({"address": address, "score": value})
+        else:
+            try:
+                items = list(retrieval_results)
+            except TypeError as exc:
+                raise ValidationError(
+                    "blend_candidates.retrieval_results: expected an iterable "
+                    "of hits, a mapping, or None"
+                ) from exc
+        for item in items:
+            address = _blend_address_of(item)
+            score = _blend_text_score(item)
+            if address not in retrieval_side or score > retrieval_side[address]:
+                retrieval_side[address] = score
+
+    def _normalized(side: dict[str, float]) -> dict[str, float]:
+        total = sum(side.values())
+        if total <= 0.0:
+            return dict(side)
+        return {need: value / total for need, value in side.items()}
+
+    p_norm = _normalized(predictor_side)
+    r_norm = _normalized(retrieval_side)
+    union = sorted(set(p_norm) | set(r_norm), key=address_sort_key)
+    blended = {
+        need: (1.0 - weight) * p_norm.get(need, 0.0) + weight * r_norm.get(need, 0.0)
+        for need in union
+    }
+    ordered = sorted(
+        blended, key=lambda need: (-blended[need], address_sort_key(need))
+    )
+    return {need: blended[need] for need in ordered}
+
+
+def _journal_feed_addresses(value, where: str) -> list[str]:
+    """Canonicalize one journal address list (first-occurrence dedupe)."""
+    if value is None:
+        return []
+    if isinstance(value, (str, tuple)) or hasattr(value, "address") or hasattr(value, "entry"):
+        items: list = [value]
+    else:
+        try:
+            items = list(value)
+        except TypeError as exc:
+            raise ValidationError(f"{where}: expected a list of addresses") from exc
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for position, item in enumerate(items):
+        entry = getattr(item, "entry", None)
+        if entry is not None and hasattr(entry, "address"):
+            item = entry.address
+        try:
+            canonical = str(parse_address(item))
+        except ValidationError as exc:
+            raise ValidationError(f"{where}[{position}]: {exc}") from exc
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        cleaned.append(canonical)
+    return cleaned
 
 
 class NeedPredictor:
@@ -318,6 +657,16 @@ class NeedPredictor:
 
     ``min_support``/``threshold`` keep their v1 meaning and defaults.
     ``from_dict``/``load`` accept the same config kwargs.
+
+    WORK025 configuration (all keyword-only, all validated):
+
+    * ``weights`` may carry ``"domain:<x>"`` partial overrides (see
+      :func:`_validate_weights`); the full mapping is also persisted in
+      state when non-default.
+    * ``domain_prior_min`` -- distinct-block gate for the per-domain
+      prior (default 0 = off, pooled ``global`` bucket exactly as v1).
+    * ``blend_alpha`` -- retrieval weight used by :meth:`predict` when
+      ``retrieval_hits`` are supplied (default 0.5; ignored without hits).
     """
 
     def __init__(
@@ -331,6 +680,8 @@ class NeedPredictor:
         smoothing_alpha: float = DEFAULT_SMOOTHING_ALPHA,
         decay: float = DEFAULT_DECAY,
         outcome_cap: int = DEFAULT_OUTCOME_CAP,
+        domain_prior_min: int = DEFAULT_DOMAIN_PRIOR_MIN,
+        blend_alpha: float = DEFAULT_BLEND_ALPHA,
     ) -> None:
         """Create a predictor, optionally restoring a serialized state mapping."""
         if isinstance(min_support, bool) or not isinstance(min_support, int) or min_support < 0:
@@ -348,7 +699,14 @@ class NeedPredictor:
             )
         self.min_support = min_support
         self.threshold = float(threshold)
-        self.weights = _validate_weights(weights)
+        # WORK025: explicit (non-None) constructor config wins over any
+        # persisted config in `state`; consulted again in _load_state.
+        self._constructor_weights_given = weights is not None
+        self._constructor_domain_prior_given = domain_prior_min != DEFAULT_DOMAIN_PRIOR_MIN
+        if weights is not None:
+            self.weights, self.domain_weights = _validate_weights(weights)
+        else:
+            self.weights, self.domain_weights = dict(DEFAULT_WEIGHTS), {}
         self.probability_floor = _validate_unit_interval(
             probability_floor, "NeedPredictor.probability_floor", allow_zero=True
         )
@@ -357,6 +715,13 @@ class NeedPredictor:
         )
         self.decay = _validate_unit_interval(decay, "NeedPredictor.decay", allow_zero=False)
         self.outcome_cap = _validate_outcome_cap(outcome_cap)
+        self.domain_prior_min = _validate_domain_prior_min(domain_prior_min)
+        self.blend_alpha = _validate_unit_interval(
+            blend_alpha, "NeedPredictor.blend_alpha", allow_zero=True
+        )
+        # WORK025: content hashes of journal lines already fed through
+        # learn_journal_lines on this instance (idempotent replay).
+        self._journal_seen: set[str] = set()
         self._state = _empty_state()
         # Exact lifetime support counters (WORK017): rebuilt on load from
         # retained outcomes, then maintained incrementally by learn(), so
@@ -478,8 +843,82 @@ class NeedPredictor:
             for outcome in full_history
             if isinstance(outcome, dict)
         ]
+        # WORK025 persisted config (additive keys): validated exactly like
+        # constructor config.  An explicit constructor kwarg wins over the
+        # persisted value; a file without config keys loads exactly as
+        # before (v1 files predating WORK025).  A persisted "weights" key
+        # may be the full constructor mapping (including "domain:<x>"
+        # entries) or just the global channels.
+        if "weights" in data:
+            persisted_global, persisted_domains = _validate_weights(data["weights"])
+            if not self._constructor_weights_given:
+                self.weights = persisted_global
+                self.domain_weights = persisted_domains
+        if "domain_weights" in data:
+            persisted_overrides = _validate_persisted_domain_weights(
+                data["domain_weights"]
+            )
+            if not self._constructor_weights_given:
+                # Explicit persisted overrides win over any "weights" keys.
+                for domain, partial in persisted_overrides.items():
+                    self.domain_weights[domain] = partial
+        if "domain_prior_min" in data:
+            persisted_prior = _validate_domain_prior_min(data["domain_prior_min"])
+            if not self._constructor_domain_prior_given:
+                self.domain_prior_min = persisted_prior
 
     # -- learning --------------------------------------------------------- #
+
+    def _effective_weights(self, block: str) -> dict[str, float]:
+        """Return channel weights for ``block`` (WORK025 per-domain merge).
+
+        The block address's domain (first segment) selects any
+        ``domain:<x>`` partial override, merged over the resolved global
+        weights.  With no override for that domain the global mapping is
+        returned unchanged -- the WORK017/v1 path, bit-identical.
+        """
+        domain = str(parse_address(block).x)
+        override = self.domain_weights.get(domain)
+        if not override:
+            return self.weights
+        resolved = dict(self.weights)
+        resolved.update(override)
+        return resolved
+
+    def _resolve_weights(
+        self, block: str, *, channels: dict[str, float] | None = None
+    ) -> dict[str, float]:
+        """Return explicit ``channels`` or the effective weights (WORK025)."""
+        if channels is not None:
+            return channels
+        return self._effective_weights(block)
+
+    def _domain_global_counts(self, domain: str) -> dict[str, int]:
+        """Return ``need -> count`` over distinct learned blocks in ``domain``.
+
+        Counts each distinct learned block once per consumed need
+        (deduplicated within a block), derived from the exact lifetime
+        block list so support accounting survives outcome truncation.
+        """
+        counts: dict[str, int] = {}
+        seen_blocks: set[tuple[str, int]] = set()
+        for index, outcome in enumerate(getattr(self, "_support_blocks", None) or []):
+            if not isinstance(outcome, dict):
+                continue
+            block = outcome.get("block")
+            try:
+                block_domain = str(parse_address(block).x) if block else ""
+            except ValidationError:
+                block_domain = ""
+            if block_domain != domain:
+                continue
+            for need in outcome.get("consumed") or []:
+                key = (str(need), index)
+                if key in seen_blocks:
+                    continue
+                seen_blocks.add(key)
+                counts[str(need)] = counts.get(str(need), 0) + 1
+        return counts
 
     @staticmethod
     def _bump(bucket: dict[str, dict[str, int]], key: str, need: str) -> None:
@@ -561,6 +1000,9 @@ class NeedPredictor:
         *,
         tags: Iterable[str] = (),
         top_k: int = 8,
+        retrieval_hits=None,
+        blend_alpha=None,
+        blend=None,
     ) -> Prediction:
         """Predict the needs of a block address, merged from all evidence.
 
@@ -593,6 +1035,39 @@ class NeedPredictor:
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
             raise ValidationError(f"predict: top_k must be a non-negative integer, got {top_k!r}")
         canonical_tags = normalize_tags(tags)
+        # WORK025: retrieval weight for the hybrid blend (explicit
+        # blend=/blend_alpha= wins over the constructor default; 0 or no
+        # hits keeps the pure WORK017 channel prediction bit-identical).
+        requested_alpha = blend if blend is not None else blend_alpha
+        if requested_alpha is None:
+            requested_alpha = self.blend_alpha
+        effective_alpha = _validate_unit_interval(
+            requested_alpha, "NeedPredictor.blend_alpha", allow_zero=True
+        )
+        effective_weights = self._effective_weights(block)
+        domain = str(parse_address(block).x)
+
+        # WORK025 domain-aware prior (opt-in): replaces the pooled global
+        # bucket when at least ``domain_prior_min`` distinct learned
+        # blocks in this domain contribute; sparse domains fall back to
+        # the pooled counts.  Off (0 = default) uses the pooled bucket.
+        domain_global_counts: dict[str, int] | None = None
+        if self.domain_prior_min > 0:
+            candidate_counts = self._domain_global_counts(domain)
+            contributing = len(
+                {
+                    index
+                    for index, outcome in enumerate(
+                        getattr(self, "_support_blocks", None) or []
+                    )
+                    if isinstance(outcome, dict)
+                    and outcome.get("block")
+                    and str(_safe_domain(outcome.get("block"))) == domain
+                    and (outcome.get("consumed") or [])
+                }
+            )
+            if contributing >= self.domain_prior_min and candidate_counts:
+                domain_global_counts = candidate_counts
 
         merged: dict[str, float] = {}
         specific_matches = 0
@@ -621,11 +1096,11 @@ class NeedPredictor:
                 outcome_tags = {str(tag) for tag in (outcome.get("tags") or [])}
                 channels = 0.0
                 if outcome_block == block:
-                    channels += self.weights["address"]
+                    channels += effective_weights["address"]
                 if outcome_section == section:
-                    channels += self.weights["section"]
-                channels += self.weights["tags"] * len(tag_set & outcome_tags)
-                channels += self.weights["global"]
+                    channels += effective_weights["section"]
+                channels += effective_weights["tags"] * len(tag_set & outcome_tags)
+                channels += effective_weights["global"]
                 if channels <= 0.0:
                     continue
                 if outcome_block == block or outcome_section == section or (tag_set & outcome_tags):
@@ -658,11 +1133,25 @@ class NeedPredictor:
                 if counts and specific:
                     specific_matches += 1
 
-            add(self._state["by_address"].get(block, {}), self.weights["address"], True)
-            add(self._state["by_section"].get(section, {}), self.weights["section"], True)
+            add(
+                self._state["by_address"].get(block, {}),
+                effective_weights["address"],
+                True,
+            )
+            add(
+                self._state["by_section"].get(section, {}),
+                effective_weights["section"],
+                True,
+            )
             for tag in canonical_tags:
-                add(self._state["by_tag"].get(tag, {}), self.weights["tags"], True)
-            add(self._state["global"], self.weights["global"], False)
+                add(self._state["by_tag"].get(tag, {}), effective_weights["tags"], True)
+            add(
+                domain_global_counts
+                if domain_global_counts is not None
+                else self._state["global"],
+                effective_weights["global"],
+                False,
+            )
 
         support = self._distinct_block_support(block, canonical_tags, predicted_needs=merged)
 
@@ -700,6 +1189,25 @@ class NeedPredictor:
         else:
             probabilities = {need: merged[need] / total for need in ordered}
         confidence = probabilities[ordered[0]]
+        # WORK025 hybrid blend (opt-in): when retrieval hits are supplied
+        # and the weight is > 0, replace the channel probabilities with
+        # blend_candidates() over the union before the floor/confidence
+        # gate.  Support and specific-match gates below are unchanged, so
+        # low support still returns mode="search" exactly as today.
+        if retrieval_hits is not None and effective_alpha > 0.0:
+            try:
+                hit_items = list(retrieval_hits)
+            except TypeError as exc:
+                raise ValidationError(
+                    "predict: retrieval_hits must be an iterable of hits or None"
+                ) from exc
+            if hit_items:
+                probabilities = blend_candidates(
+                    probabilities, hit_items, effective_alpha
+                )
+                ordered = list(probabilities)
+                confidence = probabilities[ordered[0]]
+
         predicted = [
             need for need in ordered if probabilities[need] >= self.probability_floor
         ][:top_k]
@@ -877,6 +1385,145 @@ class NeedPredictor:
             "hit_delta": self.hit_rate - before_hit,
         }
 
+    def learn_journal_lines(self, lines) -> dict:
+        """Replay outcome-journal lines idempotently (WORK025).
+
+        Each line is one ``core3.journal/1`` JSON object (the shape
+        ``Registry.record_retrieval`` writes); dicts are also accepted.
+        Lines are deduplicated by the SHA-256 of their canonical bytes
+        (``hashlib.sha256(canonical_bytes(...)``), so feeding the same
+        lines twice on this instance is exactly feeding them once --
+        ``to_dict`` equal.  The seen-hash set is in-memory only (see the
+        module docstring for why persistence is deferred).
+
+        Block derivation mirrors ``Registry.train_from_journal``
+        exactly: ``record_outcome(block=hits[0], consumed, tags=tags,
+        predicted=predicted)`` per line, in order -- no second learner.
+        Blank lines are ignored silently; malformed JSON, wrong/missing
+        schema, invalid addresses, no-hit lines and empty/self-only
+        ``consumed`` lines are skipped with a ``"line N: ..."`` warning
+        (``N`` 1-based within this call).  A non-iterable ``lines`` (or a
+        single string/dict) raises :class:`ValidationError`.
+
+        Returns ``{"trained": int, "skipped": int, "duplicates": int,
+        "warnings": [...]}`` where ``skipped`` counts malformed / no-hit /
+        empty lines and ``duplicates`` counts already-seen content
+        hashes (skipped silently, no warning).
+        """
+        schema = JOURNAL_SCHEMA
+        if lines is None or isinstance(lines, (str, bytes, dict)):
+            raise ValidationError(
+                "learn_journal_lines: expected an iterable of journal lines, "
+                f"got {type(lines).__name__}"
+            )
+        try:
+            raw_lines = list(lines)
+        except TypeError as exc:
+            raise ValidationError(
+                "learn_journal_lines: expected an iterable of journal lines"
+            ) from exc
+        trained = 0
+        skipped = 0
+        duplicates = 0
+        warnings: list[str] = []
+        for lineno, raw in enumerate(raw_lines, start=1):
+            # Resolve the line to a parsed value, then dedupe on its
+            # canonical content hash (string lines that parse to equal
+            # objects dedupe too -- content, not whitespace, is identity).
+            if isinstance(raw, dict):
+                data = raw
+                try:
+                    seen_key = hashlib.sha256(canonical_bytes(data)).hexdigest()
+                except ValidationError as exc:
+                    skipped += 1
+                    warnings.append(f"line {lineno}: malformed JSON: {exc}")
+                    continue
+            elif isinstance(raw, (str, bytes, bytearray)):
+                raw_text = (
+                    bytes(raw).decode("utf-8", errors="replace")
+                    if isinstance(raw, (bytes, bytearray))
+                    else raw
+                )
+                if not raw_text.strip():
+                    continue
+                try:
+                    data = strict_loads(raw_text)
+                    seen_key = hashlib.sha256(canonical_bytes(data)).hexdigest()
+                except ValidationError as exc:
+                    skipped += 1
+                    warnings.append(f"line {lineno}: malformed JSON: {exc}")
+                    continue
+            else:
+                skipped += 1
+                warnings.append(
+                    f"line {lineno}: expected a JSON line or object, "
+                    f"got {type(raw).__name__}"
+                )
+                continue
+            if seen_key in self._journal_seen:
+                duplicates += 1
+                continue
+            self._journal_seen.add(seen_key)
+            if not isinstance(data, dict):
+                skipped += 1
+                warnings.append(f"line {lineno}: expected a JSON object")
+                continue
+            actual_schema = data.get("schema")
+            if actual_schema != schema:
+                skipped += 1
+                warnings.append(
+                    f"line {lineno}: unsupported schema {actual_schema!r}; "
+                    f"expected {schema!r}"
+                )
+                continue
+            try:
+                hits = _journal_feed_addresses(
+                    data.get("hits"), f"line {lineno}: hits"
+                )
+                consumed = _journal_feed_addresses(
+                    data.get("consumed"), f"line {lineno}: consumed"
+                )
+                tags = _journal_feed_addresses(
+                    data.get("tags"), f"line {lineno}: tags"
+                )
+                predicted_raw = data.get("predicted")
+                predicted = (
+                    None
+                    if predicted_raw is None
+                    else _journal_feed_addresses(
+                        predicted_raw, f"line {lineno}: predicted"
+                    )
+                )
+            except ValidationError as exc:
+                skipped += 1
+                warnings.append(str(exc))
+                continue
+            if not hits:
+                skipped += 1
+                warnings.append(
+                    f"line {lineno}: no hits; block address underivable, skipped"
+                )
+                continue
+            if not consumed:
+                skipped += 1
+                warnings.append(f"line {lineno}: empty consumed, skipped")
+                continue
+            blocks_before = int(self._state["blocks"])
+            self.record_outcome(hits[0], consumed, tags=tags, predicted=predicted)
+            if int(self._state["blocks"]) > blocks_before:
+                trained += 1
+            else:
+                skipped += 1
+                warnings.append(
+                    f"line {lineno}: consumed cleans to empty (self-only), skipped"
+                )
+        return {
+            "trained": trained,
+            "skipped": skipped,
+            "duplicates": duplicates,
+            "warnings": warnings,
+        }
+
     # -- KPI properties --------------------------------------------------- #
 
     @property
@@ -895,7 +1542,7 @@ class NeedPredictor:
 
     def to_dict(self) -> dict:
         """Return a JSON-ready copy of the learned state."""
-        return {
+        state = {
             "schema": SCHEMA,
             "blocks": self._state["blocks"],
             "full_hits": self._state["full_hits"],
@@ -915,6 +1562,24 @@ class NeedPredictor:
             "global": dict(sorted(self._state["global"].items())),
             "outcomes": [dict(outcome) for outcome in self._state["outcomes"]],
         }
+        # WORK025: persist config only when non-default, so the default
+        # /1 write shape (and every pinned fixture) is unchanged.  The
+        # "weights" key carries the full constructor mapping (global
+        # channels plus "domain:<x>" partials) so a round trip restores
+        # both; "domain_weights" is written as the bare partial map.
+        if self.weights != DEFAULT_WEIGHTS or self.domain_weights:
+            combined = dict(self.weights)
+            for domain in sorted(self.domain_weights):
+                combined[f"domain:{domain}"] = dict(self.domain_weights[domain])
+            state["weights"] = combined
+            if self.domain_weights:
+                state["domain_weights"] = {
+                    domain: dict(self.domain_weights[domain])
+                    for domain in sorted(self.domain_weights)
+                }
+        if self.domain_prior_min != DEFAULT_DOMAIN_PRIOR_MIN:
+            state["domain_prior_min"] = self.domain_prior_min
+        return state
 
     @classmethod
     def from_dict(
@@ -928,13 +1593,18 @@ class NeedPredictor:
         smoothing_alpha: float = DEFAULT_SMOOTHING_ALPHA,
         decay: float = DEFAULT_DECAY,
         outcome_cap: int = DEFAULT_OUTCOME_CAP,
+        domain_prior_min: int = DEFAULT_DOMAIN_PRIOR_MIN,
+        blend_alpha: float = DEFAULT_BLEND_ALPHA,
     ) -> "NeedPredictor":
         """Restore a predictor from a serialized state mapping.
 
         Accepts both the v1 state shape (``core3.predictor/1``, the only
         shape ever written) and a same-keys ``core3.predictor/2`` mapping
         (tolerant read-back, WORK017).  Config kwargs mirror
-        :meth:`__init__` and default to the v1 behaviour.
+        :meth:`__init__` and default to the v1 behaviour.  WORK025
+        persisted ``weights``/``domain_weights``/``domain_prior_min``
+        keys (additive, written only when non-default) are honored --
+        an explicit constructor kwarg wins over the persisted value.
         """
         return cls(
             data,
@@ -945,6 +1615,8 @@ class NeedPredictor:
             smoothing_alpha=smoothing_alpha,
             decay=decay,
             outcome_cap=outcome_cap,
+            domain_prior_min=domain_prior_min,
+            blend_alpha=blend_alpha,
         )
 
     def save(self, path: pathlib.Path | str) -> None:
@@ -972,6 +1644,8 @@ class NeedPredictor:
         smoothing_alpha: float = DEFAULT_SMOOTHING_ALPHA,
         decay: float = DEFAULT_DECAY,
         outcome_cap: int = DEFAULT_OUTCOME_CAP,
+        domain_prior_min: int = DEFAULT_DOMAIN_PRIOR_MIN,
+        blend_alpha: float = DEFAULT_BLEND_ALPHA,
     ) -> "NeedPredictor":
         """Read a predictor state from a canonical JSON file.
 
@@ -996,4 +1670,6 @@ class NeedPredictor:
             smoothing_alpha=smoothing_alpha,
             decay=decay,
             outcome_cap=outcome_cap,
+            domain_prior_min=domain_prior_min,
+            blend_alpha=blend_alpha,
         )

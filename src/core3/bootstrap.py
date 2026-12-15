@@ -1,6 +1,7 @@
 """Seed -> registry -> CORE3 index: the deterministic build pipeline.
 
-The seed (``data/seed/entries.json``, schema ``core3.seed/1``) holds
+The seed (the bundled package seed ``core3/seed.json`` next to this
+module, schema ``core3.seed/1``) holds
 *provisional* entries: no timestamps, no content hash, and a pending
 verification stamp.  :func:`bootstrap` turns that seed into durable memory:
 
@@ -18,11 +19,12 @@ is skipped, so re-running with the same root, key, and clock appends no events,
 Seed resolution (when ``seed_file`` is None), in order:
 
 1. the bundled package seed ``seed.json`` next to this module
-   (:data:`PACKAGE_SEED_PATH`, the default in the shipped layout);
+   (:data:`PACKAGE_SEED_PATH`);
 2. ``<cwd>/examples/seed/entries.json`` when it exists (evaluated at call
    time, not import time, so a later ``chdir`` is honoured);
-3. the workspace-compat ``data/seed/entries.json`` relative to the
-   package parent (:data:`DEFAULT_SEED_PATH`).
+3. the workspace-compat path :data:`DEFAULT_SEED_PATH`
+   (``<package-parent>/data/seed/entries.json``), kept last and harmless
+   in the shipped layout where it does not exist.
 
 An explicit ``seed_file`` always wins and must exist.
 
@@ -50,7 +52,7 @@ from .address import DOMAINS, address_sort_key
 from .canonical import canonical_bytes, hash_file, sha256_hex, strict_loads, utc_now
 from .errors import ValidationError
 from .models import Entry, KnowledgeRef
-from .registry import KEY_FILE, Registry, generate_key, load_key, sign_entry
+from .registry import KEY_FILE, Registry, generate_key, load_key, sign_entry, verify_signature
 
 Clock = Callable[[], str]
 
@@ -64,31 +66,40 @@ INDEX_SCHEMA = "core3.index/1"
 #: returns the normalized v1 view).  ``core3.migrate`` can stamp v2 and back.
 SEED_SCHEMA_V1 = "core3.seed/1"
 SEED_SCHEMA_V2 = "core3.seed/2"
-SEED_SCHEMA_LADDER = (SEED_SCHEMA_V1, SEED_SCHEMA_V2)
+# WORK033 seam (WORK031): stamp-only v3 rung (``core3.migrate`` stamps it);
+# ``load_seed`` tolerates it and normalizes to the v1 view like v2.
+SEED_SCHEMA_V3 = "core3.seed/3"
+SEED_SCHEMA_LADDER = (SEED_SCHEMA_V1, SEED_SCHEMA_V2, SEED_SCHEMA_V3)
 #: Index ladder: v1 = full ``core3.index/1`` document; v2 = same top-level
 #: key set with the ``core3.index/2`` stamp (the WORK016 compact/slim mode
 #: stays ``compact=True`` orthogonal to the ladder).  ``generate_index``
 #: keeps emitting pinned v1; ``core3.migrate`` stamps v2 and back.
 INDEX_SCHEMA_V1 = "core3.index/1"
 INDEX_SCHEMA_V2 = "core3.index/2"
-INDEX_SCHEMA_LADDER = (INDEX_SCHEMA_V1, INDEX_SCHEMA_V2)
+# WORK033 seam (WORK031): stamp-only v3 rung.  ``generate_index`` keeps
+# emitting pinned v1; a v3-stamped index document is inert until regenerated.
+INDEX_SCHEMA_V3 = "core3.index/3"
+INDEX_SCHEMA_LADDER = (INDEX_SCHEMA_V1, INDEX_SCHEMA_V2, INDEX_SCHEMA_V3)
 
 #: WORK019: the one declared-optional tolerance for seed reads: a v2 seed
 #: may carry ``notes`` (free-form annotation, dropped on normalize).
-SEED_OPTIONAL_KEYS = ("notes",)
+#: WORK033: a seed *document* may additionally carry ``signature`` (detached
+#: ``{method, key_id, sig}``; verified on request -- see :func:`load_seed`)
+#: and ``version`` (the seed document version, used by merge tie-breaking).
+SEED_OPTIONAL_KEYS = ("notes", "signature", "version")
 
 #: WORK019: ``migrate`` report schema (shared with store/predictor).
 MIGRATE_REPORT_SCHEMA = "core3.migrate-report/1"
 
 DEFAULT_SEED_PATH = pathlib.Path(__file__).resolve().parent.parent / "data" / "seed" / "entries.json"
 
-# Package seed (WORK014/F-07): the shipped layout bundles the seed as
-# ``seed.json`` next to this module; the resolver checks it before the
-# cwd ``examples/`` candidate so a virgin boot does not depend on cwd.
-# The workspace-compat path (``data/seed/entries.json`` relative to the
-# package parent) remains as the last fallback via
-# :data:`DEFAULT_SEED_PATH`.
-PACKAGE_SEED_PATH = pathlib.Path(__file__).resolve().parent / "seed.json"
+# Package seed (WORK014/F-07; WORK035 shipped-layout fix): the shipped
+# layout has no ``<package-parent>/data/seed/entries.json`` -- the bundled
+# seed lives next to this module as ``seed.json`` (``src/core3/seed.json``).
+# The resolver below checks it before the cwd ``examples/`` candidate so a
+# virgin boot does not depend on cwd.  :data:`DEFAULT_SEED_PATH` is kept as
+# the last, workspace-compat arm only.
+PACKAGE_SEED_PATH = pathlib.Path(__file__).resolve().with_name("seed.json")
 
 
 def _examples_seed_path() -> pathlib.Path:
@@ -106,7 +117,7 @@ def _resolve_seed_path(seed_file: pathlib.Path | str | None) -> pathlib.Path:
        (``seed.json`` next to this module) when it exists;
     3. ``<cwd>/examples/seed/entries.json`` when it exists;
     4. :data:`DEFAULT_SEED_PATH` (the workspace-compat
-       ``data/seed/entries.json`` relative to the package parent) so the
+       ``<package-parent>/data/seed/entries.json`` path, kept last) so the
        caller fails with a clear "cannot read" error naming that path.
     """
     if seed_file is not None:
@@ -133,6 +144,13 @@ def _index_seed_meta_default() -> pathlib.Path | None:
 INDEX_JSON_NAME = "CORE3_INDEX.json"
 INDEX_MD_NAME = "CORE3_INDEX.md"
 INDEX_REGISTRY_PATH = "registry/registry.json"
+#: WORK033: incremental-index sidecar name (``<root>/index-state.json``).
+INDEX_STATE_NAME = "index-state.json"
+#: WORK033: entry-level additive keys tolerated on seed entries (and dropped
+#: on normalize, like the document-level ``notes``): ``changelog`` (list of
+#: ``{version, note}``) and ``supersedes`` (list of addresses).  Seed entries
+#: stay *provisional* (pending, unsigned); these are lifecycle annotations.
+SEED_ENTRY_OPTIONAL_KEYS = ("changelog", "supersedes")
 
 # Generated artifacts are never knowledge-pinned (see docs/ARCHITECTURE.md,
 # "Generated-artifact pin convention").  The index embeds the registry
@@ -285,13 +303,165 @@ def _provisional(entry: Entry, where: str) -> None:
         raise ValidationError(f"{where}: seed entries must not carry a signature")
 
 
-def load_seed(path: pathlib.Path | str) -> dict[str, Any]:
+def _validate_seed_entry_extras(item: dict, where: str) -> dict[str, Any]:
+    """Validate (and return) the additive seed-entry ``changelog`` /
+    ``supersedes`` annotations, when present (WORK033).
+
+    ``changelog`` is a list of ``{"version", "note"}`` records (both
+    non-empty strings; ``version`` must be a strict semver) and
+    ``supersedes`` is a list of non-empty address strings.  Absent keys are
+    fine (back-compat); malformed ones fail closed with the seed ``where``.
+    The validated annotations are returned so :func:`load_seed` can hand
+    them back under ``"entry_extras"`` without touching the pinned
+    ``Entry`` shape.
+    """
+    extras: dict[str, Any] = {}
+    if "changelog" in item:
+        raw = item["changelog"]
+        if not isinstance(raw, list):
+            raise ValidationError(
+                f"{where}.changelog: expected a list, got {type(raw).__name__}"
+            )
+        changelog: list[dict[str, str]] = []
+        for position, record in enumerate(raw):
+            rec_where = f"{where}.changelog[{position}]"
+            entry = _mapping(record, rec_where)
+            _reject_unknown(entry, ("version", "note"), rec_where)
+            _require_keys(entry, ("version", "note"), rec_where)
+            version = _text(entry["version"], f"{rec_where}.version")
+            _version_key(version)
+            note = _text(entry["note"], f"{rec_where}.note")
+            changelog.append({"version": version, "note": note})
+        extras["changelog"] = changelog
+    if "supersedes" in item:
+        supersedes = item["supersedes"]
+        if not isinstance(supersedes, list):
+            raise ValidationError(
+                f"{where}.supersedes: expected a list, got {type(supersedes).__name__}"
+            )
+        extras["supersedes"] = [
+            _text(ref, f"{where}.supersedes[{position}]")
+            for position, ref in enumerate(supersedes)
+        ]
+    return extras
+
+
+def _seed_signature_payload(seed: dict[str, Any]) -> bytes:
+    """Return the canonical bytes a detached seed signature covers.
+
+    The payload is the seed document minus its ``signature`` key, in
+    canonical form, so the signature binds the thesis, the index meta, the
+    (optional) document version, and every entry as written.
+    """
+    unsigned = {key: value for key, value in seed.items() if key != "signature"}
+    return canonical_bytes(unsigned)
+
+
+def _resolve_seed_key(
+    key: bytes | bytearray | memoryview | str | None,
+    *,
+    key_file: pathlib.Path | str | None,
+) -> bytes:
+    """Resolve the seed-signature verification key (WORK033).
+
+    An explicit ``key`` (bytes or 64-hex string) wins; otherwise ``key_file``
+    is loaded through the same ``_coerce_key`` validation as bootstrap.
+    """
+    if key is not None:
+        return _coerce_key(key)
+    if key_file is not None:
+        target = pathlib.Path(key_file)
+        try:
+            resolved = target.resolve(strict=True)
+        except OSError as exc:
+            raise ValidationError(f"load_seed: cannot read seed key {target}: {exc}") from exc
+        return load_key(resolved)
+    raise ValidationError(
+        "load_seed: seed signature verification requires key= (bytes/hex) or key_file="
+    )
+
+
+def verify_seed_signature(
+    seed: dict[str, Any],
+    *,
+    key: bytes | bytearray | memoryview | str | None = None,
+    key_file: pathlib.Path | str | None = None,
+) -> bool:
+    """Verify a seed document's detached ``signature`` (WORK033).
+
+    ``seed`` is a *raw* seed mapping (parsed JSON, e.g. ``strict_loads`` of
+    the file) carrying ``signature: {method, key_id, sig}``.  ``method`` must
+    be ``"hmac-sha256"`` (the local keyed verifier
+    :func:`core3.registry.verify_signature`); the signature covers the
+    canonical bytes of the document minus the ``signature`` key, hashed with
+    SHA-256 and then HMACed under the caller-supplied key (32-byte secret,
+    bytes or 64-hex string, or a ``key_file``).  ``key_id`` must match the
+    fingerprint of the supplied key (``sha256(key)`` hex, truncated to 16
+    chars -- the same fingerprint shape the export manifest uses), so a
+    signature made under a different key is rejected even before the HMAC.
+
+    Returns ``True`` only on a full match; a missing/malformed signature,
+    an unknown method, a mismatched ``key_id``, or a wrong key all return
+    ``False`` (never raise for a bad signature -- a *missing key argument*
+    raises :class:`ValidationError`, as that is a caller error).
+    """
+    if not isinstance(seed, dict):
+        raise ValidationError(
+            f"verify_seed_signature: expected a mapping, got {type(seed).__name__}"
+        )
+    signature = seed.get("signature")
+    if not isinstance(signature, dict):
+        return False
+    method = signature.get("method")
+    key_id = signature.get("key_id")
+    sig = signature.get("sig")
+    if method != "hmac-sha256" or not isinstance(key_id, str) or not isinstance(sig, str):
+        return False
+    resolved = _resolve_seed_key(key, key_file=key_file)
+    expected_key_id = sha256_hex(resolved)[:16]
+    if key_id != expected_key_id:
+        return False
+    digest = sha256_hex(_seed_signature_payload(seed))
+    return verify_signature(resolved, digest, sig)
+
+
+def load_seed(
+    path: pathlib.Path | str,
+    *,
+    merge: pathlib.Path | str | dict[str, Any] | None = None,
+    key: bytes | bytearray | memoryview | str | None = None,
+    key_file: pathlib.Path | str | None = None,
+    require_signature: bool = False,
+) -> dict[str, Any]:
     """Parse and strictly validate a ``core3.seed/1`` file.
 
     Returns a normalized seed: ``{"schema", "thesis", "index_meta", "entries"}``
     where ``entries`` is a list of validated :class:`core3.models.Entry` objects
     (sorted in file order) and ``index_meta`` is deep-copied, key-checked data
-    for the index renderer.
+    for the index renderer.  Additive WORK033 fields ride along without
+    changing the pinned shape: ``"version"`` (the optional seed-document
+    version, ``None`` when absent), ``"entry_extras"`` (per-address validated
+    ``changelog``/``supersedes`` annotations, when any entry carries them),
+    and ``"signature_verified"`` (``True``/``False``/``None`` -- ``None``
+    means "no signature, provisional", the pre-WORK033 behavior).
+
+    Seed lifecycle extras (WORK033, all tolerant/back-compat):
+
+    * an entry may carry ``changelog`` (``[{version, note}]``) and/or
+      ``supersedes`` (``[address]``) -- validated, then dropped from the
+      normalized ``Entry`` (the pinned entry shape is unchanged) and
+      reported under ``"entry_extras"`` keyed by address;
+    * the document may carry ``version`` (a strict semver) and a detached
+      ``signature`` ``{method, key_id, sig}`` -- when the caller passes
+      ``key=``/``key_file=`` the signature is verified via
+      :func:`verify_seed_signature`; with ``require_signature=True`` a
+      missing or invalid signature is an error, otherwise (the default) an
+      unsigned seed stays provisional exactly as before;
+    * ``merge=`` merges a second seed document (path or raw mapping) into
+      this one by address (see :func:`merge_seeds`): the higher entry
+      semver wins, equal-version conflicts with different content are an
+      error, and thesis/index_meta come from the higher document version
+      (missing = keep this document's).
 
     Rejected input: malformed JSON, unknown/missing top-level or nested keys,
     wrong types, an empty ``entries`` list, a duplicate address, or an entry
@@ -324,6 +494,12 @@ def load_seed(path: pathlib.Path | str) -> dict[str, Any]:
     thesis = _text(payload["thesis"], "seed.thesis")
     index_meta = _index_meta(payload["index_meta"])
 
+    # Optional seed-document version (WORK033): a strict semver when present.
+    doc_version: str | None = None
+    if "version" in payload:
+        doc_version = _text(payload["version"], "seed.version")
+        _version_key(doc_version)
+
     entries_raw = payload["entries"]
     if not isinstance(entries_raw, list):
         raise ValidationError(
@@ -333,22 +509,182 @@ def load_seed(path: pathlib.Path | str) -> dict[str, Any]:
         raise ValidationError("seed.entries: must contain at least one entry")
 
     entries: list[Entry] = []
+    entry_extras: dict[str, dict[str, Any]] = {}
     seen: set[str] = set()
     for position, item in enumerate(entries_raw):
         where = f"seed.entries[{position}]"
-        entry = Entry.from_dict(_mapping(item, where))
+        raw_entry = _mapping(item, where)
+        extras = _validate_seed_entry_extras(raw_entry, where)
+        core = {
+            key: value
+            for key, value in raw_entry.items()
+            if key not in SEED_ENTRY_OPTIONAL_KEYS
+        }
+        entry = Entry.from_dict(core)
         _provisional(entry, where)
         if entry.address in seen:
             raise ValidationError(f"{where}: duplicate address {entry.address}")
         seen.add(entry.address)
         entries.append(entry)
+        if extras:
+            entry_extras[entry.address] = extras
 
-    return {
+    seed: dict[str, Any] = {
         "schema": SEED_SCHEMA,
         "thesis": thesis,
         "index_meta": index_meta,
         "entries": entries,
+        "version": doc_version,
     }
+    if entry_extras:
+        seed["entry_extras"] = entry_extras
+
+    # Optional detached signature (WORK033): absent = provisional (the
+    # pre-WORK033 behavior).  A caller-supplied key verifies it; with no
+    # key the verdict stays ``None`` ("not checked") unless the caller
+    # demands a signature.
+    signature = payload.get("signature")
+    signature_verified: bool | None = None
+    if signature is not None:
+        if not isinstance(signature, dict):
+            raise ValidationError(
+                f"seed.signature: expected an object, got {type(signature).__name__}"
+            )
+        _reject_unknown(signature, ("method", "key_id", "sig"), "seed.signature")
+        _require_keys(signature, ("method", "key_id", "sig"), "seed.signature")
+        if key is not None or key_file is not None:
+            signature_verified = verify_seed_signature(payload, key=key, key_file=key_file)
+    elif require_signature:
+        raise ValidationError("seed.signature: required but absent (seed is provisional)")
+    if signature_verified is False and require_signature:
+        raise ValidationError("seed.signature: signature verification failed")
+    seed["signature_verified"] = signature_verified
+
+    if merge is not None:
+        seed = merge_seeds(seed, _load_merge_source(merge), base_version=doc_version)
+    return seed
+
+
+def _load_merge_source(merge: pathlib.Path | str | dict[str, Any]) -> dict[str, Any]:
+    """Load a merge source (path or raw mapping) via :func:`load_seed`.
+
+    ``load_seed`` takes a path, so a raw mapping is serialized canonically
+    to a temporary file and run through the same loader/validation.  Path
+    sources simply delegate to :func:`load_seed`.
+    """
+    if isinstance(merge, dict):
+        import tempfile
+
+        data = canonical_bytes(merge)
+        try:
+            with tempfile.TemporaryDirectory(prefix="core3-merge-") as td:
+                probe = pathlib.Path(td) / "merge-source.json"
+                probe.write_bytes(data)
+                return load_seed(probe)
+        except OSError:
+            # Fallback for restricted sandboxes where tempfile is denied:
+            # a deterministic plain dir under the current directory.
+            scratch = pathlib.Path.cwd() / ".core3-merge-tmp"
+            scratch.mkdir(parents=True, exist_ok=True)
+            probe = scratch / "merge-source.json"
+            probe.write_bytes(data)
+            return load_seed(probe)
+    return load_seed(merge)
+
+
+def _entry_merge_key(entry: Entry) -> str:
+    """Return the canonical content key used for equal-version conflicts."""
+    return canonical_bytes(entry.to_dict()).decode("utf-8")
+
+
+def merge_seeds(
+    base: dict[str, Any],
+    other: dict[str, Any],
+    *,
+    base_version: str | None = None,
+) -> dict[str, Any]:
+    """Merge two *normalized* seeds by address (WORK033 lifecycle).
+
+    Merge semantics (deterministic):
+
+    * entries merge by address -- the higher entry semver wins; an
+      equal-version pair with identical content is kept once, but an
+      equal-version pair with *different* content is an error
+      (``merge conflict``), never a silent pick;
+    * ``thesis`` / ``index_meta`` / document ``version`` come from the
+      seed with the higher document version; a missing document version
+      keeps the other seed's (``base_version`` is the explicit base
+      document version when ``base["version"]`` is not set);
+    * ``entry_extras`` (changelog/supersedes) merge per address with the
+      winning entry; a losing entry's extras survive only when the winner
+      carries none for that address.
+
+    Both inputs are normalized seeds as returned by :func:`load_seed`.
+    The result is a normalized seed (``schema``/``thesis``/``index_meta``/
+    ``entries``/``version``/``entry_extras``/``signature_verified``);
+    ``signature_verified`` is carried from ``base`` (the merged document
+    is a new document and has no signature of its own).
+    """
+    base_doc = base.get("version") or base_version
+    other_doc = other.get("version")
+    for label, value in (("base", base_doc), ("other", other_doc)):
+        if value is not None:
+            _version_key(value)
+    if base_doc is not None and other_doc is not None:
+        winner = other if _version_key(other_doc) > _version_key(base_doc) else base
+        doc_version = max(base_doc, other_doc, key=_version_key)
+    elif other_doc is not None:
+        winner, doc_version = other, other_doc
+    else:
+        winner, doc_version = base, base_doc
+
+    merged: dict[str, Entry] = {}
+    for entry in base["entries"]:
+        merged[entry.address] = entry
+    for entry in other["entries"]:
+        existing = merged.get(entry.address)
+        if existing is None:
+            merged[entry.address] = entry
+            continue
+        base_key, other_key = _version_key(existing.version), _version_key(entry.version)
+        if other_key > base_key:
+            merged[entry.address] = entry
+        elif other_key == base_key:
+            if _entry_merge_key(existing) != _entry_merge_key(entry):
+                raise ValidationError(
+                    f"merge_seeds: equal-version conflict at {entry.address} "
+                    f"(version {entry.version}); refusing to pick silently"
+                )
+        # lower semver in ``other`` loses silently (base keeps its entry)
+
+    base_extras = base.get("entry_extras") or {}
+    other_extras = other.get("entry_extras") or {}
+    extras: dict[str, dict[str, Any]] = {}
+    for address, entry in merged.items():
+        # The winner's extras win; fall back to the loser's only when the
+        # winner carries none for this address.
+        from_base = base_extras.get(address)
+        from_other = other_extras.get(address)
+        base_entry = next((e for e in base["entries"] if e.address == address), None)
+        other_entry = next((e for e in other["entries"] if e.address == address), None)
+        is_other_winner = other_entry is entry and base_entry is not entry
+        chosen = from_other if is_other_winner else from_base
+        if chosen is None:
+            chosen = from_other or from_base
+        if chosen:
+            extras[address] = chosen
+
+    result: dict[str, Any] = {
+        "schema": SEED_SCHEMA,
+        "thesis": winner["thesis"],
+        "index_meta": winner["index_meta"],
+        "entries": [merged[address] for address in sorted(merged, key=address_sort_key)],
+        "version": doc_version,
+        "signature_verified": base.get("signature_verified"),
+    }
+    if extras:
+        result["entry_extras"] = extras
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -635,11 +971,135 @@ def _index_seed_meta(seed_file: pathlib.Path | str | None) -> dict[str, Any]:
     return {"thesis": seed["thesis"], "index_meta": seed["index_meta"]}
 
 
+#: WORK033: incremental-index sidecar schema (``<root>/index-state.json``).
+INDEX_STATE_SCHEMA = "core3.index-state/1"
+
+
+def _address_sort_safe(address: str) -> tuple:
+    """Sort key tolerating unparseable addresses (falls back to text)."""
+    try:
+        return (0, address_sort_key(address))
+    except (ValidationError, TypeError, ValueError):
+        return (1, (str(address),))
+
+
+def _index_entries_by_address(index: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Map an index document's entries by address (later duplicates win)."""
+    result: dict[str, dict[str, Any]] = {}
+    for entry in index.get("entries") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("address"), str):
+            result[entry["address"]] = entry
+    return result
+
+
+def index_diff(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """Pure diff of two index documents by entry address (WORK033).
+
+    Returns ``{"added", "removed", "changed", ...}`` where the three lists
+    hold addresses sorted in numeric address order: ``added`` are in
+    ``new`` only, ``removed`` in ``old`` only, and ``changed`` are present
+    in both but with different canonical entry bytes.  Deltas ride along:
+    ``old_count``/``new_count``/``count_delta`` (entry counts),
+    ``registry_sha256_old``/``registry_sha256_new``/
+    ``registry_sha256_changed`` (snapshot pin movement), and ``unchanged``
+    (present in both with identical bytes).  ``generated_at`` never counts
+    as a change.  Non-mapping inputs raise :class:`ValidationError`.
+    """
+    for label, value in (("old", old), ("new", new)):
+        if not isinstance(value, dict):
+            raise ValidationError(
+                f"index_diff: {label} index must be a mapping, got {type(value).__name__}"
+            )
+    old_by = _index_entries_by_address(old)
+    new_by = _index_entries_by_address(new)
+    added = sorted(set(new_by) - set(old_by), key=_address_sort_safe)
+    removed = sorted(set(old_by) - set(new_by), key=_address_sort_safe)
+    changed: list[str] = []
+    unchanged: list[str] = []
+    for address in sorted(set(old_by) & set(new_by), key=_address_sort_safe):
+        if canonical_bytes(old_by[address]) == canonical_bytes(new_by[address]):
+            unchanged.append(address)
+        else:
+            changed.append(address)
+    old_registry = old.get("registry") if isinstance(old.get("registry"), dict) else {}
+    new_registry = new.get("registry") if isinstance(new.get("registry"), dict) else {}
+    old_sha = old_registry.get("sha256")
+    new_sha = new_registry.get("sha256")
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "unchanged": unchanged,
+        "old_count": len(old_by),
+        "new_count": len(new_by),
+        "count_delta": len(new_by) - len(old_by),
+        "registry_sha256_old": old_sha,
+        "registry_sha256_new": new_sha,
+        "registry_sha256_changed": old_sha != new_sha,
+    }
+
+
+#: Lead-routed alias: ``diff_index(old, new)`` (WORK033 item 2 spelling).
+diff_index = index_diff
+
+
+def _index_state_path(root: pathlib.Path) -> pathlib.Path:
+    """Return the incremental-index sidecar path under ``root``."""
+    return root / INDEX_STATE_NAME
+
+
+def _read_index_state(path: pathlib.Path) -> dict[str, Any] | None:
+    """Read the index-state sidecar, or ``None`` when absent/unreadable."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    try:
+        data = strict_loads(raw)
+    except (ValidationError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_index_state(path: pathlib.Path, state: dict[str, Any]) -> None:
+    """Write the index-state sidecar canonically (via ``_write_bytes``)."""
+    _write_bytes(path, canonical_bytes(state))
+
+
+def _registry_head_and_seq(registry: Registry) -> tuple[str, int | None]:
+    """Return ``(snapshot_hash, event_seq_or_None)`` for the sidecar."""
+    head = registry.snapshot_hash
+    seq: int | None = None
+    store = getattr(registry, "_store", None)
+    if store is not None:
+        try:
+            events = store.read_events()
+        except Exception:
+            events = None  # sidecar seq is best-effort provenance
+        if events is not None:
+            seq = len(events)
+    return head, seq
+
+
+def _index_state_for(registry: Registry, index: dict[str, Any]) -> dict[str, Any]:
+    """Build the ``index-state.json`` sidecar for a freshly built index."""
+    head, seq = _registry_head_and_seq(registry)
+    return {
+        "schema": INDEX_STATE_SCHEMA,
+        "head": head,
+        "seq": seq,
+        "generated_at": index.get("generated_at"),
+    }
+
+
 def generate_index(
     registry: Registry,
     *,
     seed_file: pathlib.Path | str | None = None,
     compact: bool = False,
+    incremental: bool = False,
+    root: pathlib.Path | str | None = None,
+    out_dir: pathlib.Path | str | None = None,
 ) -> dict[str, Any]:
     """Build the machine-readable ``core3.index/1`` document.
 
@@ -692,7 +1152,7 @@ def generate_index(
         index_entries.append(data)
 
     handoff = meta["index_meta"]["handoff"]
-    return {
+    document = {
         "schema": INDEX_SCHEMA,
         "generated_at": generated_at,
         "thesis": meta["thesis"],
@@ -719,6 +1179,72 @@ def generate_index(
             "expired": sum(1 for entry in entries if entry.is_expired(now=generated_at)),
         },
     }
+    if incremental:
+        document = _incremental_reuse(
+            registry, document, root=root, out_dir=out_dir, compact=compact
+        )
+    return document
+
+
+def _incremental_reuse(
+    registry: Registry,
+    fresh: dict[str, Any],
+    *,
+    root: pathlib.Path | str | None,
+    out_dir: pathlib.Path | str | None,
+    compact: bool,
+) -> dict[str, Any]:
+    """Swap the freshly built document's unchanged entries for the prior
+    index's entry blocks (WORK033 incremental path).
+
+    The prior document is read from ``<target>/CORE3_INDEX.json`` where
+    ``target`` is ``out_dir`` or ``root`` (``None`` -> incremental is a
+    no-op: there is nowhere to read a prior index from, so the full
+    document stands).  ``full`` entries are reused verbatim -- the exact
+    mapping objects parsed from the prior file -- whenever address and
+    canonical bytes match the fresh entry; added/changed entries use the
+    fresh mapping.  Per-address canonical bytes ending up identical is
+    the equivalence invariant the tests prove; ``generated_at`` rides
+    from the fresh document (the one permitted difference).
+    """
+    target = pathlib.Path(out_dir) if out_dir is not None else (
+        pathlib.Path(root) if root is not None else None
+    )
+    if target is None:
+        return fresh
+    prior_path = target / INDEX_JSON_NAME
+    try:
+        prior_raw = prior_path.read_bytes()
+    except OSError:
+        return fresh
+    try:
+        prior = strict_loads(prior_raw)
+    except (ValidationError, ValueError):
+        return fresh
+    if not isinstance(prior, dict):
+        return fresh
+    # A compact prior cannot blend with a full fresh document (and vice
+    # versa): entry shapes differ, so reuse would corrupt the shape.
+    # Detect by shape: slim entries lack ``need_profile``.
+    prior_entries = prior.get("entries") or []
+    if prior_entries and isinstance(prior_entries[0], dict):
+        prior_compact = "need_profile" not in prior_entries[0]
+        if prior_compact != compact:
+            return fresh
+    prior_by = _index_entries_by_address(prior)
+    if not prior_by:
+        return fresh
+    reused: list[dict[str, Any]] = []
+    for entry in fresh.get("entries") or []:
+        address = entry.get("address") if isinstance(entry, dict) else None
+        prior_entry = prior_by.get(address) if isinstance(address, str) else None
+        if prior_entry is not None and isinstance(entry, dict) and \
+                canonical_bytes(prior_entry) == canonical_bytes(entry):
+            reused.append(prior_entry)
+        else:
+            reused.append(entry)
+    fresh["entries"] = reused
+    return fresh
 
 
 # --------------------------------------------------------------------------- #
@@ -957,6 +1483,7 @@ def write_index(
     out_dir: pathlib.Path | str | None = None,
     seed_file: pathlib.Path | str | None = None,
     compact: bool = False,
+    incremental: bool = False,
 ) -> dict[str, Any]:
     """Write ``CORE3_INDEX.json`` and ``CORE3_INDEX.md`` and return artifacts.
 
@@ -967,21 +1494,64 @@ def write_index(
     ``compact=True`` (WORK016/F-23) writes the slim index (see
     :func:`generate_index`); the Markdown rendering tolerates slim entries
     (missing fields render blank).  Default ``False`` keeps the full index.
+
+    ``incremental=True`` (WORK033) enables the incremental path: the prior
+    index's unchanged entry blocks are reused byte-identically (see
+    :func:`generate_index`), and the ``index-state.json`` sidecar is
+    (re)written with the current snapshot head + event seq.  Binding R
+    fast path: when the sidecar head already equals the live snapshot
+    hash *and* the prior index's registry sha matches, the write is a
+    no-op -- both artifact files and the sidecar stay byte-identical
+    (``"unchanged": True`` in the result).  Default ``False`` keeps full
+    regeneration (but still refreshes the sidecar, so a later incremental
+    run can fast-path).  The sidecar lives next to the target directory
+    (``out_dir`` or ``root``); it is a derived cache, never an authority.
     """
-    index = generate_index(registry, seed_file=seed_file, compact=compact)
     target = pathlib.Path(out_dir) if out_dir is not None else pathlib.Path(root)
     json_path = target / INDEX_JSON_NAME
     md_path = target / INDEX_MD_NAME
+    state_path = target / INDEX_STATE_NAME
 
+    if incremental:
+        state = _read_index_state(state_path)
+        head, _seq = _registry_head_and_seq(registry)
+        if state is not None and state.get("head") == head:
+            try:
+                prior = strict_loads(json_path.read_bytes())
+            except (OSError, ValidationError, ValueError):
+                prior = None
+            if isinstance(prior, dict):
+                prior_registry = prior.get("registry") or {}
+                if prior_registry.get("sha256") == head:
+                    return {
+                        "json": str(json_path),
+                        "md": str(md_path),
+                        "sha256": prior_registry.get("sha256"),
+                        "index": prior,
+                        "unchanged": True,
+                        "incremental": True,
+                    }
+
+    index = generate_index(
+        registry,
+        seed_file=seed_file,
+        compact=compact,
+        incremental=incremental,
+        root=root,
+        out_dir=out_dir,
+    )
     json_bytes = canonical_bytes(index)
     _write_bytes(json_path, json_bytes)
     _write_bytes(md_path, render_index_md(index).encode("utf-8"))
+    _write_index_state(state_path, _index_state_for(registry, index))
 
     return {
         "json": str(json_path),
         "md": str(md_path),
         "sha256": sha256_hex(json_bytes),
         "index": index,
+        "unchanged": False,
+        "incremental": bool(incremental),
     }
 
 
@@ -994,17 +1564,26 @@ __all__ = [
     "INDEX_SCHEMA_LADDER",
     "INDEX_SCHEMA_V1",
     "INDEX_SCHEMA_V2",
+    "INDEX_SCHEMA_V3",
+    "INDEX_STATE_NAME",
+    "INDEX_STATE_SCHEMA",
     "LOOP_STEPS",
     "MIGRATE_REPORT_SCHEMA",
     "PACKAGE_SEED_PATH",
+    "SEED_ENTRY_OPTIONAL_KEYS",
     "SEED_OPTIONAL_KEYS",
     "SEED_SCHEMA",
     "SEED_SCHEMA_LADDER",
     "SEED_SCHEMA_V1",
     "SEED_SCHEMA_V2",
+    "SEED_SCHEMA_V3",
     "bootstrap",
+    "diff_index",
     "generate_index",
+    "index_diff",
     "load_seed",
+    "merge_seeds",
     "render_index_md",
+    "verify_seed_signature",
     "write_index",
 ]

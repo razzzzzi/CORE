@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.2.0 -- audit-v2 batch WORK022-WORK034
+
+- Atomic batch-put with partial-failure recovery and categorized
+  verify report (WORK022); pluggable scorer with stdlib
+  hashing-vector backend, sublinear TF-IDF, script-safe tokenizer
+  (WORK023); store segment GC, merkle-proof API, stdlib sqlite3
+  adapter `core3.store_sqlite.SqliteEventStore` (WORK024; standalone
+  adapter -- Registry injection seam deferred, see VERIFICATION).
+- Predictor per-domain channel weights + hybrid blend
+  `blend_candidates` (WORK025); workflow induction branching with
+  per-step confidence (WORK026); PRE_CONSTRUCT multi-agent handoff
+  + complexity-scaled budget (WORK027); ed25519 native libsodium
+  probe with pure-Python fallback (WORK028).
+- JSON Schema export (`core3.schemexport`), canonical selectable
+  hashes, address aliases, path-policy mounts (WORK029);
+  hierarchical agglomerative clustering + stability + incremental
+  recluster (WORK030); migration v2-to-v3 ladder, opt-in
+  auto-migrate-on-open, migration audit log (WORK031); metrics
+  per-block cost, significance testing, longitudinal history
+  (WORK032); incremental index + seed lifecycle, CLI REPL/completion
+  (WORK033). Integrator closeout (WORK034): `__init__` exports,
+  single batch re-pin, outcomes 7.5.1-7.5.13.
+- Deferred (owner decision): embedding/ANN/S3 backends, hardware
+  keys, async queue, HDBSCAN, interactive refinement, language
+  detection/lemmatization, trace integration, custom model fields.
+
+
 ## 1.1.0 — audit-fix batch WORK011–WORK021
 
 Security / integrity:

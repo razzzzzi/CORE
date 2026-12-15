@@ -64,6 +64,8 @@ python -m core3 import backup.zip --json                  # verify then install 
 python -m core3 workflow trajectory.json --json           # induce a routine from a trajectory
 python -m core3 preconstruct --result "R" --address 1.1.1 --tags 6.1.1 --out AGENTS.md --json
 python -m core3 migrate --root . --dry-run --json          # report schema migrations (v1<->v2 ladders); --apply to write
+python -m core3 repl                                       # interactive read-only shell (TTY-guarded; --allow-scripted for CI)
+python -m core3 completion bash                            # print shell completion script (bash|zsh|powershell)
 ```
 
 Every subcommand takes `--json` for canonical machine-readable output; run
@@ -184,7 +186,7 @@ trained state. Prep is allowed to know **most** needs, never all of them.
 - **The router defaults to TF-IDF, not embeddings.** It is lexical: shared
   tokens are required (a character n-gram fallback below the text floor
   rescues near-misses and CJK runs). BM25 is selectable per index/call but is
-  **not** the default (see `core3/retrieval.py`). It is deterministic and
+  **not** the default (see `src/core3/retrieval.py`). It is deterministic and
   offline by design, but a paraphrase with no shared vocabulary can miss.
   Address/tag boosts are small supplements, not semantic rescue.
 - **Prep knows most needs, not all.** `PRE_CONSTRUCT` and the rendered
@@ -202,17 +204,14 @@ trained state. Prep is allowed to know **most** needs, never all of them.
 
 ## Files and links
 
-- `CORE3_INDEX.md` — generated handoff (written by `bootstrap` / `index`;
-  not committed): thesis, loop, domain tables, how/what, traps. Entry point
-  with `AGENTS.md` (index wins for content, AGENTS wins for procedure):
-  read this first as the next agent.
+- `CORE3_INDEX.md` — generated handoff: thesis, loop, domain
+  tables, how/what, traps. Entry point with `AGENTS.md` (index wins for
+  content, AGENTS wins for procedure): read this first as the next agent.
 - [AGENTS.md](AGENTS.md) — operating instructions for the next similar-work
   subagent: the loop, query patterns, reuse rules, gates, sign/put, escalation.
 - [docs/CORE3_CONTRACT.md](docs/CORE3_CONTRACT.md) — authoritative interfaces and
   acceptance.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — data flow and module invariants.
-- [docs/SECURITY.md](docs/SECURITY.md) — threat model, key handling, verify semantics.
-- [docs/WORKFLOW.md](docs/WORKFLOW.md) — the WORKNNN drop protocol for humans.
 - [src/core3/seed.json](src/core3/seed.json) — the 17 provisional entries (bundled seed).
 
 Regenerate the index after any registry change:

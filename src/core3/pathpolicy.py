@@ -60,13 +60,69 @@ def check_syntactic_ref(value, where: str = "path") -> str:
     return value
 
 
-def resolve_within_root(root, ref: str, where: str = "path") -> pathlib.Path:
-    """Resolve ``root / ref`` and require containment under ``root``.
+def _mount_roots(allow_mounts, where: str) -> list[pathlib.Path]:
+    """Resolve and validate explicit allow-list mounts (WORK029).
+
+    Every mount must be an absolute path string/``Path``; relative mounts
+    are rejected because their meaning would depend on the caller's cwd.
+    Mounts are resolved (symlinks/junctions followed) exactly like the
+    workspace root, and returned in the order supplied.
+    """
+    if allow_mounts is None:
+        return []
+    roots: list[pathlib.Path] = []
+    for mount in allow_mounts:
+        if not isinstance(mount, (str, pathlib.Path)) or not str(mount).strip():
+            raise ValidationError(
+                f"{where}: allow_mounts entries must be absolute paths, got {mount!r}"
+            )
+        mount_path = pathlib.Path(mount)
+        if not mount_path.is_absolute():
+            raise ValidationError(
+                f"{where}: allow_mounts entry must be absolute, got {mount!r}"
+            )
+        try:
+            roots.append(mount_path.resolve())
+        except OSError as exc:
+            raise ValidationError(
+                f"{where}: cannot resolve allow_mount {mount!r}: {exc}"
+            ) from exc
+    return roots
+
+
+def resolve_within_root(
+    root,
+    ref: str,
+    where: str = "path",
+    *,
+    allow_mounts=None,
+    allowed_roots=None,
+) -> pathlib.Path:
+    """Resolve ``root / ref`` and require containment under an allowed root.
 
     ``Path.resolve()`` follows symlinks and Windows junctions, so escapes
     through either fail here.  Raises :class:`ValidationError` mentioning
     "escapes".
+
+    WORK029 additive allow-list mounts: ``allow_mounts`` (alias
+    ``allowed_roots``) is an optional iterable of *absolute* external roots
+    that are permitted in addition to ``root``.  A mount permits a ref only
+    when the symlink-resolved target stays under that mount root itself --
+    mounts never widen containment beyond their own resolved root, and
+    the syntactic ref rules (workspace-relative, no ``..``) apply in every
+    mode.  ``allow_mounts=None`` and ``()`` both mean "no mounts" and
+    reproduce the historical strict containment byte-for-byte.  Giving
+    both spellings at once is accepted only when they name the same set;
+    conflicting values raise instead of silently picking one.
     """
+    if allow_mounts is not None and allowed_roots is not None:
+        if [str(p) for p in allow_mounts] != [str(p) for p in allowed_roots]:
+            raise ValidationError(
+                f"{where}: allow_mounts and allowed_roots disagree; pass only one"
+            )
+    mounts = _mount_roots(
+        allow_mounts if allow_mounts is not None else allowed_roots, where
+    )
     check_syntactic_ref(ref, where)
     root_path = pathlib.Path(root)
     try:
@@ -74,6 +130,9 @@ def resolve_within_root(root, ref: str, where: str = "path") -> pathlib.Path:
         resolved = (root_path / ref).resolve()
     except OSError as exc:
         raise ValidationError(f"{where}: cannot resolve {ref!r}: {exc}") from exc
-    if not resolved.is_relative_to(resolved_root):
-        raise ValidationError(f"{where}: {ref!r} escapes the workspace root")
-    return resolved
+    if resolved.is_relative_to(resolved_root):
+        return resolved
+    for mount_root in mounts:
+        if resolved.is_relative_to(mount_root):
+            return resolved
+    raise ValidationError(f"{where}: {ref!r} escapes the workspace root")

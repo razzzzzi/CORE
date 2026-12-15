@@ -34,12 +34,185 @@ DOMAINS: dict[int, str] = {
     7: "meta",
 }
 
+#: WORK029: *advisory* domain aliases.  An alias is a human shorthand for a
+#: domain number (``"coding"`` for ``1``).  The registry is derived from
+#: :data:`DOMAINS` plus a small set of documented synonyms, and is advisory
+#: only: :meth:`Address.parse` still requires the strict canonical
+#: ``x.y.z`` numeric form and never accepts an alias, so stored addresses,
+#: tags, and predictions cannot drift in meaning.  Aliases resolve in one
+#: direction only (alias -> number); ``resolve_alias`` never invents a
+#: mapping for an unknown word.
+DOMAIN_ALIASES: dict[str, int] = {
+    **{name: number for number, name in DOMAINS.items()},
+    "code": 1,
+    "software": 1,
+    "programming": 1,
+    "dev": 1,
+    "design": 2,
+    "artwork": 2,
+    "creative": 2,
+    "docs": 3,
+    "documentation": 3,
+    "science": 3,
+    "metrics": 4,
+    "analytics": 4,
+    "tidy": 5,
+    "cleanup": 5,
+    "refactoring": 5,
+    "infra": 6,
+    "operations": 6,
+    "ops-infra": 6,
+    "knowledge": 7,
+    "memory": 7,
+    "meta-knowledge": 7,
+}
+
+
+def domain_aliases() -> dict[str, int]:
+    """Return a copy of the advisory alias -> domain number mapping.
+
+    Mutating the returned dict never affects the module registry.
+    """
+    return dict(DOMAIN_ALIASES)
+
+
+def domain_aliases_for(number: int) -> list[str]:
+    """Return every advisory alias that resolves to domain ``number``.
+
+    Aliases are returned sorted so callers get deterministic output.  An
+    unknown domain number yields an empty list (advisory help never
+    raises on a domain that simply has no aliases recorded).
+    """
+    if isinstance(number, bool) or not isinstance(number, int):
+        raise ValidationError(
+            f"domain_aliases_for: expected a positive integer, got {number!r}"
+        )
+    return sorted(alias for alias, target in DOMAIN_ALIASES.items() if target == number)
+
 
 def domain_name(x: int) -> str:
     """Return the domain label for a domain number, e.g. ``1 -> "coding"``."""
     if isinstance(x, bool) or not isinstance(x, int) or x <= 0:
         raise ValidationError(f"domain_name: expected a positive integer, got {x!r}")
     return DOMAINS.get(x, f"domain-{x}")
+
+
+def resolve_alias(value: str) -> int:
+    """Resolve an advisory domain alias to its domain number.
+
+    Accepts the canonical domain names from :data:`DOMAINS` and the
+    documented synonyms in :data:`DOMAIN_ALIASES`, case-insensitively and
+    ignoring surrounding whitespace.  Also accepts a numeric string naming
+    a known domain (``"1"`` -> ``1``) so hint plumbing can pass either
+    form.  Anything else raises :class:`ValidationError`: an advisory
+    helper must say "unknown" loudly rather than guessing a domain.
+    This helper is *not* used by :meth:`Address.parse`, whose strict
+    ``x.y.z`` contract is unchanged.
+    """
+    if isinstance(value, bool):
+        raise ValidationError(f"resolve_alias: expected a domain alias string, got {value!r}")
+    if isinstance(value, int):
+        if value in DOMAINS:
+            return value
+        raise ValidationError(f"resolve_alias: unknown domain number {value!r}")
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"resolve_alias: expected a domain alias string, got {value!r}")
+    key = value.strip().lower()
+    if key in DOMAIN_ALIASES:
+        return DOMAIN_ALIASES[key]
+    if key.isdigit():
+        number = int(key)
+        if number in DOMAINS:
+            return number
+    raise ValidationError(
+        f"resolve_alias: unknown domain alias {value!r}; "
+        f"known aliases: {', '.join(sorted(DOMAIN_ALIASES))}"
+    )
+
+
+def _coerce_advisory_address(value) -> str | None:
+    """Return the canonical string for ``value`` or ``None`` if unparseable.
+
+    Used only by the advisory parent check: an unparseable item is
+    reported as a warning by the caller, never raised from here.
+    """
+    try:
+        return str(Address.parse(value))
+    except Exception:
+        return None
+
+
+def parent_consistency(addresses) -> list[str]:
+    """Return advisory warnings for parent gaps in a set of addresses.
+
+    WORK029: ``addresses`` is any iterable of entry-ish addresses
+    (strings, :class:`Address` objects, or 3-tuples).  For each address
+    present in the set, its *section parent* ``x.y`` (e.g. ``1.2`` for
+    ``1.2.9``) and its *domain parent* ``x`` are considered "covered" when
+    at least one present address shares that section/domain.  An address
+    whose section has no sibling in the set is reported as a gap, as is
+    any item that cannot be parsed at all.  Callers may also supply parent
+    markers -- ``"x.y"`` strings naming a section or ``"x"`` strings naming
+    a domain -- which cover lone addresses under them; markers are advisory
+    tree nodes only and are never treated as stored addresses.
+
+    This check is advisory only: it never raises on bad input (unparseable
+    items become warnings), it mutates nothing, and :meth:`Address.parse`
+    remains the strict gate for anything that is actually stored.  The
+    point is to surface likely typos or missing siblings during review
+    (e.g. a lone ``2.7.1`` among ``1.x`` entries), not to enforce a
+    hierarchy the registry does not have -- sections with a single entry
+    are perfectly legitimate, so a lone-section warning is a prompt to
+    look, not an error.
+
+    Warnings are deduplicated and sorted for deterministic output.
+    """
+    if addresses is None:
+        return ["parent_consistency: no addresses supplied"]
+    try:
+        items = list(addresses)
+    except TypeError:
+        return [f"parent_consistency: addresses is not iterable: {addresses!r}"]
+    warnings: list[str] = []
+    parsed: dict[str, Address] = {}
+    # Parent markers: an ``"x.y"`` item names a section parent and an
+    # ``"x"`` item a domain parent.  They are advisory tree nodes supplied
+    # by the caller, never stored addresses; a lone address under a marked
+    # section parent is covered and draws no warning.
+    section_markers: set[str] = set()
+    domain_markers: set[str] = set()
+    for item in items:
+        if isinstance(item, str):
+            text = item.strip()
+            if text.count(".") == 0 and text.isdigit() and not text.startswith("0"):
+                domain_markers.add(text)
+                continue
+            if text.count(".") == 1 and all(part.isdigit() and not part.startswith("0") for part in text.split(".")):
+                section_markers.add(text)
+                continue
+        canonical = _coerce_advisory_address(item)
+        if canonical is None:
+            warnings.append(f"unparseable address (advisory): {item!r}")
+        else:
+            parsed[canonical] = Address.parse(canonical)
+    if not parsed:
+        return sorted(set(warnings)) if warnings else ["parent_consistency: empty address set"]
+    sections: dict[str, list[str]] = {}
+    for canonical, address in parsed.items():
+        sections.setdefault(address.section_key, []).append(canonical)
+    for canonical in sorted(parsed, key=address_sort_key):
+        address = parsed[canonical]
+        siblings = sections[address.section_key]
+        if len(siblings) == 1 and address.section_key not in section_markers:
+            warnings.append(
+                f"{canonical}: lone section {address.section_key} "
+                f"(domain {address.x} '{address.domain}') -- no sibling addresses in set"
+            )
+    return sorted(set(warnings))
+
+
+#: R-text spelling of the advisory parent check.
+check_parent_consistency = parent_consistency
 
 
 @dataclass(frozen=True, order=True)

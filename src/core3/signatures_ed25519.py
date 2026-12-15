@@ -2,20 +2,33 @@
 
 WORK012 implements the binding U-01 choice: a from-scratch, pure-Python
 Ed25519 (RFC 8032) signer/verifier over ``hashlib.sha512``, so third parties
-can verify a CORE3 entry with a public key alone.  There is deliberately **no
-optional native backend**: pure-Python signing is orders of magnitude slower
-than a native implementation (on the order of milliseconds per operation on
-CPython 3.12 -- see ``tests/test_work012.py`` timings), which is acceptable at
-registry scale (tens of entries), and a future native backend may replace the
-internals behind this same API without any schema change.
+can verify a CORE3 entry with a public key alone.  Pure-Python signing is
+orders of magnitude slower than a native implementation (on the order of
+milliseconds per operation on CPython 3.12 -- see ``tests/test_work028.py``
+timings), which is acceptable at registry scale (tens of entries).
+
+WORK028 adds an *opt-in* native backend behind this same API: at import the
+module probes for libsodium via ``ctypes`` (``crypto_sign_detached`` /
+``crypto_sign_seed_keypair`` / ``crypto_sign_verify_detached``; absence is
+cached and never raises, so sandboxes/CI without the library simply use the
+pure-Python path).  Backend selection is ``backend="auto|native|pure"`` per
+call, overridable with the ``CORE3_ED25519_BACKEND`` environment variable;
+``auto`` (the default when neither is given) means native-if-present.  The
+native path interoperates byte-identically with the pure path (Ed25519 is
+deterministic RFC 8032: same seeds derive the same public keys and produce
+the same 64-byte signatures either way), so stored keys/signatures never
+change meaning.  ``backend_info()`` reports which backend is in effect.
 
 Security honesty: this is a correctness-first reference-style implementation.
 Point arithmetic uses extended twisted-Edwards coordinates but Python big
 integers are not constant-time, so secret-scalar operations are *not* safe
-against timing/cache side channels.  Treat this as a local trust anchor for
-the CORE3 workspace (the role the legacy HMAC stood in for), not as a
-production identity system.  Seeds are secrets: never store them in entries,
-indexes, or logs.
+against timing/cache side channels.  The pure path is NOT constant-time; the
+native path's timing safety depends entirely on the installed libsodium, and
+the ``ctypes`` FFI itself is not a constant-time guarantee (buffer handling
+in Python is outside the native constant-time discipline).  Treat this as a
+local trust anchor for the CORE3 workspace (the role the legacy HMAC stood
+in for), not as a production identity system.  Seeds are secrets: never
+store them in entries, indexes, or logs.
 
 API
 ---
@@ -25,11 +38,13 @@ API
   ``key_id`` / hex conveniences.
 * ``generate_keypair() -> Ed25519KeyPair`` -- fresh keypair from
   ``os.urandom(32)``.
-* ``sign(key, msg) -> bytes64`` -- ``key`` may be an ``Ed25519KeyPair``, a
-  32-byte seed, a 64-byte expanded secret (``seed || public``, consistency
-  checked), or a 64-character hex seed string.  Raises
+* ``sign(key, msg, backend=None) -> bytes64`` -- ``key`` may be an
+  ``Ed25519KeyPair``, a 32-byte seed, a 64-byte expanded secret
+  (``seed || public``, consistency checked), or a 64-character hex seed
+  string.  ``backend`` is ``"auto"|"native"|"pure"`` (``None`` defers to the
+  ``CORE3_ED25519_BACKEND`` env var, then ``"auto"``).  Raises
   :class:`core3.errors.ValidationError` on malformed keys/messages.
-* ``verify(public, msg, sig) -> bool`` -- ``public`` may be 32 raw bytes, a
+* ``verify(public, msg, sig, backend=None) -> bool`` -- ``public`` may be 32 raw bytes, a
   64-hex public-key string, or an ``Ed25519KeyPair`` (its public half is
   used).  Following libsodium semantics, ``verify`` returns ``False`` for
   *any* malformed or invalid input (wrong lengths, non-canonical encodings,
@@ -40,6 +55,10 @@ API
   characters (8 bytes) of ``sha256(public_key)``.  Rotation works because a
   signature names its key id and verifiers keep a keyring of retired public
   keys (see :mod:`core3.registry`).
+* ``backend_info() -> dict`` -- ``{"backend", "constant_time", "native_available",
+  "requested", "library", "reason"}`` describing the effective backend and
+  why (the pure path is not constant-time; the native path depends on
+  libsodium -- see the honesty note above).
 * Hex helpers: ``keypair_from_hex``, ``seed_to_hex``, ``public_to_hex`` (and
   ``Ed25519KeyPair.seed_hex`` / ``.public_hex`` / ``.to_hex()``).
 
@@ -59,6 +78,8 @@ an entry from HMAC to ed25519 means signing a new (patch) version and
 """
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import hashlib
 import hmac as _hmac
 import os
@@ -69,6 +90,7 @@ from .errors import ValidationError
 
 __all__ = [
     "Ed25519KeyPair",
+    "backend_info",
     "generate_keypair",
     "key_id_of",
     "keypair_from_hex",
@@ -262,6 +284,196 @@ def _coerce_message(msg: object) -> bytes:
     raise ValidationError(f"ed25519 message must be bytes-like, got {type(msg).__name__}")
 
 
+# ---------------------------------------------------------------------------
+# Optional native (libsodium) backend -- WORK028.
+#
+# At import we probe for libsodium via ctypes and cache the outcome.  The
+# probe NEVER raises: sandboxes/CI commonly have no libsodium installed, in
+# which case the pure-Python RFC 8032 path above below (which is entirely
+# unchanged) is used.  The native path is only taken when the library is
+# present AND the backend selection resolves to it (per-call ``backend=``,
+# else the ``CORE3_ED25519_BACKEND`` env var, else ``"auto"`` =
+# native-if-present).  Honesty: the pure path is NOT constant-time, and the
+# native path's timing safety depends on libsodium -- the ctypes FFI layer
+# itself is not a constant-time guarantee.  See :func:`backend_info`.
+# ---------------------------------------------------------------------------
+
+_BACKEND_ENV = "CORE3_ED25519_BACKEND"
+_BACKENDS = ("auto", "native", "pure")
+_LIBNAMES = ("sodium", "libsodium.dll", "libsodium.so", "libsodium")
+
+# args/restype for the three detached APIs we depend on (libsodium
+# ``crypto_sign`` family: 32-byte seed/public, 64-byte secret/signature).
+_U64 = ctypes.c_ulonglong
+_PTR = ctypes.POINTER(ctypes.c_ubyte)
+_CRYPTO_SIGN_BYTES = 64
+_CRYPTO_SIGN_SECRETKEYBYTES = 64
+_CRYPTO_SIGN_PUBLICKEYBYTES = 32
+_CRYPTO_SIGN_SEEDBYTES = 32
+
+_arg_seed_keypair = [_PTR, _PTR]
+_arg_detached = [_PTR, ctypes.POINTER(_U64), _PTR, _U64, _PTR]
+_arg_verify = [_PTR, _PTR, _U64, _PTR]
+
+# (lib, reason): lib is None when libsodium is absent/broken.  ``reason``
+# explains the absence for backend_info(); the probe never raises.
+_native_lib = None
+_native_reason = "not probed"
+
+
+def _configure_native_symbols(lib) -> None:
+    """Set argtypes/restype on the three libsodium symbols (in place)."""
+    lib.crypto_sign_seed_keypair.argtypes = _arg_seed_keypair
+    lib.crypto_sign_seed_keypair.restype = ctypes.c_int
+    lib.crypto_sign_detached.argtypes = _arg_detached
+    lib.crypto_sign_detached.restype = ctypes.c_int
+    lib.crypto_sign_verify_detached.argtypes = _arg_verify
+    lib.crypto_sign_verify_detached.restype = ctypes.c_int
+
+
+def _get_native_lib():
+    """Return the probed libsodium handle, probing lazily if needed."""
+    global _native_lib, _native_reason
+    if _native_lib is not None or _native_reason != "not probed":
+        # Already probed (present, or resolved-as-absent with a reason).
+        return _native_lib
+    searched = []
+    try:
+        loader = ctypes.CDLL
+    except Exception:  # pragma: no cover - ctypes present by construction
+        _native_reason = "ctypes loader unavailable"
+        return None
+    for name in _LIBNAMES:
+        candidate = name
+        try:
+            located = ctypes.util.find_library(name)
+        except Exception:  # noqa: BLE001 - probe must never raise
+            located = None
+        if located:
+            candidate = located
+        searched.append(candidate)
+        try:
+            lib = loader(candidate)
+        except Exception:  # noqa: BLE001 - OSError etc.: try next name
+            continue
+        try:
+            lib.crypto_sign_detached
+            lib.crypto_sign_seed_keypair
+            lib.crypto_sign_verify_detached
+        except AttributeError:
+            continue  # not really libsodium (or too old): keep probing
+        try:
+            _configure_native_symbols(lib)
+        except Exception:  # noqa: BLE001 - odd fake/hand-rolled object
+            pass
+        _native_lib = lib
+        _native_reason = f"loaded {candidate}"
+        return lib
+    _native_reason = f"libsodium not found (tried: {', '.join(searched)})"
+    return None
+
+
+# Probe at import (cached); import NEVER fails when libsodium is absent.
+_get_native_lib()
+
+
+def _validate_backend(value) -> str:
+    """Return a normalized backend name or raise ValidationError."""
+    if value is None:
+        return "auto"
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _BACKENDS:
+            return normalized
+    raise ValidationError(
+        "ed25519 backend must be 'auto', 'native' or 'pure' "
+        f"(got {value!r})"
+    )
+
+
+def _requested_backend(backend) -> str:
+    """Resolve the effective request: explicit > env var > 'auto'."""
+    if backend is not None:
+        return _validate_backend(backend)
+    env = os.environ.get(_BACKEND_ENV)
+    if env is not None and env.strip() != "":
+        return _validate_backend(env)
+    return "auto"
+
+
+def backend_info(backend=None) -> dict:
+    """Describe the effective ed25519 backend.
+
+    Returns ``{"backend": "libsodium"|"pure-python", "constant_time": bool,
+    "native_available": bool, "requested": "auto"|"native"|"pure",
+    "library": <loaded name or None>, "reason": str}``.  The pure path is NOT
+    constant-time (``False``); the native libsodium path reports ``True``
+    only in the sense that libsodium's own operations are constant-time --
+    the ctypes FFI is not a constant-time guarantee.  ``backend`` (if given)
+    is the same per-call selection accepted by :func:`sign`/:func:`verify`;
+    otherwise the ``CORE3_ED25519_BACKEND`` env var (default ``"auto"``)
+    applies.  Absence of libsodium reports ``pure-python`` and never raises.
+    """
+    requested = _requested_backend(backend)
+    lib = _get_native_lib()
+    native_available = lib is not None
+    use_native = native_available and requested in ("auto", "native")
+    return {
+        "backend": "libsodium" if use_native else "pure-python",
+        "constant_time": bool(use_native),
+        "native_available": bool(native_available),
+        "requested": requested,
+        "library": _native_reason,
+        "reason": _native_reason,
+    }
+
+
+def _wants_native(backend) -> bool:
+    """True iff the selection resolves to native AND a library is probed."""
+    return _requested_backend(backend) in ("auto", "native") and _get_native_lib() is not None
+
+
+def _buf(data: bytes) -> "ctypes.Array":
+    """Return a mutable byte buffer holding ``data`` (non-empty safe)."""
+    return (ctypes.c_ubyte * max(1, len(data))).from_buffer_copy(data)
+
+
+def _native_keypair_from_seed(seed: bytes) -> bytes:
+    """Return the 32-byte public key derived natively from ``seed``."""
+    lib = _get_native_lib()
+    pk = (ctypes.c_ubyte * _CRYPTO_SIGN_PUBLICKEYBYTES)()
+    sk = (ctypes.c_ubyte * _CRYPTO_SIGN_SECRETKEYBYTES)()
+    rc = lib.crypto_sign_seed_keypair(pk, sk)
+    if rc != 0:
+        raise ValidationError("native ed25519 keypair derivation failed")
+    return ctypes.string_at(pk, _CRYPTO_SIGN_PUBLICKEYBYTES)
+
+
+def _native_sign(seed: bytes, public: bytes, message: bytes) -> bytes:
+    """Return the 64-byte detached signature from libsodium."""
+    lib = _get_native_lib()
+    sig = (ctypes.c_ubyte * _CRYPTO_SIGN_BYTES)()
+    siglen = _U64(0)
+    sk = _buf(seed + public)
+    msg = _buf(message) if message else _buf(b"\x00")
+    rc = lib.crypto_sign_detached(
+        sig, ctypes.byref(siglen), msg, _U64(len(message)), sk
+    )
+    if rc != 0:
+        raise ValidationError("native ed25519 signing failed")
+    return ctypes.string_at(sig, _CRYPTO_SIGN_BYTES)
+
+
+def _native_verify(public: bytes, message: bytes, sig: bytes) -> bool:
+    """Return True iff libsodium accepts ``sig`` (0) for ``public``/``message``."""
+    lib = _get_native_lib()
+    msg = _buf(message) if message else _buf(b"\x00")
+    rc = lib.crypto_sign_verify_detached(
+        _buf(sig), msg, _U64(len(message)), _buf(public)
+    )
+    return rc == 0
+
+
 @dataclass(frozen=True)
 class Ed25519KeyPair:
     """An ed25519 keypair: 32-byte public key and its 32-byte seed.
@@ -306,18 +518,30 @@ class Ed25519KeyPair:
         """Derive a keypair from a 64-hex-character seed string."""
         return keypair_from_hex(text)
 
-    def sign(self, msg: bytes | bytearray | memoryview) -> bytes:
+    def sign(self, msg: bytes | bytearray | memoryview, backend=None) -> bytes:
         """Sign ``msg`` with this keypair; returns 64 raw signature bytes."""
-        return sign(self, msg)
+        return sign(self, msg, backend=backend)
 
-    def verify(self, msg: bytes | bytearray | memoryview, sig: bytes) -> bool:
+    def verify(self, msg: bytes | bytearray | memoryview, sig: bytes, backend=None) -> bool:
         """Verify ``sig`` over ``msg`` under this keypair's public key."""
-        return verify(self.public, msg, sig)
+        return verify(self.public, msg, sig, backend=backend)
 
 
-def keypair_from_seed(seed: bytes | bytearray | memoryview) -> Ed25519KeyPair:
-    """Derive the ``Ed25519KeyPair`` for a 32-byte seed (RFC 8032 5.1.5)."""
+def keypair_from_seed(seed: bytes | bytearray | memoryview, backend=None) -> Ed25519KeyPair:
+    """Derive the ``Ed25519KeyPair`` for a 32-byte seed (RFC 8032 5.1.5).
+
+    ``backend`` selects the derivation path exactly like :func:`sign`
+    (default: env var, else ``"auto"``).  Either path returns the identical
+    public key -- Ed25519 key derivation is deterministic.
+    """
     raw = _as_bytes(seed, SECRET_SEED_LEN, "ed25519 seed")
+    if _wants_native(backend):
+        try:
+            public = _native_keypair_from_seed(raw)
+        except Exception:  # noqa: BLE001 - fall back to pure on any native fault
+            public = None
+        if public is not None:
+            return Ed25519KeyPair(public=public, seed=raw)
     a, _prefix = _expand_seed(raw)
     public = _encode_point(_scalarmult(_BASE, a))
     return Ed25519KeyPair(public=public, seed=raw)
@@ -366,14 +590,19 @@ def public_to_hex(public: bytes | bytearray | memoryview | str | Ed25519KeyPair)
 def sign(
     key: Union[Ed25519KeyPair, bytes, bytearray, memoryview, str],
     msg: bytes | bytearray | memoryview,
+    backend=None,
 ) -> bytes:
     """Return the 64-byte RFC 8032 signature of ``msg`` under ``key``.
 
     ``key`` may be an ``Ed25519KeyPair``, a 32-byte seed, a 64-byte
     ``seed || public`` expanded secret (consistency checked), or a 64-hex
-    seed string.  Raises :class:`ValidationError` on malformed input.
-    Signing is deterministic (RFC 8032 section 5.1.6).
+    seed string.  ``backend`` is ``"auto"|"native"|"pure"`` (see
+    :func:`backend_info`); ``None`` defers to the environment.  Raises
+    :class:`core3.errors.ValidationError` on malformed input.  Signing is
+    deterministic (RFC 8032 section 5.1.6): native and pure signatures for
+    the same key/message are byte-identical.
     """
+    _validate_backend(backend) if backend is not None else None
     message = _coerce_message(msg)
     if isinstance(key, Ed25519KeyPair):
         public = key.public
@@ -381,6 +610,13 @@ def sign(
     else:
         seed = _coerce_seed(key)
         public = None  # derived below from the expanded seed
+    if _wants_native(backend):
+        if public is None:
+            public = keypair_from_seed(seed, backend="native").public
+        try:
+            return _native_sign(seed, public, message)
+        except Exception:  # noqa: BLE001 - fall back to pure on any native fault
+            pass
     a, prefix = _expand_seed(seed)
     if public is None:
         public = _encode_point(_scalarmult(_BASE, a))
@@ -395,6 +631,7 @@ def verify(
     public: Union[bytes, bytearray, memoryview, str, Ed25519KeyPair],
     msg: bytes | bytearray | memoryview,
     sig: bytes | bytearray | memoryview | str,
+    backend=None,
 ) -> bool:
     """Return ``True`` iff ``sig`` is a valid signature of ``msg``.
 
@@ -402,6 +639,9 @@ def verify(
     wrong lengths, non-canonical point encodings, small-order points, or
     ``S >= L`` all fail closed.  ``sig`` may be 64 raw bytes or a 128-hex
     string; ``public`` may be 32 raw bytes, a 64-hex string, or a keypair.
+    ``backend`` selects the verification path (see :func:`backend_info`);
+    an invalid backend name also fails closed (``False``) rather than
+    raising.  A signature produced by either backend verifies under both.
     """
     try:
         pk = _coerce_public(public)
@@ -420,6 +660,11 @@ def verify(
             return False
         if len(sig_bytes) != SIGNATURE_LEN:
             return False
+        if _wants_native(backend):
+            try:
+                return bool(_native_verify(pk, message, sig_bytes))
+            except Exception:  # noqa: BLE001 - fall through to pure verify
+                pass
         S = int.from_bytes(sig_bytes[32:], "little")
         if S >= _L:
             return False
