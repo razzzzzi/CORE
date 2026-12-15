@@ -17,7 +17,7 @@ library object implementing the three ``crypto_sign`` symbols on top of the
 pure implementation.  Real-libsodium interop is therefore NOT proven here --
 see the module docstring / WORK028 report.
 
-Scratch roots live under plain ``tempfile/work028`` dirs (tempfile broken).
+Scratch roots live under plain ``.scratch/work028`` dirs (tempfile broken).
 """
 
 from __future__ import annotations
@@ -79,12 +79,14 @@ class _SavedBackend:
     def __enter__(self):
         self._lib = ed._native_lib
         self._reason = ed._native_reason
+        self._ok = ed._native_self_test_ok
         self._env = os.environ.get("CORE3_ED25519_BACKEND")
         return self
 
     def __exit__(self, *exc):
         ed._native_lib = self._lib
         ed._native_reason = self._reason
+        ed._native_self_test_ok = self._ok
         if self._env is None:
             os.environ.pop("CORE3_ED25519_BACKEND", None)
         else:
@@ -95,6 +97,7 @@ class _SavedBackend:
 def _reset_probe():
     ed._native_lib = None
     ed._native_reason = "not probed"
+    ed._native_self_test_ok = False
 
 
 class _FakeSodium:
@@ -110,12 +113,11 @@ class _FakeSodium:
     def __init__(self):
         self.calls = []
 
-        def seed_keypair(pk, sk):
+        def seed_keypair(pk, sk, seed_buf):
             self.calls.append("seed_keypair")
-            # The production wrapper passes empty buffers; the seed travels
-            # via a side channel set by the test (real libsodium derives pk
-            # from the seed embedded in sk -- here we stash it beforehand).
-            seed = self._seed
+            # Real libsodium derives pk/sk from the seed buffer passed as
+            # the third argument (audit F-01 fix: the seed must be passed).
+            seed = ctypes.string_at(seed_buf, 32)
             kp = ed.keypair_from_seed(seed, backend="pure")
             pk_bytes = kp.public
             sk_bytes = seed + pk_bytes
@@ -235,6 +237,7 @@ class EnvOverrideTests(unittest.TestCase):
         with _SavedBackend():
             ed._native_lib = fake
             ed._native_reason = "fake loaded"
+            ed._native_self_test_ok = True
             fake.set_seed(SEED_A)
             with mock.patch.dict(os.environ, {"CORE3_ED25519_BACKEND": "pure"}):
                 self.assertEqual(backend_info()["backend"], "pure-python")
@@ -249,6 +252,7 @@ class EnvOverrideTests(unittest.TestCase):
             fake = _fresh_fake()
             ed._native_lib = fake
             ed._native_reason = "fake loaded"
+            ed._native_self_test_ok = True
             fake.set_seed(SEED_A)
             with mock.patch.dict(os.environ, {"CORE3_ED25519_BACKEND": "native"}):
                 self.assertEqual(backend_info()["backend"], "libsodium")
@@ -269,6 +273,7 @@ class FakeNativeRoutingTests(unittest.TestCase):
         with _SavedBackend():
             ed._native_lib = fake
             ed._native_reason = "fake loaded"
+            ed._native_self_test_ok = True
             fake.set_seed(SEED_A)
             kp_native = keypair_from_seed(SEED_A, backend="native")
             self.assertIn("seed_keypair", fake.calls)
@@ -289,6 +294,7 @@ class FakeNativeRoutingTests(unittest.TestCase):
         with _SavedBackend():
             ed._native_lib = fake
             ed._native_reason = "fake loaded"
+            ed._native_self_test_ok = True
             for secret, public, message, signature in RFC8032_VECTORS:
                 seed = bytes.fromhex(secret)
                 fake.set_seed(seed)

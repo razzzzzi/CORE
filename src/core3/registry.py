@@ -71,6 +71,7 @@ import hmac
 import os
 import pathlib
 import re
+import sys
 import uuid
 from dataclasses import replace
 from datetime import timedelta
@@ -261,6 +262,21 @@ def generate_key(path: pathlib.Path | str) -> bytes:
             handle.write(key.hex())
     except OSError as exc:
         raise ValidationError(f"generate_key: cannot write {target}: {exc}") from exc
+    # Audit F-04/U-08: a signing key must not be created world-readable.
+    # POSIX: tighten to 0600 immediately.  Windows: ACLs are not settable
+    # portably here; warn instead of failing (the .gitignore entry and the
+    # load-time warning below are the portable mitigations).
+    if os.name == "posix":
+        try:
+            target.chmod(0o600)
+        except OSError:
+            pass
+    else:
+        print(
+            f"warning: created key at {target}; restrict its ACLs to the "
+            "current user (never commit core3.key)",
+            file=sys.stderr,
+        )
     return key
 
 
@@ -275,6 +291,19 @@ def load_key(path: pathlib.Path | str) -> bytes:
         raise ValidationError(f"load_key: cannot read {target}: {exc}") from exc
     if not _HEX_PATTERN.match(text):
         raise ValidationError(f"{target}: key file must contain exactly 64 hex characters")
+    # Audit F-04/U-08: warn (never fail) when the key file is broadly
+    # readable on POSIX.  Windows ACL inspection is out of scope here.
+    if os.name == "posix":
+        try:
+            mode = target.stat().st_mode & 0o777
+        except OSError:
+            mode = 0
+        if mode & 0o077:
+            print(
+                f"warning: key file {target} is group/world-readable "
+                f"(mode {mode:03o}); run: chmod 600 {target}",
+                file=sys.stderr,
+            )
     return bytes.fromhex(text)
 
 

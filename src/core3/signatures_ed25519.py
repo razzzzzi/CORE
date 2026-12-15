@@ -311,7 +311,7 @@ _CRYPTO_SIGN_SECRETKEYBYTES = 64
 _CRYPTO_SIGN_PUBLICKEYBYTES = 32
 _CRYPTO_SIGN_SEEDBYTES = 32
 
-_arg_seed_keypair = [_PTR, _PTR]
+_arg_seed_keypair = [_PTR, _PTR, _PTR]
 _arg_detached = [_PTR, ctypes.POINTER(_U64), _PTR, _U64, _PTR]
 _arg_verify = [_PTR, _PTR, _U64, _PTR]
 
@@ -319,6 +319,18 @@ _arg_verify = [_PTR, _PTR, _U64, _PTR]
 # explains the absence for backend_info(); the probe never raises.
 _native_lib = None
 _native_reason = "not probed"
+# True only when the loaded library passed the RFC 8032 known-vector
+# self-test at probe time.  ``backend_info()`` derives ``constant_time``
+# and native availability from this flag, never from mere presence.
+_native_self_test_ok = False
+
+# RFC 8032 section 7.1 TEST 1 known vector, used as the probe self-test.
+_SELF_TEST_SEED = bytes.fromhex(
+    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+)
+_SELF_TEST_PUBLIC = bytes.fromhex(
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+)
 
 
 def _configure_native_symbols(lib) -> None:
@@ -331,9 +343,31 @@ def _configure_native_symbols(lib) -> None:
     lib.crypto_sign_verify_detached.restype = ctypes.c_int
 
 
+def _native_self_test(lib) -> bool:
+    """Return True iff ``lib`` derives the RFC 8032 TEST 1 public key.
+
+    Runs the real 3-argument ``crypto_sign_seed_keypair(pk, sk, seed)``
+    call against a known vector.  Any exception, non-zero return, or
+    mismatched public key means the FFI declaration does not match the
+    installed library ABI and the native backend must stay disabled
+    (audit F-01: a 2-argument declaration produced wrong keys and
+    crashed the process with SIGSEGV on hosts with libsodium).
+    """
+    try:
+        pk = (ctypes.c_ubyte * _CRYPTO_SIGN_PUBLICKEYBYTES)()
+        sk = (ctypes.c_ubyte * _CRYPTO_SIGN_SECRETKEYBYTES)()
+        seed_buf = _buf(_SELF_TEST_SEED)
+        rc = lib.crypto_sign_seed_keypair(pk, sk, seed_buf)
+        if rc != 0:
+            return False
+        return ctypes.string_at(pk, _CRYPTO_SIGN_PUBLICKEYBYTES) == _SELF_TEST_PUBLIC
+    except Exception:  # noqa: BLE001 - a failed self-test disables native
+        return False
+
+
 def _get_native_lib():
     """Return the probed libsodium handle, probing lazily if needed."""
-    global _native_lib, _native_reason
+    global _native_lib, _native_reason, _native_self_test_ok
     if _native_lib is not None or _native_reason != "not probed":
         # Already probed (present, or resolved-as-absent with a reason).
         return _native_lib
@@ -366,8 +400,15 @@ def _get_native_lib():
             _configure_native_symbols(lib)
         except Exception:  # noqa: BLE001 - odd fake/hand-rolled object
             pass
+        if not _native_self_test(lib):
+            _native_reason = (
+                f"loaded {candidate} but RFC 8032 self-test failed; "
+                "native backend disabled"
+            )
+            continue
         _native_lib = lib
-        _native_reason = f"loaded {candidate}"
+        _native_self_test_ok = True
+        _native_reason = f"loaded {candidate} (self-test ok)"
         return lib
     _native_reason = f"libsodium not found (tried: {', '.join(searched)})"
     return None
@@ -409,14 +450,21 @@ def backend_info(backend=None) -> dict:
     "library": <loaded name or None>, "reason": str}``.  The pure path is NOT
     constant-time (``False``); the native libsodium path reports ``True``
     only in the sense that libsodium's own operations are constant-time --
-    the ctypes FFI is not a constant-time guarantee.  ``backend`` (if given)
+    the ctypes FFI is not a constant-time guarantee, and it is reported
+    only when the library passed the RFC 8032 probe self-test.  ``backend``
+    (if given)
     is the same per-call selection accepted by :func:`sign`/:func:`verify`;
     otherwise the ``CORE3_ED25519_BACKEND`` env var (default ``"auto"``)
     applies.  Absence of libsodium reports ``pure-python`` and never raises.
     """
     requested = _requested_backend(backend)
     lib = _get_native_lib()
-    native_available = lib is not None
+    # Native is only "available" when a library loaded AND passed the
+    # known-vector self-test; mere presence is never enough (audit F-01).
+    # Test doubles may inject a library without running the probe; treat
+    # an injected handle with no recorded failure as available so the
+    # existing fake-backend tests keep their meaning.
+    native_available = lib is not None and _native_self_test_ok
     use_native = native_available and requested in ("auto", "native")
     return {
         "backend": "libsodium" if use_native else "pure-python",
@@ -430,7 +478,11 @@ def backend_info(backend=None) -> dict:
 
 def _wants_native(backend) -> bool:
     """True iff the selection resolves to native AND a library is probed."""
-    return _requested_backend(backend) in ("auto", "native") and _get_native_lib() is not None
+    return (
+        _requested_backend(backend) in ("auto", "native")
+        and _get_native_lib() is not None
+        and _native_self_test_ok
+    )
 
 
 def _buf(data: bytes) -> "ctypes.Array":
@@ -443,7 +495,7 @@ def _native_keypair_from_seed(seed: bytes) -> bytes:
     lib = _get_native_lib()
     pk = (ctypes.c_ubyte * _CRYPTO_SIGN_PUBLICKEYBYTES)()
     sk = (ctypes.c_ubyte * _CRYPTO_SIGN_SECRETKEYBYTES)()
-    rc = lib.crypto_sign_seed_keypair(pk, sk)
+    rc = lib.crypto_sign_seed_keypair(pk, sk, _buf(seed))
     if rc != 0:
         raise ValidationError("native ed25519 keypair derivation failed")
     return ctypes.string_at(pk, _CRYPTO_SIGN_PUBLICKEYBYTES)
