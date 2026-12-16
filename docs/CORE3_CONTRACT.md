@@ -39,8 +39,7 @@ Do NOT build the H200 burst, GPU economics, networking, web servers, or any exte
 ## 3. Root layout and ownership
 
 ```
-(workspace root)
-
+C:\Users\Rex\AppData\prospero\core3\
   docs\CORE3_CONTRACT.md         routed by lead (this file)
   ORCHESTRATION.md               routed by lead
   core3\errors.py                registry-core
@@ -58,7 +57,7 @@ Do NOT build the H200 burst, GPU economics, networking, web servers, or any exte
   core3\preconstruct.py          pipeline-flow
   core3\bootstrap.py             index-builder
   core3\cli.py, __main__.py      integrator
-  src/core3/seed.json            bundled package seed (ship copy)
+  data\seed\entries.json         seed-docs
   README.md                      seed-docs
   AGENTS.md                      seed-docs
   docs\ARCHITECTURE.md           seed-docs
@@ -379,7 +378,7 @@ def generate_index(registry: Registry) -> dict        # index dict from registry
 def render_index_md(index: dict) -> str
 def write_index(registry: Registry, root, *, out_dir=None) -> dict   # writes CORE3_INDEX.json + .md
 ```
-`bootstrap`: load seed (default bundled `src/core3/seed.json`; `--seed` overrides; resolution `--seed` > bundled seed > cwd `examples/seed/entries.json` > workspace-compat `data/seed/entries.json`), init/open registry, load/create `root/core3.key`, for each seed entry fill timestamps, resolve empty `knowledge[].sha256` from existing files (relative to root), seal, sign, `put`; idempotent: if the same address+version already exists, skip. Then `write_index`. Returns summary `{"root":…,"entries":n,"skipped":n,"registry_sha256":…,"index":…}`.
+`bootstrap`: load seed (default `data/seed/entries.json` next to the package root), init/open registry, load/create `root/core3.key`, for each seed entry fill timestamps, resolve empty `knowledge[].sha256` from existing files (relative to root), seal, sign, `put`; idempotent: if the same address+version already exists, skip. Then `write_index`. Returns summary `{"root":…,"entries":n,"skipped":n,"registry_sha256":…,"index":…}`.
 
 Index JSON shape (exact keys):
 ```json
@@ -401,7 +400,7 @@ Index JSON shape (exact keys):
 ```
 `render_index_md` renders: title, thesis, how-to-query CLI, loop, domain-grouped entry tables (address, title, gate, version, verified), `how`, `what`, `handoff`, regeneration command. The index is the learning artifact consumed by the NEXT subagent.
 
-## 14. Seed data (`src/core3/seed.json`, bundled package seed; copies at `examples/seed/entries.json`)
+## 14. Seed data (`data/seed/entries.json`, owned by seed-docs)
 
 ```json
 {
@@ -433,7 +432,11 @@ python -m core3 init [--root PATH] [--force] [--json]
 python -m core3 bootstrap [--root PATH] [--seed PATH] [--json]
 python -m core3 get NEED [--root PATH] [--k N] [--address A] [--tags A,B] [--include-pending] [--include-expired] [--min-text F] [--json]
 python -m core3 show ADDRESS [--root PATH] [--json]
+python -m core3 explain ADDRESS [--root PATH] [--need TEXT] [--now ISO] [--json]
+python -m core3 context NEED [--root PATH] [--k N] [--budget TOKENS] [--address A] [--tags A,B] [--min-text F] [--json]
 python -m core3 predict ADDRESS [--root PATH] [--tags A,B] [--top-k N] [--json]
+python -m core3 doctor [--root PATH] [--now ISO] [--within-days N] [--json]
+python -m core3 release [--path DIR] [--json]
 python -m core3 train BLOCK NEED... [--root PATH] [--tags A,B] [--json]
 python -m core3 measure --predicted A,B --consumed A,B [--json]
 python -m core3 measure --records FILE [--json]
@@ -458,7 +461,7 @@ Integrator writes substantive tests under `tests/` (min 30 test methods) coverin
 address validation; canonical hash reproducibility; entry validation/roundtrip/seal; strict semver & unknown keys; store event chain + snapshot reproduce/replay, tamper detection; registry init/put/open, version conflict, TTL filtering, include_pending, signature required/verify, integrity report; retrieval ranking, address/tag boosts, numeric-adjacency counterexample; predictor learn/predict/confidence gate/persistence, d and hit-rate metrics; clusters deterministic + separation; workflow induction; PRE_CONSTRUCT hash stability and AGENTS.md contents; bootstrap idempotency with pinned key+clock, index shape, seed validity, knowledge sha filling; CLI e2e on temp roots (subprocess `python -m core3`).
 
 Global acceptance (verifier re-runs independently):
-1. `python -m unittest discover -s tests -v` → all pass.
+1. Per-module sweep under the 5-second rule (`python .scratch/sweep_all.py`, AGENTS.md section 5) → all pass. Never one uncapped `discover`.
 2. `python -m core3 verify --json` in workspace root → `ok: true`; chain, snapshot, entries, signatures checked.
 3. `python -m core3 get "canonical JSON sorted keys sha256 pinning" --json --k 1` → address `1.1.1`.
 4. `python -m core3 get "numeric adjacency is not semantic similarity" --json --k 3` → does not return 1.13.7483 merely because it is adjacent; semantic match expected.
@@ -467,7 +470,17 @@ Global acceptance (verifier re-runs independently):
 7. A second bootstrap with the same key+clock adds no events and produces the same registry sha.
 8. No non-stdlib imports anywhere in `core3/` or `tests/`; no network calls.
 
-Test roots: tests create plain temporary directories (`tempfile.TemporaryDirectory` / `mkdtemp`) via `tests/helpers.tmp_root`, use best-effort `shutil.rmtree(..., ignore_errors=True)` cleanup, and never write outside the temporary root. (Sandbox note: in the DSH Windows sandbox, `tempfile.mkdtemp()` / `TemporaryDirectory()` roots can fail with a protected-DACL `PermissionError`; tests there fall back to plain directories under a scratch tree.)
+Sandbox note (pinned by Round 1): `tempfile.mkdtemp()` / `TemporaryDirectory()` roots are unusable in this DSH Windows sandbox (protected DACL -> `PermissionError`). Tests must create plain directories under a workspace `.scratch/` directory (e.g. `Path.cwd()/".scratch"/f"r{n}"`), use best-effort `shutil.rmtree(..., ignore_errors=True)`, and tolerate leftover empty directories. Do not treat this as a product bug.
+
+## 16.5 Supported surfaces (audit F-15 ruling)
+
+| Surface | Status | Notes |
+| --- | --- | --- |
+| JSONL `RegistryStore` (append-only hash chain) | **Supported** | The only store `Registry` constructs. |
+| `core3.store_sqlite.SqliteEventStore` | **Experimental** | Standalone adapter, deliberately NOT re-exported from `core3/__init__`. Mirrors the store surface with identical chain semantics and JSONL interop, but no registry code path uses it. May change without semver-major protection until wired in. |
+| Schema migration ladders incl. v3 (`core3/migrate.py`) | **Supported (dry-run default)** | `migrate` is dry-run by default; v3 is the ladder head scaffold. Auto-migrate-on-open is opt-in only. |
+| ed25519 native (libsodium) backend | **Supported with probe gate** | Enabled only when the RFC 8032 self-test passes (F-01 fix); pure-Python fallback otherwise. |
+| HMAC-SHA256 signatures | **Legacy supported** | Default for new entries remains HMAC unless `--method ed25519`; both verify forever. |
 
 ## 17. Reporting protocol for subagents
 

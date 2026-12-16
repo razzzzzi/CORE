@@ -85,6 +85,48 @@
         "why": "Fills and signs seed entries, then writes the compounding CORE3_INDEX."
       },
       {
+        "component": "errors",
+        "path": "core3/errors.py",
+        "api": "Core3Error, ValidationError, NotFoundError, ConflictError, IntegrityError",
+        "why": "Typed exception hierarchy (Core3Error root)."
+      },
+      {
+        "component": "migrate",
+        "path": "core3/migrate.py",
+        "api": "migrate_all, migrate_registry, migrate_predictor, migrate_index",
+        "why": "Schema migration ladders with dry-run reports."
+      },
+      {
+        "component": "pathpolicy",
+        "path": "core3/pathpolicy.py",
+        "api": "resolve_within_root, check_syntactic_ref",
+        "why": "Workspace path containment and mount policy."
+      },
+      {
+        "component": "schemexport",
+        "path": "core3/schemexport.py",
+        "api": "entry_json_schema, export_schemas",
+        "why": "JSON Schema export for entries and indexes."
+      },
+      {
+        "component": "signatures_ed25519",
+        "path": "core3/signatures_ed25519.py",
+        "api": "sign, verify, keypair_from_seed, backend_info",
+        "why": "RFC 8032 ed25519 (pure + probed native) signatures."
+      },
+      {
+        "component": "store_sqlite",
+        "path": "core3/store_sqlite.py",
+        "api": "SqliteEventStore",
+        "why": "Stdlib sqlite3 event-store adapter (unwired surface)."
+      },
+      {
+        "component": "workpackage",
+        "path": "core3/workpackage.py",
+        "api": "validate_package, build_from_work_package",
+        "why": "WORKNNN package validation and workflow binding."
+      },
+      {
         "component": "cli",
         "path": "core3/cli.py, core3/__main__.py",
         "api": "python -m core3 init|bootstrap|get|show|predict|measure|verify|index|stats|sign|put|workflow|preconstruct",
@@ -101,10 +143,9 @@
       "to": "next-similar-work",
       "read_first": [
         "CORE3_INDEX.md",
-        "AGENTS.md",
-        "README.md"
+        "AGENTS.md"
       ],
-      "acceptance": "python -m unittest discover -s tests -v",
+      "acceptance": "python .scratch/run_timed.py <module> --timeout 5 (per-module, AGENTS.md 5-second rule); python -m core3 verify --json",
       "traps": [
         "numeric adjacency is not semantic similarity",
         "predictor overconfidence hardens wrong needs",
