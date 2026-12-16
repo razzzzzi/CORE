@@ -506,6 +506,141 @@ def _common_suffix_len(flat: list[list[WorkflowStep]], prefix_len: int) -> int:
     return index
 
 
+def _support_context(flat, counts):
+    """Per-trajectory signature sets + largest raw repeat counts (loop bounds)."""
+    support_sets = [{_sig(step) for step in steps} for steps in flat]
+    repeat_by_sig: list[dict[str, int]] = []
+    for steps, raw_counts in zip(flat, counts):
+        mapping: dict[str, int] = {}
+        for step, raw in zip(steps, raw_counts):
+            signature = _sig(step)
+            if raw > mapping.get(signature, 0):
+                mapping[signature] = raw
+        repeat_by_sig.append(mapping)
+    return support_sets, repeat_by_sig
+
+
+def _canonical_item_for(step, raw_count, *, support_sets, repeat_by_sig, total, threshold, loop_threshold):
+    """Flat step, LoopStep, or None (pruned) for a canonical position."""
+    signature = _sig(step)
+    support = sum(1 for signatures in support_sets if signature in signatures)
+    confidence = support / total
+    if confidence < threshold:
+        return None
+    if raw_count >= loop_threshold:
+        observed = [
+            mapping[signature] for mapping in repeat_by_sig if signature in mapping
+        ]
+        return LoopStep(
+            step=step,
+            min_repeats=min(observed),
+            max_repeats=max(observed),
+            confidence=confidence,
+            support=support,
+            total=total,
+        )
+    return step
+
+
+def _branch_spans(flat):
+    """Common prefix/suffix lengths, middles, and distinct middles (in order)."""
+    prefix_len = _common_prefix_len(flat)
+    suffix_len = _common_suffix_len(flat, prefix_len)
+
+    def _middle(steps: list[WorkflowStep]) -> list[WorkflowStep]:
+        end = len(steps) - suffix_len if suffix_len else len(steps)
+        return steps[prefix_len:end]
+
+    middles = [_middle(steps) for steps in flat]
+    distinct: list[tuple[tuple[WorkflowStep, ...], str]] = []
+    seen: dict[str, int] = {}
+    for middle in middles:
+        key = ">".join(_sig(step) for step in middle)
+        if key not in seen:
+            seen[key] = len(distinct)
+            distinct.append((tuple(middle), key))
+    return prefix_len, suffix_len, middles, distinct
+
+
+def _branch_region_item(distinct, middles, *, total, threshold):
+    """Branch-region verdict: ("branch", BranchStep) | ("flat", steps) | ("drop",).
+
+    Non-empty distinct middles in first-occurrence order become the
+    alternatives; below ``threshold`` confidence the whole region is
+    dropped (pruning never invents a new branch); a single surviving
+    alternative emits flat (no divergence evidence for a branch).
+    """
+    alternatives = tuple(span for span, key in distinct if key)
+    if len(alternatives) < 2:
+        return ("flat", alternatives[0] if alternatives else ())
+    branch_support = sum(1 for middle in middles if middle)
+    branch_confidence = branch_support / total
+    if branch_confidence < threshold:
+        return ("drop",)
+    return ("branch", BranchStep(
+        branches=alternatives,
+        confidence=branch_confidence,
+        support=branch_support,
+        total=total,
+    ))
+
+
+def _assemble_branch_routine(
+    *,
+    canonical,
+    canonical_counts,
+    canonical_item,
+    prefix_len,
+    suffix_len,
+    middles,
+    distinct,
+    total,
+    threshold,
+    max_steps,
+) -> list[Any]:
+    """Emit prefix + branch region + suffix (flat-degraded when no branch)."""
+    items: list[Any] = []
+
+    def _append(item: Any) -> bool:
+        if item is None:
+            return True
+        if max_steps and len(items) >= max_steps:
+            return False
+        items.append(item)
+        return True
+
+    if len(distinct) <= 1:
+        for step, raw_count in zip(canonical, canonical_counts):
+            if not _append(canonical_item(step, raw_count)):
+                break
+        return items
+
+    # Prefix (canonical head; identical signature-wise in every trajectory).
+    for index in range(prefix_len):
+        if not _append(canonical_item(canonical[index], canonical_counts[index])):
+            return items
+
+    # Branch region: non-empty distinct middles in first-occurrence order.
+    verdict = _branch_region_item(distinct, middles, total=total, threshold=threshold)
+    if verdict[0] == "branch":
+        if not _append(verdict[1]):
+            return items
+    elif verdict[0] == "flat":
+        # Only one non-empty alternative survived distinctness (others were
+        # empty middles): emit it flat -- no divergence evidence for a branch.
+        for step in verdict[1]:
+            if not _append(step):
+                return items
+    # "drop": pruned branch -- drop the whole region (no substitute steps).
+
+    # Suffix (canonical tail).
+    suffix_start = len(canonical) - suffix_len if suffix_len else len(canonical)
+    for index in range(suffix_start, len(canonical)):
+        if not _append(canonical_item(canonical[index], canonical_counts[index])):
+            break
+    return items
+
+
 def induce_branching(
     trajectories: Iterable[Iterable[dict]],
     *,
@@ -551,111 +686,32 @@ def induce_branching(
     if not flat:
         return []
     total = len(flat)
-    support_sets = [{_sig(step) for step in steps} for steps in flat]
-    # Per-trajectory signature -> largest raw repeat count (for loop bounds).
-    repeat_by_sig: list[dict[str, int]] = []
-    for steps, raw_counts in zip(flat, counts):
-        mapping: dict[str, int] = {}
-        for step, raw in zip(steps, raw_counts):
-            signature = _sig(step)
-            if raw > mapping.get(signature, 0):
-                mapping[signature] = raw
-        repeat_by_sig.append(mapping)
-
-    def _support(signature: str) -> tuple[float, int]:
-        support = sum(1 for signatures in support_sets if signature in signatures)
-        return support / total, support
+    support_sets, repeat_by_sig = _support_context(flat, counts)
 
     def _canonical_item(step: WorkflowStep, raw_count: int) -> Any | None:
         """Flat step, LoopStep, or None (pruned) for a canonical position."""
-        confidence, support = _support(_sig(step))
-        if confidence < threshold:
-            return None
-        if raw_count >= loop_threshold:
-            signature = _sig(step)
-            observed = [
-                mapping[signature] for mapping in repeat_by_sig if signature in mapping
-            ]
-            return LoopStep(
-                step=step,
-                min_repeats=min(observed),
-                max_repeats=max(observed),
-                confidence=confidence,
-                support=support,
-                total=total,
-            )
-        return step
+        return _canonical_item_for(
+            step, raw_count,
+            support_sets=support_sets, repeat_by_sig=repeat_by_sig,
+            total=total, threshold=threshold, loop_threshold=loop_threshold,
+        )
 
     canonical = flat[0]
     canonical_counts = counts[0]
-    prefix_len = _common_prefix_len(flat)
-    suffix_len = _common_suffix_len(flat, prefix_len)
+    prefix_len, suffix_len, middles, distinct = _branch_spans(flat)
 
-    def _middle(steps: list[WorkflowStep]) -> list[WorkflowStep]:
-        end = len(steps) - suffix_len if suffix_len else len(steps)
-        return steps[prefix_len:end]
-
-    middles = [_middle(steps) for steps in flat]
-    distinct: list[tuple[tuple[WorkflowStep, ...], str]] = []
-    seen: dict[str, int] = {}
-    for middle in middles:
-        key = ">".join(_sig(step) for step in middle)
-        if key not in seen:
-            seen[key] = len(distinct)
-            distinct.append((tuple(middle), key))
-
-    has_branch = len(distinct) > 1
-
-    items: list[Any] = []
-
-    def _append(item: Any) -> bool:
-        if item is None:
-            return True
-        if max_steps and len(items) >= max_steps:
-            return False
-        items.append(item)
-        return True
-
-    if not has_branch:
-        for step, raw_count in zip(canonical, canonical_counts):
-            if not _append(_canonical_item(step, raw_count)):
-                break
-        return items
-
-    # Prefix (canonical head; identical signature-wise in every trajectory).
-    for index in range(prefix_len):
-        if not _append(_canonical_item(canonical[index], canonical_counts[index])):
-            return items
-
-    # Branch region: non-empty distinct middles in first-occurrence order.
-    alternatives = tuple(span for span, key in distinct if key)
-    branch_support = sum(1 for middle in middles if middle)
-    branch_confidence = branch_support / total
-    if len(alternatives) >= 2 and branch_confidence >= threshold:
-        branch = BranchStep(
-            branches=alternatives,
-            confidence=branch_confidence,
-            support=branch_support,
-            total=total,
-        )
-        if not _append(branch):
-            return items
-    elif len(alternatives) >= 2:
-        # Pruned branch: drop the whole region (no substitute steps).
-        pass
-    else:
-        # Only one non-empty alternative survived distinctness (others were
-        # empty middles): emit it flat -- no divergence evidence for a branch.
-        for step in alternatives[0]:
-            if not _append(step):
-                return items
-
-    # Suffix (canonical tail).
-    suffix_start = len(canonical) - suffix_len if suffix_len else len(canonical)
-    for index in range(suffix_start, len(canonical)):
-        if not _append(_canonical_item(canonical[index], canonical_counts[index])):
-            break
-    return items
+    return _assemble_branch_routine(
+        canonical=canonical,
+        canonical_counts=canonical_counts,
+        canonical_item=_canonical_item,
+        prefix_len=prefix_len,
+        suffix_len=suffix_len,
+        middles=middles,
+        distinct=distinct,
+        total=total,
+        threshold=threshold,
+        max_steps=max_steps,
+    )
 
 
 # --------------------------------------------------------------------------- #

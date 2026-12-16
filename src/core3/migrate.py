@@ -313,38 +313,78 @@ def _append_log_local(path: pathlib.Path, line: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = canonical_bytes(line) + b"\n"
     descriptor = os.open(str(path), os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
+    locked = False
     try:
-        try:
-            if os.name == "nt":  # pragma: no cover - win32 branch
-                import msvcrt
-
-                os.lseek(descriptor, 0, os.SEEK_SET)
-                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-            else:  # pragma: no cover - posix branch
-                import fcntl
-
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (OSError, ImportError):
-            pass  # best-effort: O_APPEND + fsync still serialize the line
+        locked = _acquire_append_lock(descriptor)
         view = memoryview(raw)
         while view:
             written = os.write(descriptor, view)
             view = view[written:]
         os.fsync(descriptor)
     finally:
-        try:
-            if os.name == "nt":  # pragma: no cover - win32 branch
-                import msvcrt
-
-                os.lseek(descriptor, 0, os.SEEK_SET)
-                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-            else:  # pragma: no cover - posix branch
-                import fcntl
-
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-        except (OSError, ImportError):
-            pass
+        if locked:
+            _release_append_lock(descriptor)
         os.close(descriptor)
+
+
+def _acquire_append_lock(descriptor: int) -> bool:
+    """Best-effort exclusive byte lock with bounded retry; False if unavailable."""
+    try:
+        if os.name == "nt":  # pragma: no cover - win32 branch
+            import msvcrt
+
+            # Windows: retry the non-blocking byte lock briefly, then
+            # fall back to LK_LOCK behavior via bounded retries.  The
+            # previous single try meant contended writers proceeded
+            # unlocked and, after lseek(0)+lock attempt, overwrote
+            # each other's lines (verified: 26/40 lines survived).
+            import time as _time
+
+            deadline = _time.monotonic() + 5.0
+            while True:
+                try:
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                    return True
+                except OSError:
+                    if _time.monotonic() >= deadline:
+                        raise
+                    _time.sleep(0.01)
+        # pragma: no cover - posix branch
+        import fcntl
+
+        import time as _time
+
+        deadline = _time.monotonic() + 5.0
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError:
+                if _time.monotonic() >= deadline:
+                    raise
+                _time.sleep(0.01)
+    except (OSError, ImportError):
+        # Lock unavailable after the bounded retry window: O_APPEND
+        # still makes each write land at EOF on POSIX; on win32 the
+        # retry window makes this path rare (single-writer logs).
+        return False
+
+
+def _release_append_lock(descriptor: int) -> None:
+    """Release the append byte lock (best-effort, never raises)."""
+    try:
+        if os.name == "nt":  # pragma: no cover - win32 branch
+            import msvcrt
+
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        else:  # pragma: no cover - posix branch
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    except (OSError, ImportError):
+        pass
 
 
 def append_migration_log(root: pathlib.Path | str, report: dict[str, Any],
@@ -587,22 +627,8 @@ def migrate_predictor(path: pathlib.Path | str, *, dry_run: bool = True,
 # --------------------------------------------------------------------------- #
 
 
-def migrate_seed(path: pathlib.Path | str, *, dry_run: bool = True,
-                 to_version: str | None = None, root: pathlib.Path | str | None = None) -> dict:
-    """Migrate a seed file along the seed ladder.
-
-    v1->v2 stamps ``core3.seed/2`` (payload unchanged); v2 seeds may carry
-    the declared-optional ``notes`` key which the tolerant loader drops on
-    normalize.  Applies verify with :func:`core3.bootstrap.load_seed` on a
-    scratch copy first, so an invalid seed is never half-written.
-
-    WORK031: stamp-only v3 rung (:data:`SEED_SCHEMA_V3`); default target
-    stays v2.  Applied, changed migrations append one audit line to
-    ``<root>/migrations.jsonl`` -- ``root`` defaults to the seed file's
-    parent's parent when the canonical ``data/seed/entries.json`` layout
-    holds, else the file's parent (pass ``root=`` to be explicit).
-    """
-    target_path = pathlib.Path(path)
+def _resolve_seed_migration(target_path: pathlib.Path, to_version: str | None) -> tuple[str, str]:
+    """Resolve (target, current) seed stamps with ladder gates."""
     target = to_version or _bootstrap.SEED_SCHEMA_V2
     if target not in SEED_SCHEMA_LADDER:
         raise ValidationError(
@@ -615,15 +641,12 @@ def migrate_seed(path: pathlib.Path | str, *, dry_run: bool = True,
         raise IntegrityError(
             f"{target_path}: schema {current!r} is not on the ladder {sorted(SEED_SCHEMA_LADDER)!r}"
         )
-    component = "seed"
-    if current == target:
-        return _report(component, current, target, dry_run,
-                       [f"already at {target}; no-op"], False)
-    steps = _steps(component, current, target,
-                   "validate candidate with load_seed before write")
-    if dry_run:
-        return _report(component, current, target, True, steps, True)
-    data = _read_dict(target_path, component)
+    return target, current
+
+
+def _apply_seed_migration(target_path: pathlib.Path, target: str) -> None:
+    """Stamp + probe-validate + atomically write the migrated seed file."""
+    data = _read_dict(target_path, "seed")
     candidate = copy.deepcopy(data)
     candidate["schema"] = target
     # load_seed must accept the stamped bytes; write only after it passes.
@@ -641,6 +664,34 @@ def migrate_seed(path: pathlib.Path | str, *, dry_run: bool = True,
     finally:
         probe_path.unlink(missing_ok=True)
     atomic_write_bytes(target_path, canonical_bytes(candidate))
+
+
+def migrate_seed(path: pathlib.Path | str, *, dry_run: bool = True,
+                 to_version: str | None = None, root: pathlib.Path | str | None = None) -> dict:
+    """Migrate a seed file along the seed ladder.
+
+    v1->v2 stamps ``core3.seed/2`` (payload unchanged); v2 seeds may carry
+    the declared-optional ``notes`` key which the tolerant loader drops on
+    normalize.  Applies verify with :func:`core3.bootstrap.load_seed` on a
+    scratch copy first, so an invalid seed is never half-written.
+
+    WORK031: stamp-only v3 rung (:data:`SEED_SCHEMA_V3`); default target
+    stays v2.  Applied, changed migrations append one audit line to
+    ``<root>/migrations.jsonl`` -- ``root`` defaults to the seed file's
+    parent's parent when the canonical ``data/seed/entries.json`` layout
+    holds, else the file's parent (pass ``root=`` to be explicit).
+    """
+    target_path = pathlib.Path(path)
+    target, current = _resolve_seed_migration(target_path, to_version)
+    component = "seed"
+    if current == target:
+        return _report(component, current, target, dry_run,
+                       [f"already at {target}; no-op"], False)
+    steps = _steps(component, current, target,
+                   "validate candidate with load_seed before write")
+    if dry_run:
+        return _report(component, current, target, True, steps, True)
+    _apply_seed_migration(target_path, target)
     report = _report(component, current, target, False, steps, True)
     if root is None:
         # Canonical layout is <root>/data/seed/entries.json; anything else

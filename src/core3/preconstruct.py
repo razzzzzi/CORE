@@ -118,12 +118,14 @@ __all__ = [
     "BUDGET_TIERS",
     "DEFAULT_ACCEPTANCE_SPEC",
     "DEFAULT_CHECKPOINT",
+    "DEFAULT_MIN_TEXT_SCORE",
     "NEED_GRAPH_SCHEMA_VERSION",
     "P0_HASH",
     "P0_LOOP",
     "P0_LOOP_TEXT",
     "AgentSpec",
     "PreConstruct",
+    "admit_scored_hits",
     "budget_allocation",
     "build_preconstruct",
     "complexity_budget",
@@ -267,6 +269,66 @@ def _need_entries(needs: Iterable[Entry] | None) -> list[Entry]:
     return [by_address[address] for address in sorted(by_address, key=address_sort_key)]
 
 
+#: Default text-score admission floor for preconstruct retrieval (audit
+#: F-03).  Hits whose lexical ``text`` component falls below this floor
+#: are boost-carried (address/tag boosts alone cannot admit them); the
+#: top lexical hit is always kept so a thin retrieval still yields a
+#: usable graph.  Set to 0.0 to disable (legacy behavior).
+DEFAULT_MIN_TEXT_SCORE = 0.05
+
+
+def _validate_min_text_score(value: Any) -> float:
+    """Return a validated ``[0.0, 1.0]`` text-score floor."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValidationError(
+            f"min_text_score: expected a number in [0.0, 1.0], "
+            f"got {type(value).__name__}"
+        )
+    floor = float(value)
+    if floor != floor or floor in (float("inf"), float("-inf")):
+        raise ValidationError("min_text_score: must be finite")
+    if floor < 0.0 or floor > 1.0:
+        raise ValidationError(
+            f"min_text_score: expected a value in [0.0, 1.0], got {floor!r}"
+        )
+    return floor
+
+
+def admit_scored_hits(
+    hits: Iterable[Any],
+    *,
+    min_text_score: float = DEFAULT_MIN_TEXT_SCORE,
+) -> list[Any]:
+    """Filter scored retrieval hits by the text-component floor (F-03).
+
+    ``hits`` are scored objects exposing ``.entry`` and ``.components``
+    (``core3.retrieval.Scored``).  A hit is admitted when its
+    ``components["text"]`` is at least ``min_text_score``; the single
+    highest-text hit is always admitted (even below the floor) so a
+    thin retrieval degrades to the JIT fallback section instead of an
+    empty graph.  With ``min_text_score=0.0`` every hit passes
+    (legacy behavior).  Input order is preserved in the result.
+    """
+    floor = _validate_min_text_score(min_text_score)
+    materialized = list(hits)
+    if floor == 0.0 or not materialized:
+        return materialized
+
+    def _text_of(hit: Any) -> float:
+        try:
+            value = float(hit.components.get("text", 0.0) or 0.0)
+        except (AttributeError, TypeError, ValueError):
+            return 0.0
+        return value if value == value else 0.0
+
+    admitted = [h for h in materialized if _text_of(h) >= floor]
+    if not admitted:
+        best = max(materialized, key=_text_of)
+        admitted = [best]
+    keep = {id(h) for h in admitted}
+    return [h for h in materialized if id(h) in keep]
+
+
 def _format_list(values: Iterable[str]) -> str:
     """Render a list of strings as inline code, or ``(none)`` when empty."""
     items = [f"`{value}`" for value in values]
@@ -334,53 +396,56 @@ def _validate_handoff_chain(value: Any) -> list[dict[str, Any]]:
         )
     chain: list[dict[str, Any]] = []
     for position, step in enumerate(value):
-        where = f"handoff[{position}]"
-        if not isinstance(step, dict):
-            raise ValidationError(
-                f"{where}: expected a mapping, got {type(step).__name__}"
-            )
-        unknown = sorted(set(step) - {"from_agent", "to_agent", "checkpoint_ref", "need_graph"})
-        if unknown:
-            raise ValidationError(f"{where}: unknown key(s): {', '.join(unknown)}")
-        from_agent = _require_non_empty_text(step.get("from_agent"), f"{where}.from_agent")
-        to_agent = _require_non_empty_text(step.get("to_agent"), f"{where}.to_agent")
-        checkpoint_ref = step.get("checkpoint_ref", "")
-        if not isinstance(checkpoint_ref, str):
-            raise ValidationError(f"{where}.checkpoint_ref: expected a string")
-        raw_graph = step.get("need_graph", {})
-        if raw_graph is None:
-            raw_graph = {}
-        if not isinstance(raw_graph, dict):
-            raise ValidationError(
-                f"{where}.need_graph: expected a mapping, got {type(raw_graph).__name__}"
-            )
-        graph: dict[str, list[str]] = {}
-        for need_address, dependencies in raw_graph.items():
-            address = str(parse_address(need_address))
-            if isinstance(dependencies, (str, bytes)) or not isinstance(
-                dependencies, (list, tuple)
-            ):
-                raise ValidationError(
-                    f"{where}.need_graph[{address}]: expected a list of addresses"
-                )
-            graph[address] = sorted(
-                {str(parse_address(dep)) for dep in dependencies},
-                key=address_sort_key,
-            )
-        ordered_graph = {
-            address: graph[address] for address in sorted(graph, key=address_sort_key)
-        }
-        if ordered_graph:
-            dependency_order(ordered_graph)  # cycle / self-dep rejection
-        chain.append(
-            {
-                "from_agent": from_agent,
-                "to_agent": to_agent,
-                "checkpoint_ref": checkpoint_ref,
-                "need_graph": ordered_graph,
-            }
-        )
+        chain.append(_validate_handoff_step(step, position))
     return chain
+
+
+def _validate_handoff_step(step, position: int) -> dict[str, Any]:
+    """Validate + normalize one handoff step mapping."""
+    where = f"handoff[{position}]"
+    if not isinstance(step, dict):
+        raise ValidationError(
+            f"{where}: expected a mapping, got {type(step).__name__}"
+        )
+    unknown = sorted(set(step) - {"from_agent", "to_agent", "checkpoint_ref", "need_graph"})
+    if unknown:
+        raise ValidationError(f"{where}: unknown key(s): {', '.join(unknown)}")
+    from_agent = _require_non_empty_text(step.get("from_agent"), f"{where}.from_agent")
+    to_agent = _require_non_empty_text(step.get("to_agent"), f"{where}.to_agent")
+    checkpoint_ref = step.get("checkpoint_ref", "")
+    if not isinstance(checkpoint_ref, str):
+        raise ValidationError(f"{where}.checkpoint_ref: expected a string")
+    raw_graph = step.get("need_graph", {})
+    if raw_graph is None:
+        raw_graph = {}
+    if not isinstance(raw_graph, dict):
+        raise ValidationError(
+            f"{where}.need_graph: expected a mapping, got {type(raw_graph).__name__}"
+        )
+    graph: dict[str, list[str]] = {}
+    for need_address, dependencies in raw_graph.items():
+        address = str(parse_address(need_address))
+        if isinstance(dependencies, (str, bytes)) or not isinstance(
+            dependencies, (list, tuple)
+        ):
+            raise ValidationError(
+                f"{where}.need_graph[{address}]: expected a list of addresses"
+            )
+        graph[address] = sorted(
+            {str(parse_address(dep)) for dep in dependencies},
+            key=address_sort_key,
+        )
+    ordered_graph = {
+        address: graph[address] for address in sorted(graph, key=address_sort_key)
+    }
+    if ordered_graph:
+        dependency_order(ordered_graph)  # cycle / self-dep rejection
+    return {
+        "from_agent": from_agent,
+        "to_agent": to_agent,
+        "checkpoint_ref": checkpoint_ref,
+        "need_graph": ordered_graph,
+    }
 
 
 @dataclass
@@ -586,25 +651,8 @@ def budget_allocation(preconstruct: PreConstruct) -> dict[str, int]:
     return {node: shares[node] for node in nodes}
 
 
-def handoff_packet(
-    preconstruct: PreConstruct, agent_name: str, *, entries: Iterable[Entry] = ()
-) -> dict[str, Any]:
-    """Return one agent's canonical-serializable handoff packet.
-
-    Shape: ``{agent, role, R, needs, context, acceptance, budget, tier}`` --
-    ``needs`` are the agent's owned addresses in :func:`dependency_order`
-    (whole-graph order filtered to the slice), ``context`` is the pinned
-    knowledge for those needs, ``acceptance`` the gate mapping, and
-    ``budget`` the agent's share (its pinned ``budget_share`` if set, else
-    its :func:`budget_allocation` row).  A PreConstruct built without
-    ``agents=`` yields a single whole-graph packet for any name.
-    """
-    if not isinstance(preconstruct, PreConstruct):
-        raise ValidationError(
-            f"handoff_packet: expected a PreConstruct, got {type(preconstruct).__name__}"
-        )
-    _require_non_empty_text(agent_name, "handoff_packet.agent_name")
-    mounted = {entry.address: entry for entry in _need_entries(entries)}
+def _handoff_owned_needs(preconstruct, agent_name: str):
+    """Resolve (spec, ordered_needs, owned) for one agent slice."""
     spec = None
     for candidate in preconstruct.agents:
         if candidate.name == agent_name:
@@ -620,6 +668,11 @@ def handoff_packet(
     else:
         owned = sorted(preconstruct.need_graph, key=address_sort_key)
     ordered = [node for node in dependency_order(preconstruct.need_graph) if node in set(owned)]
+    return spec, ordered, owned
+
+
+def _handoff_context_slice(preconstruct, spec, mounted, ordered) -> list[dict]:
+    """Context pins for the owned slice (mounted knowledge, then pc context)."""
     # Context pins for the owned slice: mounted entries' knowledge first,
     # then any preconstruct context whose ref is mounted under an owned need.
     context_by_ref: dict[str, dict[str, str]] = {}
@@ -642,14 +695,41 @@ def handoff_packet(
         for item in preconstruct.context:
             if item["ref"] in owned_refs:
                 context_by_ref.setdefault(item["ref"], dict(item))
-    context_slice = [context_by_ref[ref] for ref in sorted(context_by_ref)]
-    allocation = budget_allocation(preconstruct)
+    return [context_by_ref[ref] for ref in sorted(context_by_ref)]
+
+
+def _handoff_budget_value(preconstruct, spec, owned) -> int:
+    """Agent budget share: pinned share, else allocation row sum, else U_max."""
     if spec is not None and spec.budget_share is not None:
-        budget_value: int = spec.budget_share
-    elif spec is not None:
-        budget_value = sum(allocation.get(address, 0) for address in owned)
-    else:
-        budget_value = int(preconstruct.budget.get("U_max_tokens", 0) or 0)
+        return int(spec.budget_share)
+    if spec is not None:
+        allocation = budget_allocation(preconstruct)
+        return sum(allocation.get(address, 0) for address in owned)
+    return int(preconstruct.budget.get("U_max_tokens", 0) or 0)
+
+
+def handoff_packet(
+    preconstruct: PreConstruct, agent_name: str, *, entries: Iterable[Entry] = ()
+) -> dict[str, Any]:
+    """Return one agent's canonical-serializable handoff packet.
+
+    Shape: ``{agent, role, R, needs, context, acceptance, budget, tier}`` --
+    ``needs`` are the agent's owned addresses in :func:`dependency_order`
+    (whole-graph order filtered to the slice), ``context`` is the pinned
+    knowledge for those needs, ``acceptance`` the gate mapping, and
+    ``budget`` the agent's share (its pinned ``budget_share`` if set, else
+    its :func:`budget_allocation` row).  A PreConstruct built without
+    ``agents=`` yields a single whole-graph packet for any name.
+    """
+    if not isinstance(preconstruct, PreConstruct):
+        raise ValidationError(
+            f"handoff_packet: expected a PreConstruct, got {type(preconstruct).__name__}"
+        )
+    _require_non_empty_text(agent_name, "handoff_packet.agent_name")
+    mounted = {entry.address: entry for entry in _need_entries(entries)}
+    spec, ordered, owned = _handoff_owned_needs(preconstruct, agent_name)
+    context_slice = _handoff_context_slice(preconstruct, spec, mounted, ordered)
+    budget_value = _handoff_budget_value(preconstruct, spec, owned)
     tier = preconstruct.budget_tier or "S"
     return {
         "agent": agent_name,
@@ -666,6 +746,110 @@ def handoff_packet(
 # --------------------------------------------------------------------------- #
 # PreConstruct
 # --------------------------------------------------------------------------- #
+
+
+def _normalize_need_graph(need_graph) -> dict[str, list[str]]:
+    """Canonicalize need-graph keys/deps; reject fellow-need cycles."""
+    if not isinstance(need_graph, dict):
+        raise ValidationError(
+            f"PreConstruct.need_graph: expected a mapping, "
+            f"got {type(need_graph).__name__}"
+        )
+    graph: dict[str, list[str]] = {}
+    for need_address, dependencies in need_graph.items():
+        address = str(parse_address(need_address))
+        if isinstance(dependencies, (str, bytes)) or not isinstance(
+            dependencies, (list, tuple)
+        ):
+            raise ValidationError(
+                f"PreConstruct.need_graph[{address}]: expected a list of addresses, "
+                f"got {type(dependencies).__name__}"
+            )
+        graph[address] = sorted(
+            {str(parse_address(dependency)) for dependency in dependencies},
+            key=address_sort_key,
+        )
+    normalized = {
+        address: graph[address] for address in sorted(graph, key=address_sort_key)
+    }
+    # WORK027/WORK018 seam: fellow-need edges only; external (tag-shaped)
+    # deps stay introspectable but never constrain ordering or form a
+    # cycle.  Self-deps and fellow-need cycles are rejected.
+    if normalized:
+        dependency_order(normalized)
+    return normalized
+
+
+def _validate_context_field(context) -> list[dict[str, str]]:
+    """Validate + normalize the context bundle list."""
+    if isinstance(context, (str, bytes)) or not isinstance(
+        context, (list, tuple)
+    ):
+        raise ValidationError(
+            f"PreConstruct.context: expected a list, got {type(context).__name__}"
+        )
+    return [
+        _context_entry(item, f"PreConstruct.context[{position}]")
+        for position, item in enumerate(context)
+    ]
+
+
+def _validate_scalar_fields(obj) -> None:
+    """AGENTS_md/acceptance/routing/budget/checkpoint/retry_cap checks."""
+    if not isinstance(obj.AGENTS_md, str):
+        raise ValidationError(
+            f"PreConstruct.AGENTS_md: expected a string, "
+            f"got {type(obj.AGENTS_md).__name__}"
+        )
+    if not isinstance(obj.acceptance, Acceptance):
+        raise ValidationError(
+            f"PreConstruct.acceptance: expected an Acceptance, "
+            f"got {type(obj.acceptance).__name__}"
+        )
+    obj.core3_primary = str(parse_address(obj.core3_primary))
+    obj.core3_tags = normalize_tags(obj.core3_tags)
+    obj.budget = _validate_budget(obj.budget)
+    obj.checkpoint = _validate_checkpoint(obj.checkpoint)
+    if (
+        isinstance(obj.retry_cap, bool)
+        or not isinstance(obj.retry_cap, int)
+        or obj.retry_cap < 0
+    ):
+        raise ValidationError(
+            f"PreConstruct.retry_cap: expected a non-negative integer, "
+            f"got {obj.retry_cap!r}"
+        )
+
+
+def _validate_identity_fields(obj) -> None:
+    """owner/verified_by/p0_hash/agents/handoff/budget_tier checks."""
+    if not isinstance(obj.owner_key, str):
+        raise ValidationError(
+            f"PreConstruct.owner_key: expected a string, "
+            f"got {type(obj.owner_key).__name__}"
+        )
+    obj.verified_by = _normalize_verified_by(obj.verified_by)
+    if not isinstance(obj.p0_hash, str):
+        raise ValidationError(
+            f"PreConstruct.p0_hash: expected a string, "
+            f"got {type(obj.p0_hash).__name__}"
+        )
+    if obj.p0_hash and not _HASH_PATTERN.match(obj.p0_hash):
+        raise ValidationError(
+            "PreConstruct.p0_hash: expected 64 lowercase hex characters or an empty string"
+        )
+    obj.agents = tuple(_validate_agents(obj.agents if obj.agents else None))
+    obj.handoff = tuple(_validate_handoff_chain(obj.handoff if obj.handoff else None))
+    if not isinstance(obj.budget_tier, str):
+        raise ValidationError(
+            f"PreConstruct.budget_tier: expected a string, "
+            f"got {type(obj.budget_tier).__name__}"
+        )
+    if obj.budget_tier and obj.budget_tier not in BUDGET_TIERS:
+        raise ValidationError(
+            f"PreConstruct.budget_tier: unknown tier {obj.budget_tier!r}; "
+            f"expected one of {', '.join(sorted(BUDGET_TIERS))} or ''"
+        )
 
 
 @dataclass
@@ -697,104 +881,10 @@ class PreConstruct:
 
     def __post_init__(self) -> None:
         self.R = _require_non_empty_text(self.R, "PreConstruct.R")
-
-        if not isinstance(self.need_graph, dict):
-            raise ValidationError(
-                f"PreConstruct.need_graph: expected a mapping, "
-                f"got {type(self.need_graph).__name__}"
-            )
-        graph: dict[str, list[str]] = {}
-        for need_address, dependencies in self.need_graph.items():
-            address = str(parse_address(need_address))
-            if isinstance(dependencies, (str, bytes)) or not isinstance(
-                dependencies, (list, tuple)
-            ):
-                raise ValidationError(
-                    f"PreConstruct.need_graph[{address}]: expected a list of addresses, "
-                    f"got {type(dependencies).__name__}"
-                )
-            graph[address] = sorted(
-                {str(parse_address(dependency)) for dependency in dependencies},
-                key=address_sort_key,
-            )
-        self.need_graph = {
-            address: graph[address] for address in sorted(graph, key=address_sort_key)
-        }
-        # WORK027/WORK018 seam: fellow-need edges only; external (tag-shaped)
-        # deps stay introspectable but never constrain ordering or form a
-        # cycle.  Self-deps and fellow-need cycles are rejected.
-        if self.need_graph:
-            dependency_order(self.need_graph)
-
-        if isinstance(self.context, (str, bytes)) or not isinstance(
-            self.context, (list, tuple)
-        ):
-            raise ValidationError(
-                f"PreConstruct.context: expected a list, got {type(self.context).__name__}"
-            )
-        self.context = [
-            _context_entry(item, f"PreConstruct.context[{position}]")
-            for position, item in enumerate(self.context)
-        ]
-
-        if not isinstance(self.AGENTS_md, str):
-            raise ValidationError(
-                f"PreConstruct.AGENTS_md: expected a string, "
-                f"got {type(self.AGENTS_md).__name__}"
-            )
-
-        if not isinstance(self.acceptance, Acceptance):
-            raise ValidationError(
-                f"PreConstruct.acceptance: expected an Acceptance, "
-                f"got {type(self.acceptance).__name__}"
-            )
-
-        self.core3_primary = str(parse_address(self.core3_primary))
-        self.core3_tags = normalize_tags(self.core3_tags)
-
-        self.budget = _validate_budget(self.budget)
-        self.checkpoint = _validate_checkpoint(self.checkpoint)
-
-        if (
-            isinstance(self.retry_cap, bool)
-            or not isinstance(self.retry_cap, int)
-            or self.retry_cap < 0
-        ):
-            raise ValidationError(
-                f"PreConstruct.retry_cap: expected a non-negative integer, "
-                f"got {self.retry_cap!r}"
-            )
-
-        if not isinstance(self.owner_key, str):
-            raise ValidationError(
-                f"PreConstruct.owner_key: expected a string, "
-                f"got {type(self.owner_key).__name__}"
-            )
-
-        self.verified_by = _normalize_verified_by(self.verified_by)
-
-        if not isinstance(self.p0_hash, str):
-            raise ValidationError(
-                f"PreConstruct.p0_hash: expected a string, "
-                f"got {type(self.p0_hash).__name__}"
-            )
-        if self.p0_hash and not _HASH_PATTERN.match(self.p0_hash):
-            raise ValidationError(
-                "PreConstruct.p0_hash: expected 64 lowercase hex characters or an empty string"
-            )
-
-        self.agents = tuple(_validate_agents(self.agents if self.agents else None))
-        self.handoff = tuple(_validate_handoff_chain(self.handoff if self.handoff else None))
-        if not isinstance(self.budget_tier, str):
-            raise ValidationError(
-                f"PreConstruct.budget_tier: expected a string, "
-                f"got {type(self.budget_tier).__name__}"
-            )
-        if self.budget_tier and self.budget_tier not in BUDGET_TIERS:
-            raise ValidationError(
-                f"PreConstruct.budget_tier: unknown tier {self.budget_tier!r}; "
-                f"expected one of {', '.join(sorted(BUDGET_TIERS))} or ''"
-            )
+        self.need_graph = _normalize_need_graph(self.need_graph)
+        self.context = _validate_context_field(self.context)
+        _validate_scalar_fields(self)
+        _validate_identity_fields(self)
 
     def to_dict(self, include_content_hash: bool = True) -> dict[str, Any]:
         """Return the JSON-ready mapping for this PRE_CONSTRUCT.
@@ -855,44 +945,8 @@ class PreConstruct:
 # --------------------------------------------------------------------------- #
 
 
-def build_preconstruct(
-    *,
-    result: str,
-    address: str,
-    tags: Iterable[str] = (),
-    needs: Iterable[Entry] = (),
-    acceptance: Acceptance | None = None,
-    context: Iterable[Any] = (),
-    owner_key: str = "",
-    verified_by: Iterable[str] = DEFAULT_VERIFIED_BY,
-    budget: dict | None = None,
-    agents: Iterable[Any] | None = None,
-    handoff: Iterable[Any] | None = None,
-    token_budget: str | dict | None = None,
-) -> PreConstruct:
-    """Assemble a PRE_CONSTRUCT from the routed discovery.
-
-    The primary address and tags are parsed and normalized, the need graph maps
-    each discovered need address to its tags (external refs stay leaf edges;
-    fellow-need edges order the graph), context bundles are collected from
-    the needs' knowledge refs (plus any explicit ``context``) and
-    de-duplicated by ``ref``, and the budget is merged with
-    :data:`BUDGET_DEFAULTS` unless ``token_budget="auto"`` selects a dynamic
-    tier via :func:`complexity_budget`.  ``agents`` records disjoint need
-    ownership (overlap raises :class:`ValidationError`) and ``handoff`` an
-    optional validated handoff chain; both are additive and absent by
-    default, so a single-agent render/hash is unchanged.  An explicit
-    caller ``budget`` always wins over ``token_budget="auto"``.
-    ``AGENTS.md`` is rendered from the temporary structure with an empty body
-    and then filled, so the returned object is ready to hash and write.
-    """
-    if not isinstance(result, str) or not result.strip():
-        raise ValidationError(
-            "build_preconstruct.result: must be a non-empty done-state string"
-        )
-
-    primary = str(parse_address(address))
-    normalized_tags = normalize_tags(tags)
+def _build_need_graph(needs: Iterable[Entry]) -> tuple[list[Entry], dict[str, list[str]]]:
+    """Validate need entries and build their dependency graph."""
     entries = _need_entries(needs)
     need_graph = {
         entry.address: sorted(set(entry.tags), key=address_sort_key)
@@ -900,16 +954,11 @@ def build_preconstruct(
     }
     if need_graph:
         dependency_order(need_graph)  # fellow-need cycle / self-dep rejection
-    agent_specs = _validate_agents(agents)
-    handoff_chain = _validate_handoff_chain(handoff)
+    return entries, need_graph
 
-    if acceptance is not None and not isinstance(acceptance, Acceptance):
-        raise ValidationError(
-            f"build_preconstruct.acceptance: expected an Acceptance or None, "
-            f"got {type(acceptance).__name__}"
-        )
-    gate = acceptance or Acceptance("custom", spec=DEFAULT_ACCEPTANCE_SPEC)
 
+def _collect_context_bundles(context: Iterable[Any], entries: list[Entry]) -> list[dict[str, str]]:
+    """De-duplicate explicit context + need knowledge refs by ref."""
     if isinstance(context, (str, bytes)):
         raise ValidationError("build_preconstruct.context: expected an iterable of context entries")
     try:
@@ -935,16 +984,18 @@ def build_preconstruct(
     for entry in entries:
         for reference in entry.knowledge:
             remember(reference.to_dict())
-    context_bundles = [collected[ref] for ref in sorted(collected)]
+    return [collected[ref] for ref in sorted(collected)]
 
-    if not isinstance(owner_key, str):
-        raise ValidationError(
-            f"build_preconstruct.owner_key: expected a string, "
-            f"got {type(owner_key).__name__}"
-        )
 
-    # WORK027 dynamic budget: explicit caller budget wins; "auto" scales by
-    # complexity; a mapping token_budget is treated as the budget override.
+def _resolve_preconstruct_budget(
+    *,
+    budget: dict | None,
+    token_budget: str | dict | None,
+    need_graph: dict[str, list[str]],
+    context_bundles: list[dict[str, str]],
+    entries: list[Entry],
+) -> tuple[dict[str, int], str]:
+    """WORK027 dynamic budget: explicit wins; "auto" scales by complexity."""
     budget_tier = ""
     if token_budget is not None and not isinstance(token_budget, (str, dict)):
         raise ValidationError(
@@ -979,8 +1030,26 @@ def build_preconstruct(
         merged_budget = _merge_budget(token_budget)
     else:
         merged_budget = _merge_budget(budget)
+    return merged_budget, budget_tier
 
-    draft = PreConstruct(
+
+def _preconstruct_draft(
+    *,
+    result,
+    need_graph,
+    context_bundles,
+    gate,
+    primary,
+    normalized_tags,
+    merged_budget,
+    owner_key,
+    verified_by,
+    agent_specs,
+    handoff_chain,
+    budget_tier,
+) -> PreConstruct:
+    """Assemble the draft PreConstruct (AGENTS_md rendered afterwards)."""
+    return PreConstruct(
         R=result,
         need_graph=need_graph,
         context=context_bundles,
@@ -997,6 +1066,82 @@ def build_preconstruct(
         agents=tuple(agent_specs),
         handoff=tuple(handoff_chain),
         budget_tier=budget_tier,
+    )
+
+
+def build_preconstruct(
+    *,
+    result: str,
+    address: str,
+    tags: Iterable[str] = (),
+    needs: Iterable[Entry] = (),
+    acceptance: Acceptance | None = None,
+    context: Iterable[Any] = (),
+    owner_key: str = "",
+    verified_by: Iterable[str] = DEFAULT_VERIFIED_BY,
+    budget: dict | None = None,
+    agents: Iterable[Any] | None = None,
+    handoff: Iterable[Any] | None = None,
+    token_budget: str | dict | None = None,
+    min_text_score: float = DEFAULT_MIN_TEXT_SCORE,
+) -> PreConstruct:
+    """Assemble a PRE_CONSTRUCT from the routed discovery.
+
+    The primary address and tags are parsed and normalized, the need graph maps
+    each discovered need address to its tags (external refs stay leaf edges;
+    ``min_text_score`` (audit F-03) validates the admission floor applied
+    by callers that pass scored hits; explicit ``needs`` entries are
+    caller-admitted and are never re-filtered here,
+    fellow-need edges order the graph), context bundles are collected from
+    the needs' knowledge refs (plus any explicit ``context``) and
+    de-duplicated by ``ref``, and the budget is merged with
+    :data:`BUDGET_DEFAULTS` unless ``token_budget="auto"`` selects a dynamic
+    tier via :func:`complexity_budget`.  ``agents`` records disjoint need
+    ownership (overlap raises :class:`ValidationError`) and ``handoff`` an
+    optional validated handoff chain; both are additive and absent by
+    default, so a single-agent render/hash is unchanged.  An explicit
+    caller ``budget`` always wins over ``token_budget="auto"``.
+    ``AGENTS.md`` is rendered from the temporary structure with an empty body
+    and then filled, so the returned object is ready to hash and write.
+    """
+    if not isinstance(result, str) or not result.strip():
+        raise ValidationError(
+            "build_preconstruct.result: must be a non-empty done-state string"
+        )
+
+    primary = str(parse_address(address))
+    normalized_tags = normalize_tags(tags)
+    _validate_min_text_score(min_text_score)
+    entries, need_graph = _build_need_graph(needs)
+    agent_specs = _validate_agents(agents)
+    handoff_chain = _validate_handoff_chain(handoff)
+
+    if acceptance is not None and not isinstance(acceptance, Acceptance):
+        raise ValidationError(
+            f"build_preconstruct.acceptance: expected an Acceptance or None, "
+            f"got {type(acceptance).__name__}"
+        )
+    gate = acceptance or Acceptance("custom", spec=DEFAULT_ACCEPTANCE_SPEC)
+
+    context_bundles = _collect_context_bundles(context, entries)
+
+    if not isinstance(owner_key, str):
+        raise ValidationError(
+            f"build_preconstruct.owner_key: expected a string, "
+            f"got {type(owner_key).__name__}"
+        )
+
+    merged_budget, budget_tier = _resolve_preconstruct_budget(
+        budget=budget, token_budget=token_budget,
+        need_graph=need_graph, context_bundles=context_bundles, entries=entries,
+    )
+
+    draft = _preconstruct_draft(
+        result=result, need_graph=need_graph, context_bundles=context_bundles,
+        gate=gate, primary=primary, normalized_tags=normalized_tags,
+        merged_budget=merged_budget, owner_key=owner_key,
+        verified_by=verified_by, agent_specs=agent_specs,
+        handoff_chain=handoff_chain, budget_tier=budget_tier,
     )
 
     rendered = render_agents_md(draft, entries)
@@ -1041,32 +1186,9 @@ def _render_need_section(entry: Entry) -> list[str]:
     return lines
 
 
-def render_agents_md(
-    preconstruct: PreConstruct, entries: Iterable[Entry] = ()
-) -> str:
-    """Render a deterministic ``AGENTS.md`` for the next execution.
-
-    The document contains the eight-step loop, ``R``, the acceptance gate, the
-    primary address and tags, the budget, the retry cap, the verifiers, one
-    section per discovered need entry, the retrieval command, the JIT fallback,
-    and the instruction to record the outcome via ``registry.put``.  It never
-    embeds a timestamp, so two renders of the same structure are byte-identical.
-
-    ``entries`` may be empty: the need addresses from ``need_graph`` are still
-    listed, but no title, profile, workflow, tools or knowledge is invented.
-    """
-    if not isinstance(preconstruct, PreConstruct):
-        raise ValidationError(
-            f"render_agents_md: expected a PreConstruct, "
-            f"got {type(preconstruct).__name__}"
-        )
-
-    mounted = {entry.address: entry for entry in _need_entries(entries)}
-    addresses = sorted(
-        set(preconstruct.need_graph) | set(mounted), key=address_sort_key
-    )
-
-    lines: list[str] = [
+def _render_agents_head(lines: list[str], preconstruct: PreConstruct) -> None:
+    """Title, loop, acceptance gate and routing sections."""
+    lines.extend([
         f"# AGENTS.md - PRE_CONSTRUCT for `{preconstruct.core3_primary}`",
         "",
         "Rendered deterministically from CORE3 discovery; no timestamps.",
@@ -1080,10 +1202,19 @@ def render_agents_md(
         "",
         "| # | Step | Do |",
         "| --- | --- | --- |",
-    ]
+    ])
+    _render_agents_loop_table(lines)
+    _render_agents_acceptance_routing(lines, preconstruct)
+
+
+def _render_agents_loop_table(lines: list[str]) -> None:
+    """The CORE3 loop table rows (P0_LOOP order with guidance)."""
     for position, name in enumerate(P0_LOOP, start=1):
         lines.append(f"| {position} | `{name}` | {_LOOP_GUIDANCE[name]} |")
 
+
+def _render_agents_acceptance_routing(lines: list[str], preconstruct: PreConstruct) -> None:
+    """Acceptance gate + CORE3 routing sections."""
     lines.extend(
         [
             "",
@@ -1115,6 +1246,10 @@ def render_agents_md(
             "",
         ]
     )
+
+
+def _render_agents_graph(lines: list[str], preconstruct: PreConstruct) -> None:
+    """Need graph, multi-agent handoff and agent ownership sections."""
     if preconstruct.need_graph:
         for address in sorted(preconstruct.need_graph, key=address_sort_key):
             dependencies = preconstruct.need_graph[address]
@@ -1145,6 +1280,9 @@ def render_agents_md(
                 f"- `{spec.name}` ({spec.role or 'no role recorded'}) owns: {owns}"
             )
 
+
+def _render_agents_needs(lines: list[str], preconstruct: PreConstruct, mounted: dict, addresses: list[str]) -> None:
+    """One rendered section per discovered need entry."""
     lines.extend(["", "## Need entries", ""])
     if addresses:
         for address in addresses:
@@ -1170,6 +1308,9 @@ def render_agents_md(
             ]
         )
 
+
+def _render_agents_footer(lines: list[str], preconstruct: PreConstruct) -> None:
+    """Context bundles, retrieve-and-record steps and JIT fallback."""
     lines.extend(["## Context bundles", ""])
     if preconstruct.context:
         for item in preconstruct.context:
@@ -1206,7 +1347,40 @@ def render_agents_md(
             "",
         ]
     )
+
+
+def render_agents_md(
+    preconstruct: PreConstruct, entries: Iterable[Entry] = ()
+) -> str:
+    """Render a deterministic ``AGENTS.md`` for the next execution.
+
+    The document contains the eight-step loop, ``R``, the acceptance gate, the
+    primary address and tags, the budget, the retry cap, the verifiers, one
+    section per discovered need entry, the retrieval command, the JIT fallback,
+    and the instruction to record the outcome via ``registry.put``.  It never
+    embeds a timestamp, so two renders of the same structure are byte-identical.
+
+    ``entries`` may be empty: the need addresses from ``need_graph`` are still
+    listed, but no title, profile, workflow, tools or knowledge is invented.
+    """
+    if not isinstance(preconstruct, PreConstruct):
+        raise ValidationError(
+            f"render_agents_md: expected a PreConstruct, "
+            f"got {type(preconstruct).__name__}"
+        )
+
+    mounted = {entry.address: entry for entry in _need_entries(entries)}
+    addresses = sorted(
+        set(preconstruct.need_graph) | set(mounted), key=address_sort_key
+    )
+
+    lines: list[str] = []
+    _render_agents_head(lines, preconstruct)
+    _render_agents_graph(lines, preconstruct)
+    _render_agents_needs(lines, preconstruct, mounted, addresses)
+    _render_agents_footer(lines, preconstruct)
     return "\n".join(lines)
+
 
 
 # --------------------------------------------------------------------------- #
@@ -1215,11 +1389,16 @@ def render_agents_md(
 
 
 def write_preconstruct(preconstruct: PreConstruct, path: pathlib.Path | str) -> str:
-    """Write ``preconstruct`` as canonical JSON and return its content hash.
+    """Write ``preconstruct`` to ``path`` and return its content hash.
 
-    Parent directories are created, the file contains exactly the canonical
-    UTF-8 bytes (no trailing newline), and the bytes are re-read and re-hashed
-    before returning so a bad write cannot report a good pin.
+    Suffix-aware (audit F-04): a ``.md`` / ``.markdown`` target receives the
+    rendered Markdown (``AGENTS_md``); any other target -- including ``.json``
+    and suffix-less paths -- receives the canonical JSON payload exactly as
+    before.  Parent directories are created, the write is crash-atomic, and
+    the bytes are re-read and verified before returning so a bad write
+    cannot report a good pin: JSON targets round-trip through
+    ``strict_loads`` + ``hash_obj``; Markdown targets must re-read as the
+    exact rendered text.
     """
     if not isinstance(preconstruct, PreConstruct):
         raise ValidationError(
@@ -1229,6 +1408,25 @@ def write_preconstruct(preconstruct: PreConstruct, path: pathlib.Path | str) -> 
 
     target = pathlib.Path(path)
     expected = preconstruct.content_hash
+    if target.suffix.lower() in (".md", ".markdown"):
+        return _write_preconstruct_markdown(preconstruct, target, expected)
+    return _write_preconstruct_json(preconstruct, target, expected)
+
+
+def _write_preconstruct_markdown(preconstruct, target: pathlib.Path, expected: str) -> str:
+    """Write rendered Markdown; verify byte-exact round-trip."""
+    raw = (preconstruct.AGENTS_md + "\n").encode("utf-8")
+    atomic_write_bytes(target, raw)
+    reloaded = target.read_bytes()
+    if reloaded != raw:
+        raise IntegrityError(
+            f"write_preconstruct: {target} did not round-trip as Markdown"
+        )
+    return expected
+
+
+def _write_preconstruct_json(preconstruct, target: pathlib.Path, expected: str) -> str:
+    """Write canonical JSON; verify bytes + strict reload + hash pin."""
     payload = preconstruct.to_dict()
     raw = canonical_bytes(payload)
 

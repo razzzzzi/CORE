@@ -1201,6 +1201,51 @@ class HashingVectorScorer:
         return scores
 
 
+def _validate_weight_value(raw_value, where: str) -> float:
+    """Numeric gate for one blend weight (bool/non-number/non-finite/negative)."""
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+        raise ValidationError(
+            f"HybridScorer weights{where} must be a number, got {type(raw_value).__name__}"
+        )
+    value = float(raw_value)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValidationError(
+            f"HybridScorer weights{where} must be finite and >= 0.0, got {raw_value!r}"
+        )
+    return value
+
+
+def _weights_from_mapping(weights: dict) -> tuple[float | None, float | None]:
+    """Extract (lexical, hashing) from a weights mapping (aliases accepted)."""
+    lexical: float | None = None
+    hashing: float | None = None
+    for raw_key, raw_value in weights.items():
+        if not isinstance(raw_key, str):
+            raise ValidationError(f"HybridScorer weights keys must be strings, got {type(raw_key).__name__}")
+        key = raw_key.strip().lower()
+        value = _validate_weight_value(raw_value, f"[{raw_key!r}]")
+        if key in ("lexical", "tfidf", "tf-idf", "bm25", "text"):
+            lexical = value
+        elif key == "hashing":
+            hashing = value
+        else:
+            raise ValidationError(
+                f"HybridScorer weights: unknown key {raw_key!r}; expected lexical/hashing"
+            )
+    return lexical, hashing
+
+
+def _weights_from_pair(weights) -> tuple[float, float]:
+    """Extract (lexical, hashing) from a 2-sequence pair."""
+    if len(weights) != 2:
+        raise ValidationError(
+            f"HybridScorer weights pair must have exactly 2 values, got {len(weights)}"
+        )
+    lexical = _validate_weight_value(weights[0], ": lexical weight")
+    hashing = _validate_weight_value(weights[1], ": hashing weight")
+    return lexical, hashing
+
+
 def _validate_weights(weights: object) -> dict[str, float]:
     """Validate hybrid blend weights; return the normalized mapping (WORK023).
 
@@ -1211,49 +1256,10 @@ def _validate_weights(weights: object) -> dict[str, float]:
     """
     if weights is None:
         return {"lexical": 0.5, "hashing": 0.5}
-    lexical: float | None = None
-    hashing: float | None = None
     if isinstance(weights, dict):
-        for raw_key, raw_value in weights.items():
-            if not isinstance(raw_key, str):
-                raise ValidationError(f"HybridScorer weights keys must be strings, got {type(raw_key).__name__}")
-            key = raw_key.strip().lower()
-            if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
-                raise ValidationError(
-                    f"HybridScorer weights[{raw_key!r}] must be a number, got {type(raw_value).__name__}"
-                )
-            value = float(raw_value)
-            if not math.isfinite(value) or value < 0.0:
-                raise ValidationError(
-                    f"HybridScorer weights[{raw_key!r}] must be finite and >= 0.0, got {raw_value!r}"
-                )
-            if key in ("lexical", "tfidf", "tf-idf", "bm25", "text"):
-                lexical = value
-            elif key == "hashing":
-                hashing = value
-            else:
-                raise ValidationError(
-                    f"HybridScorer weights: unknown key {raw_key!r}; expected lexical/hashing"
-                )
+        lexical, hashing = _weights_from_mapping(weights)
     elif isinstance(weights, (tuple, list)):
-        if len(weights) != 2:
-            raise ValidationError(
-                f"HybridScorer weights pair must have exactly 2 values, got {len(weights)}"
-            )
-        for label, raw_value in (("lexical", weights[0]), ("hashing", weights[1])):
-            if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
-                raise ValidationError(
-                    f"HybridScorer weights: {label} weight must be a number, got {type(raw_value).__name__}"
-                )
-            value = float(raw_value)
-            if not math.isfinite(value) or value < 0.0:
-                raise ValidationError(
-                    f"HybridScorer weights: {label} weight must be finite and >= 0.0, got {raw_value!r}"
-                )
-            if label == "lexical":
-                lexical = value
-            else:
-                hashing = value
+        lexical, hashing = _weights_from_pair(weights)
     else:
         raise ValidationError(
             f"HybridScorer weights must be a mapping, a (lexical, hashing) pair, or None, got {type(weights).__name__}"
@@ -1367,6 +1373,22 @@ def resolve_scorer(scorer: "Scorer | str | None" = None) -> Scorer:
 # --------------------------------------------------------------------------- #
 # The index
 # --------------------------------------------------------------------------- #
+
+
+def _validate_search_args(query, k, min_text_score) -> float:
+    """Validate search inputs; return the coerced text floor."""
+    if not isinstance(query, NeedQuery):
+        raise ValidationError(f"search: expected a NeedQuery, got {type(query).__name__}")
+    if isinstance(k, bool) or not isinstance(k, int):
+        raise ValidationError(f"search: k must be an integer, got {type(k).__name__}")
+    if isinstance(min_text_score, bool) or not isinstance(min_text_score, (int, float)):
+        raise ValidationError(
+            f"search: min_text_score must be a number, got {type(min_text_score).__name__}"
+        )
+    floor = float(min_text_score)
+    if not math.isfinite(floor) or floor < 0.0:
+        raise ValidationError(f"search: min_text_score must be finite and >= 0.0, got {floor!r}")
+    return floor
 
 
 class TfidfIndex:
@@ -1570,6 +1592,47 @@ class TfidfIndex:
 
     # -- search ----------------------------------------------------------- #
 
+    def _select_corpus_text_scores(self, eligible, tokens, need_text, active_scorer) -> list[float]:
+        """Build/select the corpus and score text (with n-gram fallback)."""
+        if self._field_weights_given or self._stem or self._dirty:
+            corpus = self._cache.get_or_build_weighted(
+                eligible, field_weights=self._field_weights, stem=self._stem
+            )
+        else:
+            corpus = self._cache.get_or_build(eligible)
+        text_scores = active_scorer.score(corpus, tokens)
+        if tokens and max(text_scores, default=0.0) < NGRAM_FALLBACK_BELOW:
+            # Weak or absent lexical signal: let character shape contribute.
+            text_scores = self._ngram_scores(corpus, need_text, text_scores)
+        return text_scores
+
+    def _score_hits(self, eligible, text_scores, *, query_address, query_tags, min_text_score) -> list[Scored]:
+        """Clamp text, apply boosts/floor, and assemble Scored hits."""
+        scored: list[Scored] = []
+        for entry, text in zip(eligible, text_scores):
+            text = min(1.0, max(0.0, text))
+
+            address_boost = (
+                self._address_boost(self._addresses[entry.address], query_address)
+                if query_address is not None
+                else 0.0
+            )
+            shared_tags = len(query_tags.intersection(entry.tags))
+            tag_boost = min(TAG_BOOST_EACH * shared_tags, TAG_BOOST_CAP)
+
+            if text <= 0.0 and address_boost <= 0.0 and tag_boost <= 0.0:
+                continue
+            if text < min_text_score:
+                continue
+            scored.append(
+                Scored(
+                    entry=entry,
+                    score=text + address_boost + tag_boost,
+                    components={"text": text, "address": address_boost, "tag": tag_boost},
+                )
+            )
+        return scored
+
     def search(
         self,
         query: NeedQuery,
@@ -1600,17 +1663,7 @@ class TfidfIndex:
         occupy a slot when the floor is above zero.  The default ``0.0``
         preserves the historical behaviour exactly.
         """
-        if not isinstance(query, NeedQuery):
-            raise ValidationError(f"search: expected a NeedQuery, got {type(query).__name__}")
-        if isinstance(k, bool) or not isinstance(k, int):
-            raise ValidationError(f"search: k must be an integer, got {type(k).__name__}")
-        if isinstance(min_text_score, bool) or not isinstance(min_text_score, (int, float)):
-            raise ValidationError(
-                f"search: min_text_score must be a number, got {type(min_text_score).__name__}"
-            )
-        min_text_score = float(min_text_score)
-        if not math.isfinite(min_text_score) or min_text_score < 0.0:
-            raise ValidationError(f"search: min_text_score must be finite and >= 0.0, got {min_text_score!r}")
+        min_text_score = _validate_search_args(query, k, min_text_score)
         if k <= 0:
             return []
 
@@ -1632,40 +1685,14 @@ class TfidfIndex:
 
         if self._stem and tokens:
             tokens = [light_stem(token) for token in tokens]
-        if self._field_weights_given or self._stem or self._dirty:
-            corpus = self._cache.get_or_build_weighted(
-                eligible, field_weights=self._field_weights, stem=self._stem
-            )
-        else:
-            corpus = self._cache.get_or_build(eligible)
-        text_scores = active_scorer.score(corpus, tokens)
-        if tokens and max(text_scores, default=0.0) < NGRAM_FALLBACK_BELOW:
-            # Weak or absent lexical signal: let character shape contribute.
-            text_scores = self._ngram_scores(corpus, query.need, text_scores)
+        text_scores = self._select_corpus_text_scores(
+            eligible, tokens, query.need, active_scorer
+        )
 
-        scored: list[Scored] = []
-        for entry, text in zip(eligible, text_scores):
-            text = min(1.0, max(0.0, text))
-
-            address_boost = (
-                self._address_boost(self._addresses[entry.address], query_address)
-                if query_address is not None
-                else 0.0
-            )
-            shared_tags = len(query_tags.intersection(entry.tags))
-            tag_boost = min(TAG_BOOST_EACH * shared_tags, TAG_BOOST_CAP)
-
-            if text <= 0.0 and address_boost <= 0.0 and tag_boost <= 0.0:
-                continue
-            if text < min_text_score:
-                continue
-            scored.append(
-                Scored(
-                    entry=entry,
-                    score=text + address_boost + tag_boost,
-                    components={"text": text, "address": address_boost, "tag": tag_boost},
-                )
-            )
+        scored = self._score_hits(
+            eligible, text_scores, query_address=query_address,
+            query_tags=query_tags, min_text_score=min_text_score,
+        )
 
         scored.sort(key=lambda hit: (-hit.score, address_sort_key(hit.entry.address)))
         return scored[:k]

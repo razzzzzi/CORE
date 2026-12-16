@@ -274,10 +274,9 @@ def _verified_by_schema() -> dict[str, Any]:
     }
 
 
-def _entry_schema() -> dict[str, Any]:
-    """Return the Entry schema assembled from the component schemas."""
-    keys = tuple(getattr(_models, "_ENTRY_KEYS", ()))
-    properties: dict[str, Any] = {
+def _entry_core_properties() -> dict[str, Any]:
+    """Identity/text properties of the Entry schema (address/title/profile/...)."""
+    return {
         "address": _str_prop(
             "Primary address in canonical 'x.y.z' form (core3.address.ADDRESS_PATTERN).",
             pattern=_pattern(ADDRESS_PATTERN),
@@ -303,6 +302,12 @@ def _entry_schema() -> dict[str, Any]:
         "workflow": {"type": "array", "items": {"$ref": "#/$defs/WorkflowStep"}},
         "acceptance": {"$ref": "#/$defs/Acceptance"},
         "confidence": {"$ref": "#/$defs/Confidence"},
+    }
+
+
+def _entry_meta_properties() -> dict[str, Any]:
+    """Lifecycle/provenance properties of the Entry schema (ttl/.../hash)."""
+    return {
         "ttl": {
             "type": ["string", "null"],
             "description": (
@@ -326,6 +331,15 @@ def _entry_schema() -> dict[str, Any]:
         "content_hash": _hash_prop(
             "Stable-payload SHA-256 pin: '' (unsealed) or 64 lowercase hex chars."
         ),
+    }
+
+
+def _entry_schema() -> dict[str, Any]:
+    """Return the Entry schema assembled from the component schemas."""
+    keys = tuple(getattr(_models, "_ENTRY_KEYS", ()))
+    properties: dict[str, Any] = {
+        **_entry_core_properties(),
+        **_entry_meta_properties(),
     }
     # Keep only properties the current models.py actually serializes, so a
     # schema built against an older/newer models.py stays honest.  The

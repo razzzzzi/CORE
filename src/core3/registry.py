@@ -94,7 +94,7 @@ from .errors import (
     SignatureError,
     ValidationError,
 )
-from .models import ED25519_SIG_PATTERN, Entry, VerifiedBy
+from .models import ED25519_SIG_PATTERN, Entry, VerifiedBy, resolve_duration_ttl
 from .pathpolicy import resolve_within_root
 from .signatures_ed25519 import Ed25519KeyPair
 from .signatures_ed25519 import key_id_of as _ed25519_key_id
@@ -192,12 +192,10 @@ def _error_category(message: str) -> str:
 Clock = Callable[[], str]
 AddressLike = "Address | str | tuple[int, int, int]"
 
-#: Module clock consulted by ``core3.models`` when resolving duration TTLs
-#: (WORK013).  ``Registry.__init__`` points it at the instance clock for the
-#: duration of construction so a duration TTL resolves against the injected
-#: clock the entry is being built for; ``put`` re-points it before coercing
-#: dict entries.  The default is the real UTC clock.
-_module_clock: Clock = utc_now
+#: Audit F-10: duration-TTL clocks are passed explicitly
+#: (``Entry.from_dict(..., clock=self._clock)`` via ``_coerce_entry``);
+#: there is no module-global clock anymore.  Direct ``Entry``
+#: construction falls back to ``utc_now`` in ``core3.models._clock_now``.
 
 
 def _is_pending(entry: Entry) -> bool:
@@ -251,6 +249,11 @@ def generate_key(path: pathlib.Path | str) -> bytes:
     An existing key file is returned unchanged rather than rotated: a silent
     rotation would invalidate every signature already in the registry, so
     re-bootstrapping with the same key must stay a no-op.
+
+    Audit F-13: creation is atomic via temp-file + ``os.replace`` with
+    0600 permissions set on POSIX *before* the rename, so the key is
+    never briefly world-readable at its final path.  On Windows the
+    ACL warning below stands (portably unfixable here).
     """
     target = pathlib.Path(path)
     if target.exists():
@@ -258,20 +261,31 @@ def generate_key(path: pathlib.Path | str) -> bytes:
     key = os.urandom(32)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("w", encoding="ascii", newline="\n") as handle:
-            handle.write(key.hex())
+        # Atomic create: write to a sibling temp with final perms, then
+        # replace.  No window where the live key path is world-readable.
+        import tempfile as _tempfile
+
+        fd, tmp_name = _tempfile.mkstemp(
+            dir=str(target.parent), prefix=".key-", suffix=".tmp"
+        )
+        tmp_path = pathlib.Path(tmp_name)
+        try:
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="ascii", newline="\n") as handle:
+                handle.write(key.hex())
+                handle.flush()
+                if os.name == "posix":
+                    os.fsync(handle.fileno())
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     except OSError as exc:
         raise ValidationError(f"generate_key: cannot write {target}: {exc}") from exc
-    # Audit F-04/U-08: a signing key must not be created world-readable.
-    # POSIX: tighten to 0600 immediately.  Windows: ACLs are not settable
-    # portably here; warn instead of failing (the .gitignore entry and the
-    # load-time warning below are the portable mitigations).
-    if os.name == "posix":
-        try:
-            target.chmod(0o600)
-        except OSError:
-            pass
-    else:
+    # Audit F-04/U-08: on Windows warn (ACLs not portably settable here);
+    # POSIX already got 0600 via fchmod before the rename (F-13).
+    if os.name != "posix":
         print(
             f"warning: created key at {target}; restrict its ACLs to the "
             "current user (never commit core3.key)",
@@ -646,6 +660,57 @@ def _parse_journal_line(raw: str, lineno: int) -> dict:
 # --------------------------------------------------------------------------- #
 
 
+def _check_put_version_gate(candidate, existing) -> None:
+    """Strictly-greater version gate for put (stored entry must lose)."""
+    if existing is None:
+        return
+    if _semver_key(candidate.version) <= _semver_key(existing.version):
+        raise ConflictError(
+            f"entry {candidate.address}: version {candidate.version} must be strictly greater "
+            f"than the stored version {existing.version}"
+        )
+
+
+def _validate_batch_args(entries, actor, atomic) -> tuple[list, bool]:
+    """Validate put_batch inputs; return (materialized items, atomic flag)."""
+    if not isinstance(actor, str) or not actor.strip():
+        raise ValidationError("put_batch: actor must be a non-empty string")
+    if isinstance(entries, (str, bytes, dict)) or not isinstance(entries, Iterable):
+        raise ValidationError("put_batch: entries must be an iterable of Entry/mapping")
+    return list(entries), bool(atomic)
+
+
+class _ErrorCollector:
+    """Deduplicating categorized-error accumulator for verify reports."""
+
+    def __init__(self) -> None:
+        self.errors: list[CategorizedError] = []
+        self._seen: set[str] = set()
+
+    def note(self, message: str, category: str | None = None) -> None:
+        if message not in self._seen:
+            self._seen.add(message)
+            self.errors.append(
+                CategorizedError(message, category or _error_category(message))
+            )
+
+
+def _run_verify_section(run, checks: dict, name: str, note) :
+    """Run one verify section; set its check flag or note ``"name: exc"``.
+
+    A verify report must never raise: any section exception becomes a
+    categorized error note and the check stays False.  Returns the
+    section's result (or None on failure).
+    """
+    try:
+        result = run()
+    except Exception as exc:  # noqa: BLE001 - a report must never raise
+        note(f"{name}: {exc}", name)
+        return None
+    checks[name] = True
+    return result
+
+
 class Registry:
     """A validated view over a registry store rooted at ``root``.
 
@@ -665,8 +730,6 @@ class Registry:
         journal_path: pathlib.Path | str | None = None,
     ) -> None:
         """Open the registry at ``root``, initializing an empty store if absent."""
-        global _module_clock
-        _module_clock = clock
         self._clock = clock
         self._key = _coerce_key(key)
         self._keyring = _normalize_keyring(keyring)
@@ -816,24 +879,39 @@ class Registry:
         return (log_fp, int(stat.st_size), int(stat.st_mtime_ns))
 
     def _load(self) -> None:
-        """Verify the store and rebuild the in-memory entry map."""
-        snapshot = self._store.read_snapshot()
-        if snapshot is None:
-            raise IntegrityError(
-                f"{self._store.snapshot_path}: snapshot is missing; the registry cannot be opened"
-            )
-        self._store.verify_chain()
-        replayed = self._store.replay()
+        """Verify the store and rebuild the in-memory entry map.
 
-        recorded: dict[str, dict] = {}
-        for item in snapshot["entries"]:
-            address = str(parse_address(item["address"]))
-            recorded[address] = item
-        if recorded != replayed:
-            raise IntegrityError(
-                "registry snapshot diverges from the event log replay; "
-                "refusing to serve inconsistent memory"
-            )
+        The (snapshot, replay) pair is read without the writer lock, so
+        a concurrent append between the two reads can make them
+        legitimately disagree (snapshot at seq N, replay at N+1).  Only
+        the divergence verdict retries (bounded, sized to the writer
+        gap): a stable divergence -- real corruption -- still raises
+        the identical message once writers quiesce.
+        """
+        import time as _time
+
+        deadline = _time.monotonic() + 0.25
+        while True:
+            snapshot = self._store.read_snapshot()
+            if snapshot is None:
+                raise IntegrityError(
+                    f"{self._store.snapshot_path}: snapshot is missing; the registry cannot be opened"
+                )
+            self._store.verify_chain()
+            replayed = self._store.replay()
+
+            recorded: dict[str, dict] = {}
+            for item in snapshot["entries"]:
+                address = str(parse_address(item["address"]))
+                recorded[address] = item
+            if recorded == replayed:
+                break
+            if _time.monotonic() >= deadline:
+                raise IntegrityError(
+                    "registry snapshot diverges from the event log replay; "
+                    "refusing to serve inconsistent memory"
+                )
+            _time.sleep(0.02)
 
         entries: dict[str, Entry] = {}
         for address, raw in replayed.items():
@@ -942,6 +1020,29 @@ class Registry:
 
     # -- writes ----------------------------------------------------------- #
 
+    def _seal_put_candidate(self, candidate: Entry, existing: Entry | None, stamp: str) -> Entry:
+        """Carry created_at forward, stamp updated_at, seal, signature-gate."""
+        created_at = candidate.created_at or (
+            existing.created_at if existing is not None else ""
+        )
+        if not created_at:
+            created_at = stamp
+        sealed = replace(candidate, created_at=created_at, updated_at=stamp).seal()
+        self._require_signature(sealed)
+        return sealed
+
+    def _apply_committed_put(self, address: str, sealed: Entry) -> None:
+        """Apply a durable single put to memory + fingerprint bookkeeping."""
+        self._entries[address] = sealed
+        # WORK016/U-14: deferred snapshot -- the store flushes the
+        # checkpoint periodically / on hash report; the effective
+        # snapshot (checkpoint + this tail) is what reads judge.
+        # Our own append moved the log; record its fingerprint so
+        # the next put's reload short-circuits instead of re-reading
+        # the whole log (the O(N) term this work removes).
+        self._loaded_fingerprint = self._load_fingerprint()
+        self.clear_index_cache()
+
     def put(self, entry: Entry | dict, *, actor: str = DEFAULT_ACTOR) -> Entry:
         """Validate, gate, seal, append, and snapshot one entry.
 
@@ -966,9 +1067,7 @@ class Registry:
         ``reload`` under the lock still refreshes a stale view (and, via the
         store's tail fingerprint, becomes cheap when the log has not moved).
         """
-        global _module_clock
-        _module_clock = self._clock  # duration TTLs resolve on this clock
-        candidate = self._coerce_entry(entry)
+        candidate = self._coerce_entry(entry, clock=self._clock)
         if not isinstance(actor, str) or not actor.strip():
             raise ValidationError("put: actor must be a non-empty string")
         address = candidate.address
@@ -983,22 +1082,9 @@ class Registry:
                     except NotFoundError:
                         pass
                 existing = self._entries.get(address)
-                if (
-                    existing is not None
-                    and _semver_key(candidate.version) <= _semver_key(existing.version)
-                ):
-                    raise ConflictError(
-                        f"entry {address}: version {candidate.version} must be strictly greater "
-                        f"than the stored version {existing.version}"
-                    )
+                _check_put_version_gate(candidate, existing)
                 stamp = self._clock()
-                created_at = candidate.created_at or (
-                    existing.created_at if existing is not None else ""
-                )
-                if not created_at:
-                    created_at = stamp
-                sealed = replace(candidate, created_at=created_at, updated_at=stamp).seal()
-                self._require_signature(sealed)
+                sealed = self._seal_put_candidate(candidate, existing, stamp)
                 expected_prev = self._store.chain_head()
                 try:
                     self._store.append(
@@ -1014,19 +1100,105 @@ class Registry:
                     if attempt == 1:
                         raise
                     continue
-                self._entries[address] = sealed
-                # WORK016/U-14: deferred snapshot -- the store flushes the
-                # checkpoint periodically / on hash report; the effective
-                # snapshot (checkpoint + this tail) is what reads judge.
-                # Our own append moved the log; record its fingerprint so
-                # the next put's reload short-circuits instead of re-reading
-                # the whole log (the O(N) term this work removes).
-                self._loaded_fingerprint = self._load_fingerprint()
-                self.clear_index_cache()
+                self._apply_committed_put(address, sealed)
                 return sealed
         raise ConflictError(  # pragma: no cover - loop always returns or raises
             f"entry {address}: put could not commit after one CAS retry"
         )
+
+    def _validate_batch_items(
+        self, raw_items: list, *, atomic: bool
+    ) -> tuple[list[Entry], list[dict]]:
+        """Coerce + seal every batch item before any append (WORK022).
+
+        In atomic mode the first failure raises (nothing appended);
+        otherwise failures collect as ``{"address", "error"}`` verdicts
+        and valid entries commit.  Duplicates inside the batch are
+        rejected in both modes.
+        """
+        applied: list[Entry] = []
+        rejected: list[dict] = []
+        seen_addresses: set[str] = set()
+        for raw in raw_items:
+            address_of: str | None = None
+            try:
+                candidate = self._coerce_entry(raw, clock=self._clock)
+                address_of = candidate.address
+                if address_of in seen_addresses:
+                    raise ConflictError(
+                        f"put_batch: duplicate address {address_of} in batch"
+                    )
+                seen_addresses.add(address_of)
+                sealed = self._prepare_batch_entry(candidate)
+            except Exception as exc:  # noqa: BLE001 - per-entry verdict collected below
+                if atomic:
+                    raise
+                rejected.append(
+                    {"address": address_of, "error": str(exc)}
+                )
+                continue
+            applied.append(sealed)
+        return applied, rejected
+
+    @staticmethod
+    def _batch_report(
+        *,
+        atomic_flag: bool,
+        actor: str,
+        batch_id: str | None,
+        applied: list,
+        rejected: list,
+        seqs: list | None,
+    ) -> dict:
+        """Assemble the ``core3.batch-put/1`` report mapping."""
+        return {
+            "schema": BATCH_REPORT_SCHEMA,
+            "atomic": atomic_flag,
+            "actor": actor,
+            "batch_id": batch_id,
+            "applied": [entry.address for entry in applied],
+            "rejected": rejected,
+            "events_appended": len(applied),
+            "seqs": seqs,
+            "entries": list(applied),
+        }
+
+    def _append_batch_events(self, applied: list, *, actor: str, stamp: str) -> tuple[int, int]:
+        """Append the sealed batch as one contiguous group; return (first, last) seq.
+
+        Runs under the caller's locked() hold.  A ConflictError from the
+        store propagates so the caller can take its one CAS retry.
+        """
+        start_seq: int | None = None
+        last_seq = 0
+        for sealed in applied:
+            event = self._store.append(
+                op="put",
+                address=sealed.address,
+                version=sealed.version,
+                entry=sealed.to_dict(),
+                actor=actor,
+                at=stamp,
+            )
+            if start_seq is None:
+                start_seq = int(event["seq"])
+            last_seq = int(event["seq"])
+        assert start_seq is not None  # applied is non-empty (caller-checked)
+        return start_seq, last_seq
+
+    def _apply_committed_batch(self, batch_id: str, start_seq: int, last_seq: int, applied: list) -> None:
+        """Stamp tail, apply to memory, refresh fingerprint/cache, one flush."""
+        self._stamp_batch_tail(batch_id, start_seq, last_seq)
+        for sealed in applied:
+            self._entries[sealed.address] = sealed
+        self._loaded_fingerprint = self._load_fingerprint()
+        self.clear_index_cache()
+        # One snapshot flush for the whole batch (WORK022): the
+        # checkpoint now names the post-batch seq exactly once.
+        try:
+            self._store.flush_snapshot()
+        except Exception:  # noqa: BLE001 - deferred flush still reads correctly
+            pass
 
     def put_batch(
         self,
@@ -1072,14 +1244,7 @@ class Registry:
         add lifecycle/shutdown and ordering risks on top of a mechanism
         that is already safe.
         """
-        global _module_clock
-        _module_clock = self._clock  # duration TTLs resolve on this clock
-        if not isinstance(actor, str) or not actor.strip():
-            raise ValidationError("put_batch: actor must be a non-empty string")
-        if isinstance(entries, (str, bytes, dict)) or not isinstance(entries, Iterable):
-            raise ValidationError("put_batch: entries must be an iterable of Entry/mapping")
-        raw_items = list(entries)
-        atomic_flag = bool(atomic)
+        raw_items, atomic_flag = _validate_batch_args(entries, actor, atomic)
 
         for attempt in range(2):
             with self._store.locked():
@@ -1088,84 +1253,31 @@ class Registry:
                         self.reload()
                     except NotFoundError:
                         pass
-                applied: list[Entry] = []
-                rejected: list[dict] = []
-                seen_addresses: set[str] = set()
-                for raw in raw_items:
-                    address_of: str | None = None
-                    try:
-                        candidate = self._coerce_entry(raw)
-                        address_of = candidate.address
-                        if address_of in seen_addresses:
-                            raise ConflictError(
-                                f"put_batch: duplicate address {address_of} in batch"
-                            )
-                        seen_addresses.add(address_of)
-                        sealed = self._prepare_batch_entry(candidate)
-                    except Exception as exc:  # noqa: BLE001 - per-entry verdict collected below
-                        if atomic_flag:
-                            raise
-                        rejected.append(
-                            {"address": address_of, "error": str(exc)}
-                        )
-                        continue
-                    applied.append(sealed)
+                applied, rejected = self._validate_batch_items(
+                    raw_items, atomic=atomic_flag
+                )
 
                 if not applied:
-                    return {
-                        "schema": BATCH_REPORT_SCHEMA,
-                        "atomic": atomic_flag,
-                        "actor": actor,
-                        "batch_id": None,
-                        "applied": [],
-                        "rejected": rejected,
-                        "events_appended": 0,
-                        "seqs": None,
-                        "entries": [],
-                    }
+                    return self._batch_report(
+                        atomic_flag=atomic_flag, actor=actor, batch_id=None,
+                        applied=[], rejected=rejected, seqs=None,
+                    )
 
                 batch_id = uuid.uuid4().hex
                 stamp = self._clock()
-                start_seq: int | None = None
                 try:
-                    for sealed in applied:
-                        event = self._store.append(
-                            op="put",
-                            address=sealed.address,
-                            version=sealed.version,
-                            entry=sealed.to_dict(),
-                            actor=actor,
-                            at=stamp,
-                        )
-                        if start_seq is None:
-                            start_seq = int(event["seq"])
-                        last_seq = int(event["seq"])
+                    start_seq, last_seq = self._append_batch_events(
+                        applied, actor=actor, stamp=stamp
+                    )
                 except ConflictError:
                     if attempt == 1:
                         raise
                     continue  # one CAS retry after reload, like put()
-                self._stamp_batch_tail(batch_id, start_seq, last_seq)
-                for sealed in applied:
-                    self._entries[sealed.address] = sealed
-                self._loaded_fingerprint = self._load_fingerprint()
-                self.clear_index_cache()
-                # One snapshot flush for the whole batch (WORK022): the
-                # checkpoint now names the post-batch seq exactly once.
-                try:
-                    self._store.flush_snapshot()
-                except Exception:  # noqa: BLE001 - deferred flush still reads correctly
-                    pass
-                return {
-                    "schema": BATCH_REPORT_SCHEMA,
-                    "atomic": atomic_flag,
-                    "actor": actor,
-                    "batch_id": batch_id,
-                    "applied": [entry.address for entry in applied],
-                    "rejected": rejected,
-                    "events_appended": len(applied),
-                    "seqs": [start_seq, last_seq],
-                    "entries": list(applied),
-                }
+                self._apply_committed_batch(batch_id, start_seq, last_seq, applied)
+                return self._batch_report(
+                    atomic_flag=atomic_flag, actor=actor, batch_id=batch_id,
+                    applied=applied, rejected=rejected, seqs=[start_seq, last_seq],
+                )
         raise ConflictError(  # pragma: no cover - loop always returns or raises
             "put_batch: batch could not commit after one CAS retry"
         )
@@ -1197,25 +1309,9 @@ class Registry:
         self._require_signature(sealed)
         return sealed
 
-    def _stamp_batch_tail(self, batch_id: str, first_seq: int, last_seq: int) -> None:
-        """Stamp ``batch_id`` onto the just-appended contiguous tail events.
-
-        Runs while the store lock is still held (the caller holds it for the
-        whole batch), so no other writer can interleave: the tail lines are
-        rewritten in place, one at a time, each gaining the additive
-        ``batch_id`` key and a recomputed chain hash.  Because the hash of
-        the first stamped event changes, every later event's ``prev`` must
-        be re-linked too -- the rewrite walks the batch in order, updating
-        ``prev``/``hash`` -- then the store's tail cache and fingerprint are
-        reseeded from the rewritten lines so subsequent appends stay O(1)
-        and chain onto the new head.  A rewrite failure raises
-        :class:`IntegrityError`; the exception propagates *after* the events
-        are durable, so ``put_batch`` does not report success for a batch
-        whose tail could not be stamped (the chain still verifies, un- or
-        partially stamped, and a retry via fingerprint-mismatch reseed
-        keeps serving correct state).
-        """
-        path = self._store.events_path
+    @staticmethod
+    def _batch_tail_events(path, batch_id: str, first_seq: int, last_seq: int):
+        """Read + validate + restamp the batch tail; return (lines, positions, events)."""
         try:
             lines = path.read_bytes().splitlines()
         except OSError as exc:
@@ -1244,6 +1340,11 @@ class Registry:
                 event["hash"] = hash_obj({k: v for k, v in event.items() if k != "hash"})
             previous = str(event["hash"])
             events.append(event)
+        return lines, tail_positions, events
+
+    @staticmethod
+    def _rewrite_batch_tail(path, lines, tail_positions, events) -> None:
+        """Rewrite prefix + stamped tail in place (flush + fsync)."""
         try:
             with path.open("wb") as handle:
                 prefix = lines[: tail_positions[0]] if tail_positions else []
@@ -1255,6 +1356,30 @@ class Registry:
                 os.fsync(handle.fileno())
         except OSError as exc:
             raise IntegrityError(f"{path}: cannot rewrite event tail for batch stamp: {exc}") from exc
+
+    def _stamp_batch_tail(self, batch_id: str, first_seq: int, last_seq: int) -> None:
+        """Stamp ``batch_id`` onto the just-appended contiguous tail events.
+
+        Runs while the store lock is still held (the caller holds it for the
+        whole batch), so no other writer can interleave: the tail lines are
+        rewritten in place, one at a time, each gaining the additive
+        ``batch_id`` key and a recomputed chain hash.  Because the hash of
+        the first stamped event changes, every later event's ``prev`` must
+        be re-linked too -- the rewrite walks the batch in order, updating
+        ``prev``/``hash`` -- then the store's tail cache and fingerprint are
+        reseeded from the rewritten lines so subsequent appends stay O(1)
+        and chain onto the new head.  A rewrite failure raises
+        :class:`IntegrityError`; the exception propagates *after* the events
+        are durable, so ``put_batch`` does not report success for a batch
+        whose tail could not be stamped (the chain still verifies, un- or
+        partially stamped, and a retry via fingerprint-mismatch reseed
+        keeps serving correct state).
+        """
+        path = self._store.events_path
+        lines, tail_positions, events = self._batch_tail_events(
+            path, batch_id, first_seq, last_seq
+        )
+        self._rewrite_batch_tail(path, lines, tail_positions, events)
         # Reseed the tail cache from the exact bytes now on disk.
         try:
             self._store._tail_fingerprint = None
@@ -1263,12 +1388,12 @@ class Registry:
             self._store._tail_fingerprint = None
 
     @staticmethod
-    def _coerce_entry(value: Entry | dict) -> Entry:
+    def _coerce_entry(value: Entry | dict, clock: Any = None) -> Entry:
         """Accept a validated Entry or a strict entry mapping."""
         if isinstance(value, Entry):
             return value
         if isinstance(value, dict):
-            return Entry.from_dict(value)
+            return Entry.from_dict(value, clock=clock)
         raise ValidationError(f"put: expected an Entry or a mapping, got {type(value).__name__}")
 
     def delete(self, address: AddressLike, *, actor: str = DEFAULT_ACTOR) -> None:
@@ -1484,6 +1609,115 @@ class Registry:
             raise IntegrityError(f"{target}: cannot append journal record: {exc}") from exc
         return record
 
+    def _journal_target_path(self, path: pathlib.Path | str | None) -> pathlib.Path | None:
+        """Resolve the journal to replay: configured, explicit, or None."""
+        if path is None:
+            return self._journal_path
+        explicit = pathlib.Path(path).expanduser()
+        return explicit if explicit.is_absolute() else self.root / explicit
+
+    @staticmethod
+    def _replay_journal_lines(predictor, text: str, warnings: list) -> tuple[int, int]:
+        """Replay journal text into ``predictor``; return (trained, skipped).
+
+        Per line: parse (malformed -> warning+skip), require hits and
+        consumable needs, then ``record_outcome(block=hits[0], ...)`` --
+        a line trains only when the block count actually moves (self-only
+        consumed cleans to empty and skips).  Blank lines are ignored.
+        """
+        trained = 0
+        skipped = 0
+        for lineno, raw in enumerate(text.splitlines(), start=1):
+            if not raw.strip():
+                continue
+            try:
+                line = _parse_journal_line(raw, lineno)
+            except ValidationError as exc:
+                skipped += 1
+                warnings.append(str(exc))
+                continue
+            if not line["hits"]:
+                skipped += 1
+                warnings.append(
+                    f"line {lineno}: no hits; block address underivable, skipped"
+                )
+                continue
+            if not line["consumed"]:
+                skipped += 1
+                warnings.append(f"line {lineno}: empty consumed, skipped")
+                continue
+            blocks_before_line = int(predictor.to_dict()["blocks"])
+            predictor.record_outcome(
+                line["hits"][0],
+                line["consumed"],
+                tags=line["tags"],
+                predicted=line["predicted"],
+            )
+            if int(predictor.to_dict()["blocks"]) > blocks_before_line:
+                trained += 1
+            else:
+                skipped += 1
+                warnings.append(
+                    f"line {lineno}: consumed cleans to empty (self-only), skipped"
+                )
+        return trained, skipped
+
+    @staticmethod
+    def _load_journal_predictor(predictor_path: pathlib.Path):
+        """Load the persisted predictor when present; fresh otherwise."""
+        from .predictor import NeedPredictor
+
+        if predictor_path.exists():
+            return NeedPredictor.load(predictor_path)
+        return NeedPredictor()
+
+    def _read_journal_text(self, predictor, target, warnings: list) -> tuple[int, int]:
+        """Resolve + read + replay the journal; return (trained, skipped).
+
+        Disabled/missing/unreadable journals append exactly one warning
+        and train nothing (clean all-zero report, never raises).
+        """
+        if target is None:
+            warnings.append(
+                "journal disabled (journal_path=None); nothing to train"
+            )
+            return 0, 0
+        if not target.exists():
+            warnings.append(f"journal not found: {target}")
+            return 0, 0
+        try:
+            text = target.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            warnings.append(f"journal unreadable: {target}: {exc}")
+            text = ""
+        return self._replay_journal_lines(predictor, text, warnings)
+
+    @staticmethod
+    def _journal_train_report(
+        *,
+        dry: bool,
+        trained: int,
+        skipped: int,
+        warnings: list,
+        before: int,
+        after: int,
+        mean_d_before: float,
+        mean_d_after: float,
+    ) -> dict:
+        """Assemble the ``core3.journal-train/1`` report mapping."""
+        return {
+            "schema": JOURNAL_TRAIN_SCHEMA,
+            "dry_run": dry,
+            "blocks": trained,
+            "skipped": skipped,
+            "warnings": warnings,
+            "before": before,
+            "after": after,
+            "mean_d_before": mean_d_before,
+            "mean_d_after": mean_d_after,
+            "improved": mean_d_after > mean_d_before,
+        }
+
     def train_from_journal(
         self,
         path: pathlib.Path | str | None = None,
@@ -1535,86 +1769,174 @@ class Registry:
         from .predictor import NeedPredictor
 
         dry = bool(dry_run)
-        if path is None:
-            target = self._journal_path
-        else:
-            explicit = pathlib.Path(path).expanduser()
-            target = explicit if explicit.is_absolute() else self.root / explicit
+        target = self._journal_target_path(path)
         predictor_path = self.root / "predictor.json"
         warnings: list[str] = []
         trained = 0
         skipped = 0
         with self._store.locked():
-            predictor = (
-                NeedPredictor.load(predictor_path)
-                if predictor_path.exists()
-                else NeedPredictor()
-            )
+            predictor = self._load_journal_predictor(predictor_path)
             before = int(predictor.to_dict()["blocks"])
             mean_d_before = predictor.mean_d
-            if target is None:
-                warnings.append(
-                    "journal disabled (journal_path=None); nothing to train"
-                )
-            elif not target.exists():
-                warnings.append(f"journal not found: {target}")
-            else:
-                try:
-                    text = target.read_text(encoding="utf-8", errors="replace")
-                except OSError as exc:
-                    warnings.append(f"journal unreadable: {target}: {exc}")
-                    text = ""
-                for lineno, raw in enumerate(text.splitlines(), start=1):
-                    if not raw.strip():
-                        continue
-                    try:
-                        line = _parse_journal_line(raw, lineno)
-                    except ValidationError as exc:
-                        skipped += 1
-                        warnings.append(str(exc))
-                        continue
-                    if not line["hits"]:
-                        skipped += 1
-                        warnings.append(
-                            f"line {lineno}: no hits; block address underivable, skipped"
-                        )
-                        continue
-                    if not line["consumed"]:
-                        skipped += 1
-                        warnings.append(f"line {lineno}: empty consumed, skipped")
-                        continue
-                    blocks_before_line = int(predictor.to_dict()["blocks"])
-                    predictor.record_outcome(
-                        line["hits"][0],
-                        line["consumed"],
-                        tags=line["tags"],
-                        predicted=line["predicted"],
-                    )
-                    if int(predictor.to_dict()["blocks"]) > blocks_before_line:
-                        trained += 1
-                    else:
-                        skipped += 1
-                        warnings.append(
-                            f"line {lineno}: consumed cleans to empty (self-only), skipped"
-                        )
+            trained, skipped = self._read_journal_text(
+                predictor, target, warnings
+            )
             after = int(predictor.to_dict()["blocks"])
             mean_d_after = predictor.mean_d
             if not dry and after != before:
                 predictor.save(predictor_path)
-        return {
-            "schema": JOURNAL_TRAIN_SCHEMA,
-            "dry_run": dry,
-            "blocks": trained,
-            "skipped": skipped,
-            "warnings": warnings,
-            "before": before,
-            "after": after,
-            "mean_d_before": mean_d_before,
-            "mean_d_after": mean_d_after,
-            "improved": mean_d_after > mean_d_before,
-        }
+        return self._journal_train_report(
+            dry=dry, trained=trained, skipped=skipped, warnings=warnings,
+            before=before, after=after,
+            mean_d_before=mean_d_before, mean_d_after=mean_d_after,
+        )
 
     # -- reporting -------------------------------------------------------- #
+
+    def _verify_chain_section(self, verify_manifest: dict | None) -> None:
+        """Chain check: manifest fast path or full chain verification."""
+        if verify_manifest is not None and self._verify_via_manifest(verify_manifest):
+            return
+        self._store.verify_chain()
+
+    def _verify_snapshot_section(self) -> dict:
+        """Snapshot-vs-replay check; return the replayed live set."""
+        snapshot = self._store.read_snapshot()
+        if snapshot is None:
+            raise IntegrityError("snapshot is missing")
+        replayed = self._store.replay()
+        recorded = {str(parse_address(item["address"])): item for item in snapshot["entries"]}
+        if recorded != replayed:
+            raise IntegrityError("snapshot diverges from the event log replay")
+        return replayed
+
+    def _check_knowledge_pin(self, address: str, ref) -> CategorizedError | None:
+        """Verdict for one non-empty knowledge pin (None = holds)."""
+        try:
+            target = resolve_within_root(self.root, ref.ref, "knowledge pin")
+        except ValidationError:
+            return CategorizedError(
+                f"entry {address}: knowledge pin {ref.ref!r} escapes root; "
+                "pin unverifiable",
+                "knowledge",
+            )
+        except OSError as exc:
+            return CategorizedError(
+                f"entry {address}: knowledge pin {ref.ref!r} unresolvable: {exc}",
+                "knowledge",
+            )
+        try:
+            exists = target.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            return CategorizedError(
+                f"entry {address}: knowledge pin {ref.ref!r} file missing; pin unverifiable",
+                "knowledge",
+            )
+        try:
+            actual = hash_file(target)
+        except OSError as exc:
+            return CategorizedError(
+                f"entry {address}: knowledge pin {ref.ref!r} unreadable: {exc}",
+                "knowledge",
+            )
+        if actual != ref.sha256:
+            return CategorizedError(
+                f"entry {address}: knowledge pin mismatch for {ref.ref!r}",
+                "knowledge",
+            )
+        return None
+
+    def _entry_pin_errors(self, entry: Entry) -> list[CategorizedError]:
+        """Knowledge-pin errors for one entry (WORK013/F-04 containment).
+
+        Rechecks every non-empty pin against the file under the registry
+        root; a drifted or deleted pinned file is stale knowledge and
+        fails the entries check.  Resolution REQUIRES containment under
+        the registry root (mirror of bootstrap._knowledge_digest), so a
+        symlink or Windows junction planted inside the root pointing
+        outside it fails as an escape instead of being hashed blindly.
+        """
+        address = entry.address
+        errors: list[CategorizedError] = []
+        for ref in entry.knowledge:
+            if not ref.sha256:
+                continue
+            verdict = self._check_knowledge_pin(address, ref)
+            if verdict is not None:
+                errors.append(verdict)
+        return errors
+
+    def _entry_integrity_errors(self, replayed: dict | None) -> list[CategorizedError]:
+        """Per-entry address/hash checks + pins + replay-divergence check.
+
+        Order is the historical one: sorted-address loop (declaration,
+        content hash, pins per entry), then the in-memory-vs-replay
+        divergence verdict last.
+        """
+        entry_errors: list[CategorizedError] = []
+        for address in sorted(self._entries, key=address_sort_key):
+            entry = self._entries[address]
+            if entry.address != address:
+                entry_errors.append(
+                    CategorizedError(
+                        f"entry {address}: declares address {entry.address}", "entries"
+                    )
+                )
+            if not entry.content_hash:
+                entry_errors.append(
+                    CategorizedError(f"entry {address}: missing content hash", "entries")
+                )
+            elif not entry.verify_content():
+                entry_errors.append(
+                    CategorizedError(f"entry {address}: content hash mismatch", "entries")
+                )
+            entry_errors.extend(self._entry_pin_errors(entry))
+        if replayed is not None:
+            in_memory = {address: entry.to_dict() for address, entry in self._entries.items()}
+            if in_memory != replayed:
+                entry_errors.append(
+                    CategorizedError(
+                        "in-memory entries diverge from the event log replay", "entries"
+                    )
+                )
+        return entry_errors
+
+    def _assemble_verify_result(self, checks: dict, errors: list) -> dict:
+        """Pending list + per-category summary + additive tombstone keys."""
+        pending_addresses = [
+            address
+            for address in sorted(self._entries, key=address_sort_key)
+            if _is_pending(self._entries[address])
+        ]
+        # WORK022 additive per-category summary: each category carries
+        # {ok, count, errors[]}; knowledge errors are the pin subset of the
+        # entries failures (they still fail checks["entries"], unchanged).
+        categories: dict[str, dict] = {
+            name: {"ok": True, "count": 0, "errors": []} for name in VERIFY_CATEGORIES
+        }
+        for error in errors:
+            bucket = categories[error.category]
+            bucket["errors"].append(error)
+            bucket["count"] = len(bucket["errors"])
+        for bucket in categories.values():
+            bucket["ok"] = bucket["count"] == 0
+        result: dict[str, Any] = {
+            "ok": all(checks.values()),
+            "checks": checks,
+            "errors": errors,
+            "pending": len(pending_addresses),
+            "pending_addresses": pending_addresses,
+            "categories": categories,
+        }
+        # WORK016/F-05: additive tombstone visibility (present only when
+        # tombstones exist); never affects ok/checks/errors.
+        tombstoned = self._tombstone_versions()
+        if tombstoned:
+            result["tombstoned"] = len(tombstoned)
+            result["tombstoned_addresses"] = sorted(tombstoned, key=address_sort_key)
+        return result
 
     def verify_integrity(
         self,
@@ -1677,126 +1999,21 @@ class Registry:
                 f"verify_integrity: workers must be a positive int, got {workers!r}"
             )
         checks = {"chain": False, "snapshot": False, "entries": False, "signatures": False}
-        errors: list[CategorizedError] = []
-        seen: set[str] = set()
+        collector = _ErrorCollector()
 
         def note(message: str, category: str | None = None) -> None:
-            if message not in seen:
-                seen.add(message)
-                errors.append(
-                    CategorizedError(message, category or _error_category(message))
-                )
+            collector.note(message, category)
 
-        def _chain_ok() -> bool:
-            if verify_manifest is not None and self._verify_via_manifest(verify_manifest):
-                return True
-            self._store.verify_chain()
-            return True
+        _run_verify_section(
+            lambda: self._verify_chain_section(verify_manifest),
+            checks, "chain", note,
+        )
 
-        try:
-            _chain_ok()
-        except Exception as exc:  # noqa: BLE001 - a report must never raise
-            note(f"chain: {exc}", "chain")
-        else:
-            checks["chain"] = True
+        replayed = _run_verify_section(
+            self._verify_snapshot_section, checks, "snapshot", note
+        )
 
-        replayed: dict[str, dict] | None = None
-        try:
-            snapshot = self._store.read_snapshot()
-            if snapshot is None:
-                raise IntegrityError("snapshot is missing")
-            replayed = self._store.replay()
-            recorded = {str(parse_address(item["address"])): item for item in snapshot["entries"]}
-            if recorded != replayed:
-                raise IntegrityError("snapshot diverges from the event log replay")
-        except Exception as exc:  # noqa: BLE001
-            note(f"snapshot: {exc}", "snapshot")
-        else:
-            checks["snapshot"] = True
-
-        entry_errors: list[CategorizedError] = []
-        for address in sorted(self._entries, key=address_sort_key):
-            entry = self._entries[address]
-            if entry.address != address:
-                entry_errors.append(
-                    CategorizedError(
-                        f"entry {address}: declares address {entry.address}", "entries"
-                    )
-                )
-            if not entry.content_hash:
-                entry_errors.append(
-                    CategorizedError(f"entry {address}: missing content hash", "entries")
-                )
-            elif not entry.verify_content():
-                entry_errors.append(
-                    CategorizedError(f"entry {address}: content hash mismatch", "entries")
-                )
-            # Knowledge pins: recheck every non-empty pin against the file
-            # under the registry root.  A drifted or deleted pinned file is
-            # stale knowledge and must fail the entries check.
-            # WORK013/F-04: resolve first and REQUIRE containment under the
-            # registry root (mirror of bootstrap._knowledge_digest), so a
-            # symlink or Windows junction planted inside the root pointing
-            # outside it fails as an escape instead of being hashed blindly.
-            for ref in entry.knowledge:
-                if not ref.sha256:
-                    continue
-                try:
-                    target = resolve_within_root(self.root, ref.ref, "knowledge pin")
-                except ValidationError:
-                    entry_errors.append(
-                        CategorizedError(
-                            f"entry {address}: knowledge pin {ref.ref!r} escapes root; "
-                            "pin unverifiable",
-                            "knowledge",
-                        )
-                    )
-                    continue
-                except OSError as exc:
-                    entry_errors.append(
-                        CategorizedError(
-                            f"entry {address}: knowledge pin {ref.ref!r} unresolvable: {exc}",
-                            "knowledge",
-                        )
-                    )
-                    continue
-                try:
-                    exists = target.is_file()
-                except OSError:
-                    exists = False
-                if not exists:
-                    entry_errors.append(
-                        CategorizedError(
-                            f"entry {address}: knowledge pin {ref.ref!r} file missing; pin unverifiable",
-                            "knowledge",
-                        )
-                    )
-                    continue
-                try:
-                    actual = hash_file(target)
-                except OSError as exc:
-                    entry_errors.append(
-                        CategorizedError(
-                            f"entry {address}: knowledge pin {ref.ref!r} unreadable: {exc}",
-                            "knowledge",
-                        )
-                    )
-                    continue
-                if actual != ref.sha256:
-                    entry_errors.append(
-                        CategorizedError(
-                            f"entry {address}: knowledge pin mismatch for {ref.ref!r}",
-                            "knowledge",
-                        )
-                    )
-        if replayed is not None:
-            in_memory = {address: entry.to_dict() for address, entry in self._entries.items()}
-            if in_memory != replayed:
-                entry_errors.append(
-                    CategorizedError(
-                        "in-memory entries diverge from the event log replay", "entries"
-                    )
-                )
+        entry_errors = self._entry_integrity_errors(replayed)
         if entry_errors:
             for message in entry_errors:
                 note(str(message), message.category)
@@ -1812,38 +2029,48 @@ class Registry:
         else:
             checks["signatures"] = True
 
-        pending_addresses = [
-            address
-            for address in sorted(self._entries, key=address_sort_key)
-            if _is_pending(self._entries[address])
-        ]
-        # WORK022 additive per-category summary: each category carries
-        # {ok, count, errors[]}; knowledge errors are the pin subset of the
-        # entries failures (they still fail checks["entries"], unchanged).
-        categories: dict[str, dict] = {
-            name: {"ok": True, "count": 0, "errors": []} for name in VERIFY_CATEGORIES
-        }
-        for error in errors:
-            bucket = categories[error.category]
-            bucket["errors"].append(error)
-            bucket["count"] = len(bucket["errors"])
-        for bucket in categories.values():
-            bucket["ok"] = bucket["count"] == 0
-        result: dict[str, Any] = {
-            "ok": all(checks.values()),
-            "checks": checks,
-            "errors": errors,
-            "pending": len(pending_addresses),
-            "pending_addresses": pending_addresses,
-            "categories": categories,
-        }
-        # WORK016/F-05: additive tombstone visibility (present only when
-        # tombstones exist); never affects ok/checks/errors.
-        tombstoned = self._tombstone_versions()
-        if tombstoned:
-            result["tombstoned"] = len(tombstoned)
-            result["tombstoned_addresses"] = sorted(tombstoned, key=address_sort_key)
-        return result
+        return self._assemble_verify_result(checks, collector.errors)
+
+    def _check_entry_signature(self, address: str) -> CategorizedError | None:
+        """Per-entry signature verdict (ed25519 keyring / legacy HMAC)."""
+        entry = self._entries[address]
+        verified = entry.verified_by
+        sig = verified.sig or ""
+        ed_match = ED25519_SIG_PATTERN.match(sig)
+        if ed_match is not None:
+            # ed25519 extended scope: keyring only, fail closed when the
+            # named key is absent (never downgrade to the HMAC path).
+            public = self._keyring.get(ed_match.group(1))
+            if public is None:
+                return CategorizedError(
+                    f"entry {address}: ed25519 key id {ed_match.group(1)!r} "
+                    "not in keyring; unverifiable (fail closed)",
+                    "signatures",
+                )
+            if not _verify_ed25519_entry(entry, public):
+                return CategorizedError(
+                    f"entry {address}: ed25519 signature does not match "
+                    "extended payload (provenance tamper or wrong key)",
+                    "signatures",
+                )
+            return None
+        if sig.startswith("ed25519:"):
+            return CategorizedError(
+                f"entry {address}: malformed ed25519 signature", "signatures"
+            )
+        if not _HASH_PATTERN.match(sig):
+            return CategorizedError(
+                f"entry {address}: malformed signature", "signatures"
+            )
+        # Legacy HMAC scope (content_hash only), unchanged.
+        if self._key is not None and not verify_signature(
+            self._key, entry.content_hash, sig
+        ):
+            return CategorizedError(
+                f"entry {address}: signature does not match content hash",
+                "signatures",
+            )
+        return None
 
     def _signature_sweep(
         self, *, parallel: bool, workers: int
@@ -1866,46 +2093,7 @@ class Registry:
         ]
         signed_count = len(signed_addresses)
 
-        def check(address: str) -> CategorizedError | None:
-            entry = self._entries[address]
-            verified = entry.verified_by
-            sig = verified.sig or ""
-            ed_match = ED25519_SIG_PATTERN.match(sig)
-            if ed_match is not None:
-                # ed25519 extended scope: keyring only, fail closed when the
-                # named key is absent (never downgrade to the HMAC path).
-                public = self._keyring.get(ed_match.group(1))
-                if public is None:
-                    return CategorizedError(
-                        f"entry {address}: ed25519 key id {ed_match.group(1)!r} "
-                        "not in keyring; unverifiable (fail closed)",
-                        "signatures",
-                    )
-                if not _verify_ed25519_entry(entry, public):
-                    return CategorizedError(
-                        f"entry {address}: ed25519 signature does not match "
-                        "extended payload (provenance tamper or wrong key)",
-                        "signatures",
-                    )
-                return None
-            if sig.startswith("ed25519:"):
-                return CategorizedError(
-                    f"entry {address}: malformed ed25519 signature", "signatures"
-                )
-            if not _HASH_PATTERN.match(sig):
-                return CategorizedError(
-                    f"entry {address}: malformed signature", "signatures"
-                )
-            # Legacy HMAC scope (content_hash only), unchanged.
-            if self._key is not None and not verify_signature(
-                self._key, entry.content_hash, sig
-            ):
-                return CategorizedError(
-                    f"entry {address}: signature does not match content hash",
-                    "signatures",
-                )
-            return None
-
+        check = self._check_entry_signature
         errors: list[CategorizedError] = []
         if parallel and signed_addresses:
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -2015,6 +2203,41 @@ class Registry:
             result["tombstoned_addresses"] = sorted(tombstoned, key=address_sort_key)
         return result
 
+    def _resolve_stale_now(self, now: str | None, within_days) -> tuple[Any, str]:
+        """Validate within_days + resolve `now` to (datetime, canonical ISO)."""
+        if isinstance(within_days, bool) or not isinstance(within_days, int):
+            raise ValidationError(
+                f"stale_report: within_days must be an int, got {type(within_days).__name__}"
+            )
+        if within_days < 0:
+            raise ValidationError(f"stale_report: within_days must be >= 0, got {within_days}")
+        raw_now = self._clock() if now is None else now
+        try:
+            now_dt = parse_iso(raw_now)
+        except ValidationError as exc:
+            raise ValidationError(f"stale_report: invalid now {raw_now!r}: {exc}") from exc
+        return now_dt, format_iso(now_dt)
+
+    @staticmethod
+    def _stale_buckets(entries, now_dt, now_iso: str, window) -> tuple[list[str], list[str], list[dict]]:
+        """Partition entries into (expired, pending, expiring) buckets."""
+        expired: list[str] = []
+        pending: list[str] = []
+        expiring: list[dict] = []
+        for entry in entries:
+            if _is_pending(entry):
+                pending.append(entry.address)
+            if entry.is_expired(now_iso):
+                expired.append(entry.address)
+                continue
+            if entry.ttl:
+                delta = parse_iso(entry.ttl) - now_dt
+                if delta <= window:  # delta > 0 here: not expired, checked above
+                    expiring.append(
+                        {"address": entry.address, "ttl": entry.ttl, "days_left": delta.days}
+                    )
+        return expired, pending, expiring
+
     def stale_report(self, now: str | None = None, *, within_days: int = 30) -> dict:
         """Return a read-only sweep of expired, pending, and soon-expiring entries.
 
@@ -2034,35 +2257,10 @@ class Registry:
         :attr:`entries`).  This method never writes: it reads only the
         in-memory entries.
         """
-        if isinstance(within_days, bool) or not isinstance(within_days, int):
-            raise ValidationError(
-                f"stale_report: within_days must be an int, got {type(within_days).__name__}"
-            )
-        if within_days < 0:
-            raise ValidationError(f"stale_report: within_days must be >= 0, got {within_days}")
-        raw_now = self._clock() if now is None else now
-        try:
-            now_dt = parse_iso(raw_now)
-        except ValidationError as exc:
-            raise ValidationError(f"stale_report: invalid now {raw_now!r}: {exc}") from exc
-        now_iso = format_iso(now_dt)
+        now_dt, now_iso = self._resolve_stale_now(now, within_days)
         window = timedelta(days=within_days)
-        expired: list[str] = []
-        pending: list[str] = []
-        expiring: list[dict] = []
         entries = self.entries
-        for entry in entries:
-            if _is_pending(entry):
-                pending.append(entry.address)
-            if entry.is_expired(now_iso):
-                expired.append(entry.address)
-                continue
-            if entry.ttl:
-                delta = parse_iso(entry.ttl) - now_dt
-                if delta <= window:  # delta > 0 here: not expired, checked above
-                    expiring.append(
-                        {"address": entry.address, "ttl": entry.ttl, "days_left": delta.days}
-                    )
+        expired, pending, expiring = self._stale_buckets(entries, now_dt, now_iso, window)
         # WORK016/F-05: tombstoned addresses are noted (additive, only when
         # present) so the no-tombstone shape stays exactly as before.
         tombstoned = self._tombstone_versions()

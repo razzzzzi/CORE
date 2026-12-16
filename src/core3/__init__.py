@@ -14,7 +14,7 @@ All imports are standard-library only; nothing here touches the network.
 
 from __future__ import annotations
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 from . import (
     address,
@@ -203,7 +203,10 @@ from .signatures_ed25519 import (
     verify,
 )
 from .store import RegistryStore, atomic_write_bytes
-from .store_sqlite import SqliteEventStore
+# Audit F-15: SqliteEventStore is deliberately NOT re-exported at package
+# level.  It is an experimental, standalone adapter (import it as
+# ``core3.store_sqlite.SqliteEventStore``); the supported store surface
+# is ``RegistryStore`` (JSONL).  See docs/CORE3_CONTRACT.md section 16.
 from .workflow import (
     BranchStep,
     InducedStep,
@@ -285,14 +288,13 @@ __all__ = [
     "ToolRef",
     "VerifiedBy",
     "WorkflowStep",
-    # schemexport / store_sqlite
+    # schemexport (store_sqlite is experimental: core3.store_sqlite only)
     "SCHEMA_DIALECT",
     "entry_json_schema",
     "entry_schema",
     "model_json_schemas",
     "export_schemas",
     "write_schemas",
-    "SqliteEventStore",
     # store / registry
     "RegistryStore",
     "atomic_write_bytes",

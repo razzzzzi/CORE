@@ -206,6 +206,18 @@ __all__ = [
 ]
 
 
+def _empty_prediction(reason: str) -> "Prediction":
+    """The zeroed search-mode Prediction for empty-evidence verdicts."""
+    return Prediction(
+        predicted=[],
+        probabilities={},
+        confidence=0.0,
+        support=0,
+        mode="search",
+        reason=reason,
+    )
+
+
 @dataclass
 class Prediction:
     """One predictor answer plus the evidence that authorized its mode."""
@@ -514,6 +526,71 @@ def _blend_text_score(item) -> float:
     return numeric
 
 
+def _blend_predictor_side(predicted_probs) -> dict[str, float]:
+    """Canonicalize + validate the predictor probability side."""
+    if predicted_probs is None:
+        predicted_probs = {}
+    if not isinstance(predicted_probs, dict):
+        raise ValidationError(
+            f"blend_candidates.predicted_probs: expected an object, "
+            f"got {type(predicted_probs).__name__}"
+        )
+    predictor_side: dict[str, float] = {}
+    for need, value in predicted_probs.items():
+        address = str(parse_address(need))
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValidationError(
+                f"blend_candidates.predicted_probs[{need!r}]: expected a "
+                f"number, got {value!r}"
+            )
+        numeric = float(value)
+        if not math.isfinite(numeric) or numeric < 0.0:
+            raise ValidationError(
+                f"blend_candidates.predicted_probs[{need!r}]: expected a "
+                f"finite number >= 0, got {value!r}"
+            )
+        predictor_side[address] = predictor_side.get(address, 0.0) + numeric
+    return predictor_side
+
+
+def _blend_retrieval_side(retrieval_results) -> dict[str, float]:
+    """Canonicalize hits/mappings to address -> largest text score."""
+    retrieval_side: dict[str, float] = {}
+    if retrieval_results is None:
+        return retrieval_side
+    if isinstance(retrieval_results, dict):
+        items: list = []
+        for address, value in retrieval_results.items():
+            if isinstance(value, dict):
+                hit = dict(value)
+                hit.setdefault("address", address)
+                items.append(hit)
+            else:
+                items.append({"address": address, "score": value})
+    else:
+        try:
+            items = list(retrieval_results)
+        except TypeError as exc:
+            raise ValidationError(
+                "blend_candidates.retrieval_results: expected an iterable "
+                "of hits, a mapping, or None"
+            ) from exc
+    for item in items:
+        address = _blend_address_of(item)
+        score = _blend_text_score(item)
+        if address not in retrieval_side or score > retrieval_side[address]:
+            retrieval_side[address] = score
+    return retrieval_side
+
+
+def _normalized_side(side: dict[str, float]) -> dict[str, float]:
+    """L1-normalize a blend side (all-zero stays all-zero)."""
+    total = sum(side.values())
+    if total <= 0.0:
+        return dict(side)
+    return {need: value / total for need, value in side.items()}
+
+
 def blend_candidates(predicted_probs, retrieval_results, alpha) -> dict[str, float]:
     """Blend predictor probabilities with retrieval scores (WORK025).
 
@@ -541,61 +618,11 @@ def blend_candidates(predicted_probs, retrieval_results, alpha) -> dict[str, flo
     weight = _validate_unit_interval(
         alpha, "blend_candidates.alpha", allow_zero=True
     )
-    if predicted_probs is None:
-        predicted_probs = {}
-    if not isinstance(predicted_probs, dict):
-        raise ValidationError(
-            f"blend_candidates.predicted_probs: expected an object, "
-            f"got {type(predicted_probs).__name__}"
-        )
-    predictor_side: dict[str, float] = {}
-    for need, value in predicted_probs.items():
-        address = str(parse_address(need))
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValidationError(
-                f"blend_candidates.predicted_probs[{need!r}]: expected a "
-                f"number, got {value!r}"
-            )
-        numeric = float(value)
-        if not math.isfinite(numeric) or numeric < 0.0:
-            raise ValidationError(
-                f"blend_candidates.predicted_probs[{need!r}]: expected a "
-                f"finite number >= 0, got {value!r}"
-            )
-        predictor_side[address] = predictor_side.get(address, 0.0) + numeric
-    retrieval_side: dict[str, float] = {}
-    if retrieval_results is not None:
-        if isinstance(retrieval_results, dict):
-            items: list = []
-            for address, value in retrieval_results.items():
-                if isinstance(value, dict):
-                    hit = dict(value)
-                    hit.setdefault("address", address)
-                    items.append(hit)
-                else:
-                    items.append({"address": address, "score": value})
-        else:
-            try:
-                items = list(retrieval_results)
-            except TypeError as exc:
-                raise ValidationError(
-                    "blend_candidates.retrieval_results: expected an iterable "
-                    "of hits, a mapping, or None"
-                ) from exc
-        for item in items:
-            address = _blend_address_of(item)
-            score = _blend_text_score(item)
-            if address not in retrieval_side or score > retrieval_side[address]:
-                retrieval_side[address] = score
+    predictor_side = _blend_predictor_side(predicted_probs)
+    retrieval_side = _blend_retrieval_side(retrieval_results)
 
-    def _normalized(side: dict[str, float]) -> dict[str, float]:
-        total = sum(side.values())
-        if total <= 0.0:
-            return dict(side)
-        return {need: value / total for need, value in side.items()}
-
-    p_norm = _normalized(predictor_side)
-    r_norm = _normalized(retrieval_side)
+    p_norm = _normalized_side(predictor_side)
+    r_norm = _normalized_side(retrieval_side)
     union = sorted(set(p_norm) | set(r_norm), key=address_sort_key)
     blended = {
         need: (1.0 - weight) * p_norm.get(need, 0.0) + weight * r_norm.get(need, 0.0)
@@ -633,6 +660,154 @@ def _journal_feed_addresses(value, where: str) -> list[str]:
         seen.add(canonical)
         cleaned.append(canonical)
     return cleaned
+
+
+def _resolve_journal_line(raw, lineno: int, seen_set: set):
+    """Resolve one raw journal line to parsed data, deduped by content hash.
+
+    Returns ``("ok", data)`` for a fresh line, ``("skip", warning)`` for
+    a malformed/wrong-type line, ``("duplicate", None)`` for an
+    already-seen canonical hash, or ``None`` for a blank line (ignored
+    silently).  String lines that parse to equal objects dedupe too --
+    content, not whitespace, is identity.
+    """
+    if isinstance(raw, dict):
+        data = raw
+        try:
+            seen_key = hashlib.sha256(canonical_bytes(data)).hexdigest()
+        except ValidationError as exc:
+            return ("skip", f"line {lineno}: malformed JSON: {exc}")
+    elif isinstance(raw, (str, bytes, bytearray)):
+        raw_text = (
+            bytes(raw).decode("utf-8", errors="replace")
+            if isinstance(raw, (bytes, bytearray))
+            else raw
+        )
+        if not raw_text.strip():
+            return None
+        try:
+            data = strict_loads(raw_text)
+            seen_key = hashlib.sha256(canonical_bytes(data)).hexdigest()
+        except ValidationError as exc:
+            return ("skip", f"line {lineno}: malformed JSON: {exc}")
+    else:
+        return (
+            "skip",
+            f"line {lineno}: expected a JSON line or object, got {type(raw).__name__}",
+        )
+    if seen_key in seen_set:
+        return ("duplicate", None)
+    seen_set.add(seen_key)
+    return ("ok", data)
+
+
+def _journal_feed(data, lineno: int, schema: str):
+    """Validate one parsed journal object; return (feed, warning).
+
+    Exactly one element is meaningful: a ``(hits, consumed, tags,
+    predicted)`` tuple on success, or a warning string to skip with.
+    """
+    if not isinstance(data, dict):
+        return None, f"line {lineno}: expected a JSON object"
+    actual_schema = data.get("schema")
+    if actual_schema != schema:
+        return None, (
+            f"line {lineno}: unsupported schema {actual_schema!r}; "
+            f"expected {schema!r}"
+        )
+    try:
+        hits = _journal_feed_addresses(data.get("hits"), f"line {lineno}: hits")
+        consumed = _journal_feed_addresses(data.get("consumed"), f"line {lineno}: consumed")
+        tags = _journal_feed_addresses(data.get("tags"), f"line {lineno}: tags")
+        predicted_raw = data.get("predicted")
+        predicted = (
+            None
+            if predicted_raw is None
+            else _journal_feed_addresses(predicted_raw, f"line {lineno}: predicted")
+        )
+    except ValidationError as exc:
+        return None, str(exc)
+    return (hits, consumed, tags, predicted), None
+
+
+def _clean_loaded_outcomes(data: dict, outcome_cap: int):
+    """Validate outcome records; return (retained, full_history).
+
+    Retains the newest ``outcome_cap`` records (v1 default 100).  Support
+    accounting does NOT depend on this truncation: lifetime counters
+    (``_support_blocks``) are rebuilt from the full validated history
+    *before* truncation when the file carries more records than the
+    cap, and deterministically from the retained records + bucket
+    counts otherwise.
+    """
+    outcomes = data.get("outcomes", [])
+    if outcomes is None:
+        outcomes = []
+    if not isinstance(outcomes, (list, tuple)):
+        raise ValidationError("NeedPredictor.outcomes: expected a list")
+    clean_outcomes: list[dict] = []
+    for position, outcome in enumerate(outcomes):
+        if not isinstance(outcome, dict):
+            raise ValidationError(
+                f"NeedPredictor.outcomes[{position}]: expected an object"
+            )
+        cleaned_outcome = dict(outcome)
+        outcome_d = cleaned_outcome.get("d", 0.0)
+        if (
+            isinstance(outcome_d, bool)
+            or not isinstance(outcome_d, (int, float))
+            or not math.isfinite(float(outcome_d))
+            or not 0.0 <= float(outcome_d) <= 1.0
+        ):
+            raise ValidationError(
+                f"NeedPredictor.outcomes[{position}].d: expected a finite "
+                f"number in [0, 1], got {outcome_d!r}"
+            )
+        cleaned_outcome["d"] = float(outcome_d)
+        clean_outcomes.append(cleaned_outcome)
+    full_history = list(clean_outcomes)
+    if outcome_cap == 0:
+        clean_outcomes = []
+    elif len(clean_outcomes) > outcome_cap:
+        clean_outcomes = clean_outcomes[-outcome_cap:]
+    return clean_outcomes, full_history
+
+
+def _validate_loaded_counters(data: dict, clean_outcomes: list[dict]):
+    """Validate blocks/full_hits/d_sum against the loaded outcomes."""
+    blocks = data.get("blocks")
+    if blocks is None:
+        blocks = len(clean_outcomes)
+    full_hits = data.get("full_hits")
+    if full_hits is None:
+        full_hits = sum(1 for outcome in clean_outcomes if outcome.get("full") is True)
+    d_sum = data.get("d_sum")
+    if d_sum is None:
+        d_sum = sum(
+            float(outcome.get("d", 0.0))
+            for outcome in clean_outcomes
+            if isinstance(outcome.get("d", 0.0), (int, float))
+            and not isinstance(outcome.get("d", 0.0), bool)
+        )
+
+    blocks = _non_negative_int(blocks, "NeedPredictor.blocks")
+    full_hits = _non_negative_int(full_hits, "NeedPredictor.full_hits")
+    if full_hits > blocks:
+        raise ValidationError("NeedPredictor.full_hits: cannot exceed blocks")
+    if isinstance(d_sum, bool) or not isinstance(d_sum, (int, float)):
+        raise ValidationError(f"NeedPredictor.d_sum: expected a number, got {d_sum!r}")
+    numeric_d_sum = float(d_sum)
+    if not math.isfinite(numeric_d_sum) or numeric_d_sum < 0.0:
+        raise ValidationError(f"NeedPredictor.d_sum: expected a non-negative finite number")
+    # Every learned block contributes d in [0, 1], so d_sum <= blocks
+    # (tiny epsilon for float accumulation).  A tampered state such as
+    # d_sum=1e9 with blocks=1 must be rejected, not silently served.
+    if numeric_d_sum > blocks + 1e-9:
+        raise ValidationError(
+            f"NeedPredictor.d_sum: {numeric_d_sum!r} exceeds blocks {blocks} "
+            "(each block contributes d in [0, 1])"
+        )
+    return blocks, full_hits, numeric_d_sum
 
 
 class NeedPredictor:
@@ -732,6 +907,34 @@ class NeedPredictor:
 
     # -- state loading ---------------------------------------------------- #
 
+    def _apply_persisted_config(self, data: dict) -> None:
+        """WORK025 persisted config (additive keys), constructor wins.
+
+        Validated exactly like constructor config.  An explicit
+        constructor kwarg wins over the persisted value; a file without
+        config keys loads exactly as before (v1 files predating
+        WORK025).  A persisted "weights" key may be the full
+        constructor mapping (including "domain:<x>" entries) or just
+        the global channels.
+        """
+        if "weights" in data:
+            persisted_global, persisted_domains = _validate_weights(data["weights"])
+            if not self._constructor_weights_given:
+                self.weights = persisted_global
+                self.domain_weights = persisted_domains
+        if "domain_weights" in data:
+            persisted_overrides = _validate_persisted_domain_weights(
+                data["domain_weights"]
+            )
+            if not self._constructor_weights_given:
+                # Explicit persisted overrides win over any "weights" keys.
+                for domain, partial in persisted_overrides.items():
+                    self.domain_weights[domain] = partial
+        if "domain_prior_min" in data:
+            persisted_prior = _validate_domain_prior_min(data["domain_prior_min"])
+            if not self._constructor_domain_prior_given:
+                self.domain_prior_min = persisted_prior
+
     def _load_state(self, data: dict) -> None:
         """Validate and install a serialized state mapping."""
         if not isinstance(data, dict):
@@ -745,75 +948,9 @@ class NeedPredictor:
         if schema not in _READABLE_SCHEMAS:
             raise ValidationError(f"NeedPredictor state: unsupported schema {schema!r}")
 
-        outcomes = data.get("outcomes", [])
-        if outcomes is None:
-            outcomes = []
-        if not isinstance(outcomes, (list, tuple)):
-            raise ValidationError("NeedPredictor.outcomes: expected a list")
-        clean_outcomes: list[dict] = []
-        for position, outcome in enumerate(outcomes):
-            if not isinstance(outcome, dict):
-                raise ValidationError(
-                    f"NeedPredictor.outcomes[{position}]: expected an object"
-                )
-            cleaned_outcome = dict(outcome)
-            outcome_d = cleaned_outcome.get("d", 0.0)
-            if (
-                isinstance(outcome_d, bool)
-                or not isinstance(outcome_d, (int, float))
-                or not math.isfinite(float(outcome_d))
-                or not 0.0 <= float(outcome_d) <= 1.0
-            ):
-                raise ValidationError(
-                    f"NeedPredictor.outcomes[{position}].d: expected a finite "
-                    f"number in [0, 1], got {outcome_d!r}"
-                )
-            cleaned_outcome["d"] = float(outcome_d)
-            clean_outcomes.append(cleaned_outcome)
-        # Retain the newest outcome_cap records (v1 default 100).  Support
-        # accounting does NOT depend on this truncation any more: the
-        # lifetime counters below (_support_blocks) are rebuilt from the
-        # full validated history *before* truncation when the file carries
-        # more records than the cap, and deterministically from the
-        # retained records + bucket counts otherwise.
-        full_history = list(clean_outcomes)
-        if self.outcome_cap == 0:
-            clean_outcomes = []
-        elif len(clean_outcomes) > self.outcome_cap:
-            clean_outcomes = clean_outcomes[-self.outcome_cap :]
+        clean_outcomes, full_history = _clean_loaded_outcomes(data, self.outcome_cap)
 
-        blocks = data.get("blocks")
-        if blocks is None:
-            blocks = len(clean_outcomes)
-        full_hits = data.get("full_hits")
-        if full_hits is None:
-            full_hits = sum(1 for outcome in clean_outcomes if outcome.get("full") is True)
-        d_sum = data.get("d_sum")
-        if d_sum is None:
-            d_sum = sum(
-                float(outcome.get("d", 0.0))
-                for outcome in clean_outcomes
-                if isinstance(outcome.get("d", 0.0), (int, float))
-                and not isinstance(outcome.get("d", 0.0), bool)
-            )
-
-        blocks = _non_negative_int(blocks, "NeedPredictor.blocks")
-        full_hits = _non_negative_int(full_hits, "NeedPredictor.full_hits")
-        if full_hits > blocks:
-            raise ValidationError("NeedPredictor.full_hits: cannot exceed blocks")
-        if isinstance(d_sum, bool) or not isinstance(d_sum, (int, float)):
-            raise ValidationError(f"NeedPredictor.d_sum: expected a number, got {d_sum!r}")
-        numeric_d_sum = float(d_sum)
-        if not math.isfinite(numeric_d_sum) or numeric_d_sum < 0.0:
-            raise ValidationError(f"NeedPredictor.d_sum: expected a non-negative finite number")
-        # Every learned block contributes d in [0, 1], so d_sum <= blocks
-        # (tiny epsilon for float accumulation).  A tampered state such as
-        # d_sum=1e9 with blocks=1 must be rejected, not silently served.
-        if numeric_d_sum > blocks + 1e-9:
-            raise ValidationError(
-                f"NeedPredictor.d_sum: {numeric_d_sum!r} exceeds blocks {blocks} "
-                "(each block contributes d in [0, 1])"
-            )
+        blocks, full_hits, numeric_d_sum = _validate_loaded_counters(data, clean_outcomes)
 
         self._state = {
             "schema": SCHEMA,
@@ -843,29 +980,7 @@ class NeedPredictor:
             for outcome in full_history
             if isinstance(outcome, dict)
         ]
-        # WORK025 persisted config (additive keys): validated exactly like
-        # constructor config.  An explicit constructor kwarg wins over the
-        # persisted value; a file without config keys loads exactly as
-        # before (v1 files predating WORK025).  A persisted "weights" key
-        # may be the full constructor mapping (including "domain:<x>"
-        # entries) or just the global channels.
-        if "weights" in data:
-            persisted_global, persisted_domains = _validate_weights(data["weights"])
-            if not self._constructor_weights_given:
-                self.weights = persisted_global
-                self.domain_weights = persisted_domains
-        if "domain_weights" in data:
-            persisted_overrides = _validate_persisted_domain_weights(
-                data["domain_weights"]
-            )
-            if not self._constructor_weights_given:
-                # Explicit persisted overrides win over any "weights" keys.
-                for domain, partial in persisted_overrides.items():
-                    self.domain_weights[domain] = partial
-        if "domain_prior_min" in data:
-            persisted_prior = _validate_domain_prior_min(data["domain_prior_min"])
-            if not self._constructor_domain_prior_given:
-                self.domain_prior_min = persisted_prior
+        self._apply_persisted_config(data)
 
     # -- learning --------------------------------------------------------- #
 
@@ -926,42 +1041,8 @@ class NeedPredictor:
         inner = bucket.setdefault(key, {})
         inner[need] = inner.get(need, 0) + 1
 
-    def learn(
-        self,
-        block_address: str,
-        consumed: Iterable[str],
-        *,
-        tags: Iterable[str] = (),
-    ) -> None:
-        """Record the needs consumed by one executed block.
-
-        Empty consumed entries and self-references are ignored; addresses are
-        canonicalized and de-duplicated.  If nothing remains, the call is a
-        no-op.  The block's outcome is scored against the prediction from the
-        state *before* this observation (the honest online KPI).
-        """
-        block = str(parse_address(block_address))
-        if consumed is None:
-            raise ValidationError("learn: consumed must be iterable, got None")
-        needs: list[str] = []
-        seen: set[str] = set()
-        for item in consumed:
-            if not isinstance(item, str) or not item.strip():
-                continue
-            need = str(parse_address(item))
-            if need == block or need in seen:
-                continue
-            seen.add(need)
-            needs.append(need)
-        if not needs:
-            return
-
-        canonical_tags = normalize_tags(tags)
-        prediction = self.predict(block, tags=canonical_tags)
-        predicted = list(prediction.predicted)
-        d = d_score(predicted, needs)
-        covered = full_cover(predicted, needs)
-
+    def _bump_learn_buckets(self, block: str, needs: list[str], canonical_tags) -> None:
+        """Increment address/section/tag/global evidence buckets per need."""
         section = parse_address(block).section_key
         for need in needs:
             self._bump(self._state["by_address"], block, need)
@@ -970,6 +1051,8 @@ class NeedPredictor:
                 self._bump(self._state["by_tag"], tag, need)
             self._state["global"][need] = self._state["global"].get(need, 0) + 1
 
+    def _record_learn_outcome(self, block, needs, d, covered, predicted, canonical_tags) -> None:
+        """Append the scored outcome; exact support survives journal truncation."""
         self._state["blocks"] += 1
         self._state["full_hits"] += 1 if covered else 0
         self._state["d_sum"] += d
@@ -992,7 +1075,224 @@ class NeedPredictor:
         else:
             self._state["outcomes"] = self._state["outcomes"][-self.outcome_cap :]
 
+    def learn(
+        self,
+        block_address: str,
+        consumed: Iterable[str],
+        *,
+        tags: Iterable[str] = (),
+    ) -> None:
+        """Record the needs consumed by one executed block.
+
+        Empty consumed entries and self-references are ignored; addresses are
+        canonicalized and de-duplicated.  If nothing remains, the call is a
+        no-op.  The block's outcome is scored against the prediction from the
+        state *before* this observation (the honest online KPI).
+        """
+        block = str(parse_address(block_address))
+        if consumed is None:
+            raise ValidationError("learn: consumed must be iterable, got None")
+        needs = self._cleaned_consumed_needs(block, consumed)
+        if not needs:
+            return
+
+        canonical_tags = normalize_tags(tags)
+        prediction = self.predict(block, tags=canonical_tags)
+        predicted = list(prediction.predicted)
+        d = d_score(predicted, needs)
+        covered = full_cover(predicted, needs)
+
+        self._bump_learn_buckets(block, needs, canonical_tags)
+        self._record_learn_outcome(block, needs, d, covered, predicted, canonical_tags)
+
     # -- prediction ------------------------------------------------------- #
+
+    def _decayed_merge(self, block, section, canonical_tags, effective_weights):
+        """Recency-decayed merge rebuilt from the retained outcome journal.
+
+        Outcome i (0 = oldest of N retained) weighs ``decay ** (N-1-i)``.
+        Only outcomes matching a queried channel (exact address /
+        section / tag) plus the global prior contribute, mirroring
+        channel membership of the bucket merge.
+        """
+        merged: dict[str, float] = {}
+        outcomes = self._state["outcomes"]
+        count = len(outcomes)
+        tag_set = set(canonical_tags)
+        for index, outcome in enumerate(outcomes):
+            if not isinstance(outcome, dict):
+                continue
+            weight_factor = self.decay ** (count - 1 - index)
+            outcome_block = outcome.get("block")
+            try:
+                outcome_section = (
+                    parse_address(outcome_block).section_key if outcome_block else ""
+                )
+            except ValidationError:
+                outcome_section = ""
+            outcome_tags = {str(tag) for tag in (outcome.get("tags") or [])}
+            channels = 0.0
+            if outcome_block == block:
+                channels += effective_weights["address"]
+            if outcome_section == section:
+                channels += effective_weights["section"]
+            channels += effective_weights["tags"] * len(tag_set & outcome_tags)
+            channels += effective_weights["global"]
+            if channels <= 0.0:
+                continue
+            if outcome_block == block or outcome_section == section or (tag_set & outcome_tags):
+                pass  # specific evidence present for this outcome
+            for need in outcome.get("consumed") or []:
+                need_text = str(need)
+                merged[need_text] = merged.get(need_text, 0.0) + channels * weight_factor
+        # Specific-match bookkeeping mirrors the bucket merge: any
+        # matching exact/section/tag outcome counts as specific.
+        has_specific = any(
+            isinstance(outcome, dict)
+            and (
+                outcome.get("block") == block
+                or (
+                    isinstance(outcome.get("block"), str)
+                    and _safe_section(outcome.get("block")) == section
+                )
+                or bool(tag_set & {str(t) for t in (outcome.get("tags") or [])})
+            )
+            for outcome in outcomes
+        )
+        return merged, (1 if has_specific else 0)
+
+    def _bucket_merge(self, block, section, canonical_tags, effective_weights, domain_global_counts):
+        """Lifetime-bucket merge (decay == 1 path): weighted channel tallies."""
+        merged: dict[str, float] = {}
+        specific_matches = 0
+
+        def add(counts: dict[str, int], weight: float, specific: bool) -> None:
+            """Merge one evidence bucket into the weighted tally."""
+            nonlocal specific_matches
+            for need in sorted(counts, key=address_sort_key):
+                merged[need] = merged.get(need, 0.0) + weight * counts[need]
+            if counts and specific:
+                specific_matches += 1
+
+        add(
+            self._state["by_address"].get(block, {}),
+            effective_weights["address"],
+            True,
+        )
+        add(
+            self._state["by_section"].get(section, {}),
+            effective_weights["section"],
+            True,
+        )
+        for tag in canonical_tags:
+            add(self._state["by_tag"].get(tag, {}), effective_weights["tags"], True)
+        add(
+            domain_global_counts
+            if domain_global_counts is not None
+            else self._state["global"],
+            effective_weights["global"],
+            False,
+        )
+        return merged, specific_matches
+
+    def _smoothed_probabilities(self, merged, total, *, retrieval_hits, effective_alpha):
+        """Smoothing + optional WORK025 hybrid blend; returns (probs, ordered, confidence)."""
+        alpha = self.smoothing_alpha
+        candidates = len(merged)
+        ordered = sorted(merged, key=lambda need: (-merged[need], address_sort_key(need)))
+        if alpha > 0.0:
+            denominator = total + alpha * candidates
+            probabilities = {need: (merged[need] + alpha) / denominator for need in ordered}
+            # Smoothing preserves the merged ranking (adding a constant to
+            # every candidate), so order by smoothed probability too.
+            ordered = sorted(probabilities, key=lambda need: (-probabilities[need], address_sort_key(need)))
+            probabilities = {need: probabilities[need] for need in ordered}
+        else:
+            probabilities = {need: merged[need] / total for need in ordered}
+        confidence = probabilities[ordered[0]]
+        # WORK025 hybrid blend (opt-in): when retrieval hits are supplied
+        # and the weight is > 0, replace the channel probabilities with
+        # blend_candidates() over the union before the floor/confidence
+        # gate.  Support and specific-match gates below are unchanged, so
+        # low support still returns mode="search" exactly as today.
+        if retrieval_hits is not None and effective_alpha > 0.0:
+            try:
+                hit_items = list(retrieval_hits)
+            except TypeError as exc:
+                raise ValidationError(
+                    "predict: retrieval_hits must be an iterable of hits or None"
+                ) from exc
+            if hit_items:
+                probabilities = blend_candidates(
+                    probabilities, hit_items, effective_alpha
+                )
+                ordered = list(probabilities)
+                confidence = probabilities[ordered[0]]
+        return probabilities, ordered, confidence
+
+    def _gate_prediction(self, predicted, specific_matches, support, confidence):
+        """Mode/reason gate: floor -> specific -> support -> threshold."""
+        if not predicted:
+            return "no need exceeds the probability floor", "search"
+        if specific_matches == 0:
+            return "only the global prior matched; no exact address, section or tag evidence", "search"
+        if support < self.min_support:
+            return f"support {support} is below min_support {self.min_support}", "search"
+        if confidence < self.threshold:
+            return f"confidence {confidence:.3f} is below threshold {self.threshold:.3f}", "search"
+        reason = (
+            f"{specific_matches} specific evidence bucket(s); support {support}; "
+            f"confidence {confidence:.3f}"
+        )
+        return reason, "predict"
+
+    def _resolve_blend_alpha(self, *, blend, blend_alpha) -> float:
+        """WORK025 blend weight: explicit wins, else constructor default."""
+        requested_alpha = blend if blend is not None else blend_alpha
+        if requested_alpha is None:
+            requested_alpha = self.blend_alpha
+        return _validate_unit_interval(
+            requested_alpha, "NeedPredictor.blend_alpha", allow_zero=True
+        )
+
+    def _domain_prior_counts(self, domain: str) -> dict[str, int] | None:
+        """WORK025 domain-aware prior counts (None = pooled fallback)."""
+        # Replaces the pooled global bucket when at least
+        # ``domain_prior_min`` distinct learned blocks in this domain
+        # contribute; sparse domains fall back to the pooled counts.
+        # Off (0 = default) uses the pooled bucket.
+        if self.domain_prior_min <= 0:
+            return None
+        candidate_counts = self._domain_global_counts(domain)
+        contributing = len(
+            {
+                index
+                for index, outcome in enumerate(
+                    getattr(self, "_support_blocks", None) or []
+                )
+                if isinstance(outcome, dict)
+                and outcome.get("block")
+                and str(_safe_domain(outcome.get("block"))) == domain
+                and (outcome.get("consumed") or [])
+            }
+        )
+        if contributing >= self.domain_prior_min and candidate_counts:
+            return candidate_counts
+        return None
+
+    def _predict_merge(self, block, canonical_tags, effective_weights, domain_global_counts):
+        """Dispatch decayed/bucket merge; return (merged, specific, support)."""
+        section = parse_address(block).section_key
+        if self.decay < 1.0 and self._state.get("outcomes"):
+            merged, specific_matches = self._decayed_merge(
+                block, section, canonical_tags, effective_weights
+            )
+        else:
+            merged, specific_matches = self._bucket_merge(
+                block, section, canonical_tags, effective_weights, domain_global_counts
+            )
+        support = self._distinct_block_support(block, canonical_tags, predicted_needs=merged)
+        return merged, specific_matches, support
 
     def predict(
         self,
@@ -1035,201 +1335,38 @@ class NeedPredictor:
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
             raise ValidationError(f"predict: top_k must be a non-negative integer, got {top_k!r}")
         canonical_tags = normalize_tags(tags)
-        # WORK025: retrieval weight for the hybrid blend (explicit
-        # blend=/blend_alpha= wins over the constructor default; 0 or no
-        # hits keeps the pure WORK017 channel prediction bit-identical).
-        requested_alpha = blend if blend is not None else blend_alpha
-        if requested_alpha is None:
-            requested_alpha = self.blend_alpha
-        effective_alpha = _validate_unit_interval(
-            requested_alpha, "NeedPredictor.blend_alpha", allow_zero=True
+        effective_alpha = self._resolve_blend_alpha(
+            blend=blend, blend_alpha=blend_alpha
         )
         effective_weights = self._effective_weights(block)
         domain = str(parse_address(block).x)
 
-        # WORK025 domain-aware prior (opt-in): replaces the pooled global
-        # bucket when at least ``domain_prior_min`` distinct learned
-        # blocks in this domain contribute; sparse domains fall back to
-        # the pooled counts.  Off (0 = default) uses the pooled bucket.
-        domain_global_counts: dict[str, int] | None = None
-        if self.domain_prior_min > 0:
-            candidate_counts = self._domain_global_counts(domain)
-            contributing = len(
-                {
-                    index
-                    for index, outcome in enumerate(
-                        getattr(self, "_support_blocks", None) or []
-                    )
-                    if isinstance(outcome, dict)
-                    and outcome.get("block")
-                    and str(_safe_domain(outcome.get("block"))) == domain
-                    and (outcome.get("consumed") or [])
-                }
-            )
-            if contributing >= self.domain_prior_min and candidate_counts:
-                domain_global_counts = candidate_counts
+        domain_global_counts = self._domain_prior_counts(domain)
 
-        merged: dict[str, float] = {}
-        specific_matches = 0
-        section = parse_address(block).section_key
-
-        if self.decay < 1.0 and self._state.get("outcomes"):
-            # Recency-decayed merge rebuilt deterministically from the
-            # retained outcome journal: outcome i (0 = oldest of N retained)
-            # weighs decay ** (N - 1 - i).  Only outcomes matching a queried
-            # channel (exact address / section / tag) plus the global prior
-            # contribute, mirroring channel membership of the bucket merge.
-            outcomes = self._state["outcomes"]
-            count = len(outcomes)
-            tag_set = set(canonical_tags)
-            for index, outcome in enumerate(outcomes):
-                if not isinstance(outcome, dict):
-                    continue
-                weight_factor = self.decay ** (count - 1 - index)
-                outcome_block = outcome.get("block")
-                try:
-                    outcome_section = (
-                        parse_address(outcome_block).section_key if outcome_block else ""
-                    )
-                except ValidationError:
-                    outcome_section = ""
-                outcome_tags = {str(tag) for tag in (outcome.get("tags") or [])}
-                channels = 0.0
-                if outcome_block == block:
-                    channels += effective_weights["address"]
-                if outcome_section == section:
-                    channels += effective_weights["section"]
-                channels += effective_weights["tags"] * len(tag_set & outcome_tags)
-                channels += effective_weights["global"]
-                if channels <= 0.0:
-                    continue
-                if outcome_block == block or outcome_section == section or (tag_set & outcome_tags):
-                    pass  # specific evidence present for this outcome
-                for need in outcome.get("consumed") or []:
-                    need_text = str(need)
-                    merged[need_text] = merged.get(need_text, 0.0) + channels * weight_factor
-            # Specific-match bookkeeping mirrors the bucket merge: any
-            # matching exact/section/tag outcome counts as specific.
-            has_specific = any(
-                isinstance(outcome, dict)
-                and (
-                    outcome.get("block") == block
-                    or (
-                        isinstance(outcome.get("block"), str)
-                        and _safe_section(outcome.get("block")) == section
-                    )
-                    or bool(tag_set & {str(t) for t in (outcome.get("tags") or [])})
-                )
-                for outcome in outcomes
-            )
-            specific_matches = 1 if has_specific else 0
-        else:
-
-            def add(counts: dict[str, int], weight: float, specific: bool) -> None:
-                """Merge one evidence bucket into the weighted tally."""
-                nonlocal specific_matches
-                for need in sorted(counts, key=address_sort_key):
-                    merged[need] = merged.get(need, 0.0) + weight * counts[need]
-                if counts and specific:
-                    specific_matches += 1
-
-            add(
-                self._state["by_address"].get(block, {}),
-                effective_weights["address"],
-                True,
-            )
-            add(
-                self._state["by_section"].get(section, {}),
-                effective_weights["section"],
-                True,
-            )
-            for tag in canonical_tags:
-                add(self._state["by_tag"].get(tag, {}), effective_weights["tags"], True)
-            add(
-                domain_global_counts
-                if domain_global_counts is not None
-                else self._state["global"],
-                effective_weights["global"],
-                False,
-            )
-
-        support = self._distinct_block_support(block, canonical_tags, predicted_needs=merged)
+        merged, specific_matches, support = self._predict_merge(
+            block, canonical_tags, effective_weights, domain_global_counts
+        )
 
         if not merged or top_k == 0:
-            return Prediction(
-                predicted=[],
-                probabilities={},
-                confidence=0.0,
-                support=0,
-                mode="search",
-                reason="no learned evidence for this address, section, tags or global prior",
+            return _empty_prediction(
+                "no learned evidence for this address, section, tags or global prior"
             )
 
         total = sum(merged.values())
         if total <= 0.0:
-            return Prediction(
-                predicted=[],
-                probabilities={},
-                confidence=0.0,
-                support=0,
-                mode="search",
-                reason="learned counts are empty",
-            )
+            return _empty_prediction("learned counts are empty")
 
-        alpha = self.smoothing_alpha
-        candidates = len(merged)
-        ordered = sorted(merged, key=lambda need: (-merged[need], address_sort_key(need)))
-        if alpha > 0.0:
-            denominator = total + alpha * candidates
-            probabilities = {need: (merged[need] + alpha) / denominator for need in ordered}
-            # Smoothing preserves the merged ranking (adding a constant to
-            # every candidate), so order by smoothed probability too.
-            ordered = sorted(probabilities, key=lambda need: (-probabilities[need], address_sort_key(need)))
-            probabilities = {need: probabilities[need] for need in ordered}
-        else:
-            probabilities = {need: merged[need] / total for need in ordered}
-        confidence = probabilities[ordered[0]]
-        # WORK025 hybrid blend (opt-in): when retrieval hits are supplied
-        # and the weight is > 0, replace the channel probabilities with
-        # blend_candidates() over the union before the floor/confidence
-        # gate.  Support and specific-match gates below are unchanged, so
-        # low support still returns mode="search" exactly as today.
-        if retrieval_hits is not None and effective_alpha > 0.0:
-            try:
-                hit_items = list(retrieval_hits)
-            except TypeError as exc:
-                raise ValidationError(
-                    "predict: retrieval_hits must be an iterable of hits or None"
-                ) from exc
-            if hit_items:
-                probabilities = blend_candidates(
-                    probabilities, hit_items, effective_alpha
-                )
-                ordered = list(probabilities)
-                confidence = probabilities[ordered[0]]
+        probabilities, ordered, confidence = self._smoothed_probabilities(
+            merged, total, retrieval_hits=retrieval_hits, effective_alpha=effective_alpha
+        )
 
         predicted = [
             need for need in ordered if probabilities[need] >= self.probability_floor
         ][:top_k]
 
-        if not predicted:
-            reason = "no need exceeds the probability floor"
-            mode = "search"
-        elif specific_matches == 0:
-            reason = "only the global prior matched; no exact address, section or tag evidence"
-            mode = "search"
-        elif support < self.min_support:
-            reason = f"support {support} is below min_support {self.min_support}"
-            mode = "search"
-        elif confidence < self.threshold:
-            reason = f"confidence {confidence:.3f} is below threshold {self.threshold:.3f}"
-            mode = "search"
-        else:
-            reason = (
-                f"{specific_matches} specific evidence bucket(s); support {support}; "
-                f"confidence {confidence:.3f}"
-            )
-            mode = "predict"
+        reason, mode = self._gate_prediction(
+            predicted, specific_matches, support, confidence
+        )
 
         return Prediction(
             predicted=predicted,
@@ -1294,6 +1431,44 @@ class NeedPredictor:
 
     # -- feedback loop (WORK017 / U-20) ----------------------------------- #
 
+    @staticmethod
+    def _cleaned_consumed_needs(block_address: str, consumed) -> list[str]:
+        """Re-derive consumed-cleaned needs the same way learn() does."""
+        block = str(parse_address(block_address))
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in consumed:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            need = str(parse_address(item))
+            if need == block or need in seen:
+                continue
+            seen.add(need)
+            cleaned.append(need)
+        return cleaned
+
+    def _outcome_report(self, block_address, consumed, predicted_list, predicted):
+        """(d, full) for reporting after learn().
+
+        learn() already scored against its own pre-observation
+        prediction; when the caller supplied ``predicted``, recompute
+        d/full against it for reporting only (stored outcome keeps the
+        honest learn() score).
+        """
+        if predicted is not None:
+            cleaned = self._cleaned_consumed_needs(block_address, consumed)
+            d_value = d_score(predicted_list, cleaned) if cleaned else 0.0
+            full_value = full_cover(predicted_list, cleaned) if cleaned else False
+        else:
+            d_value = float(self._state["outcomes"][-1]["d"]) if self._state["outcomes"] else 0.0
+            full_value = bool(self._state["outcomes"][-1].get("full")) if self._state["outcomes"] else False
+            if not self._state["outcomes"] and self._support_blocks:
+                # outcome_cap == 0: journal empty, support list holds the score inputs.
+                d_value = float(self._support_blocks[-1].get("d", 0.0)) if isinstance(
+                    self._support_blocks[-1].get("d", 0.0), (int, float)
+                ) else 0.0
+        return d_value, full_value
+
     def record_outcome(
         self,
         block_address: str,
@@ -1350,32 +1525,9 @@ class NeedPredictor:
                 "d_delta": 0.0,
                 "hit_delta": 0.0,
             }
-        # learn() already scored against its own pre-observation prediction;
-        # when the caller supplied `predicted`, recompute d/full against it
-        # for reporting only (stored outcome keeps the honest learn() score).
-        if predicted is not None:
-            # Re-derive consumed-cleaned needs the same way learn() does.
-            block = str(parse_address(block_address))
-            cleaned: list[str] = []
-            seen: set[str] = set()
-            for item in consumed:
-                if not isinstance(item, str) or not item.strip():
-                    continue
-                need = str(parse_address(item))
-                if need == block or need in seen:
-                    continue
-                seen.add(need)
-                cleaned.append(need)
-            d_value = d_score(predicted_list, cleaned) if cleaned else 0.0
-            full_value = full_cover(predicted_list, cleaned) if cleaned else False
-        else:
-            d_value = float(self._state["outcomes"][-1]["d"]) if self._state["outcomes"] else 0.0
-            full_value = bool(self._state["outcomes"][-1].get("full")) if self._state["outcomes"] else False
-            if not self._state["outcomes"] and self._support_blocks:
-                # outcome_cap == 0: journal empty, support list holds the score inputs.
-                d_value = float(self._support_blocks[-1].get("d", 0.0)) if isinstance(
-                    self._support_blocks[-1].get("d", 0.0), (int, float)
-                ) else 0.0
+        d_value, full_value = self._outcome_report(
+            block_address, consumed, predicted_list, predicted
+        )
         return {
             "d": d_value,
             "full": full_value,
@@ -1383,6 +1535,55 @@ class NeedPredictor:
             "blocks": after_blocks,
             "d_delta": self.mean_d - before_d,
             "hit_delta": self.hit_rate - before_hit,
+        }
+
+    def _apply_journal_feed(self, feed, lineno: int, warnings: list) -> bool:
+        """Train one resolved journal line; True iff it moved the block count.
+
+        Skip verdicts append their ``"line N: ..."`` warning.  Mirrors
+        :meth:`Registry.train_from_journal` exactly (block = ``hits[0]``).
+        """
+        hits, consumed, tags, predicted = feed
+        if not hits:
+            warnings.append(
+                f"line {lineno}: no hits; block address underivable, skipped"
+            )
+            return False
+        if not consumed:
+            warnings.append(f"line {lineno}: empty consumed, skipped")
+            return False
+        blocks_before = int(self._state["blocks"])
+        self.record_outcome(hits[0], consumed, tags=tags, predicted=predicted)
+        if int(self._state["blocks"]) > blocks_before:
+            return True
+        warnings.append(
+            f"line {lineno}: consumed cleans to empty (self-only), skipped"
+        )
+        return False
+
+    @staticmethod
+    def _materialize_journal_lines(lines) -> list:
+        """Gate + materialize journal-line input (single string/dict rejected)."""
+        if lines is None or isinstance(lines, (str, bytes, dict)):
+            raise ValidationError(
+                "learn_journal_lines: expected an iterable of journal lines, "
+                f"got {type(lines).__name__}"
+            )
+        try:
+            return list(lines)
+        except TypeError as exc:
+            raise ValidationError(
+                "learn_journal_lines: expected an iterable of journal lines"
+            ) from exc
+
+    @staticmethod
+    def _journal_replay_report(*, trained, skipped, duplicates, warnings) -> dict:
+        """Assemble the journal-replay counter report."""
+        return {
+            "trained": trained,
+            "skipped": skipped,
+            "duplicates": duplicates,
+            "warnings": warnings,
         }
 
     def learn_journal_lines(self, lines) -> dict:
@@ -1411,118 +1612,39 @@ class NeedPredictor:
         hashes (skipped silently, no warning).
         """
         schema = JOURNAL_SCHEMA
-        if lines is None or isinstance(lines, (str, bytes, dict)):
-            raise ValidationError(
-                "learn_journal_lines: expected an iterable of journal lines, "
-                f"got {type(lines).__name__}"
-            )
-        try:
-            raw_lines = list(lines)
-        except TypeError as exc:
-            raise ValidationError(
-                "learn_journal_lines: expected an iterable of journal lines"
-            ) from exc
+        raw_lines = self._materialize_journal_lines(lines)
         trained = 0
         skipped = 0
         duplicates = 0
         warnings: list[str] = []
         for lineno, raw in enumerate(raw_lines, start=1):
-            # Resolve the line to a parsed value, then dedupe on its
-            # canonical content hash (string lines that parse to equal
-            # objects dedupe too -- content, not whitespace, is identity).
-            if isinstance(raw, dict):
-                data = raw
-                try:
-                    seen_key = hashlib.sha256(canonical_bytes(data)).hexdigest()
-                except ValidationError as exc:
-                    skipped += 1
-                    warnings.append(f"line {lineno}: malformed JSON: {exc}")
-                    continue
-            elif isinstance(raw, (str, bytes, bytearray)):
-                raw_text = (
-                    bytes(raw).decode("utf-8", errors="replace")
-                    if isinstance(raw, (bytes, bytearray))
-                    else raw
-                )
-                if not raw_text.strip():
-                    continue
-                try:
-                    data = strict_loads(raw_text)
-                    seen_key = hashlib.sha256(canonical_bytes(data)).hexdigest()
-                except ValidationError as exc:
-                    skipped += 1
-                    warnings.append(f"line {lineno}: malformed JSON: {exc}")
-                    continue
-            else:
-                skipped += 1
-                warnings.append(
-                    f"line {lineno}: expected a JSON line or object, "
-                    f"got {type(raw).__name__}"
-                )
+            resolved = _resolve_journal_line(raw, lineno, self._journal_seen)
+            if resolved is None:
+                # Blank lines only: silently ignored (no counters move).
                 continue
-            if seen_key in self._journal_seen:
+            kind = resolved[0]
+            if kind == "skip":
+                skipped += 1
+                warnings.append(resolved[1])
+                continue
+            if kind == "duplicate":
                 duplicates += 1
                 continue
-            self._journal_seen.add(seen_key)
-            if not isinstance(data, dict):
+            data = resolved[1]
+            feed, feed_warning = _journal_feed(data, lineno, schema)
+            if feed_warning is not None:
                 skipped += 1
-                warnings.append(f"line {lineno}: expected a JSON object")
+                warnings.append(feed_warning)
                 continue
-            actual_schema = data.get("schema")
-            if actual_schema != schema:
-                skipped += 1
-                warnings.append(
-                    f"line {lineno}: unsupported schema {actual_schema!r}; "
-                    f"expected {schema!r}"
-                )
-                continue
-            try:
-                hits = _journal_feed_addresses(
-                    data.get("hits"), f"line {lineno}: hits"
-                )
-                consumed = _journal_feed_addresses(
-                    data.get("consumed"), f"line {lineno}: consumed"
-                )
-                tags = _journal_feed_addresses(
-                    data.get("tags"), f"line {lineno}: tags"
-                )
-                predicted_raw = data.get("predicted")
-                predicted = (
-                    None
-                    if predicted_raw is None
-                    else _journal_feed_addresses(
-                        predicted_raw, f"line {lineno}: predicted"
-                    )
-                )
-            except ValidationError as exc:
-                skipped += 1
-                warnings.append(str(exc))
-                continue
-            if not hits:
-                skipped += 1
-                warnings.append(
-                    f"line {lineno}: no hits; block address underivable, skipped"
-                )
-                continue
-            if not consumed:
-                skipped += 1
-                warnings.append(f"line {lineno}: empty consumed, skipped")
-                continue
-            blocks_before = int(self._state["blocks"])
-            self.record_outcome(hits[0], consumed, tags=tags, predicted=predicted)
-            if int(self._state["blocks"]) > blocks_before:
+            applied = self._apply_journal_feed(feed, lineno, warnings)
+            if applied:
                 trained += 1
             else:
                 skipped += 1
-                warnings.append(
-                    f"line {lineno}: consumed cleans to empty (self-only), skipped"
-                )
-        return {
-            "trained": trained,
-            "skipped": skipped,
-            "duplicates": duplicates,
-            "warnings": warnings,
-        }
+        return self._journal_replay_report(
+            trained=trained, skipped=skipped,
+            duplicates=duplicates, warnings=warnings,
+        )
 
     # -- KPI properties --------------------------------------------------- #
 

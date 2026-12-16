@@ -305,6 +305,127 @@ def _finalize_bucket(bucket: dict) -> dict:
     }
 
 
+def _measure_record_sets(record: dict, position: int):
+    """Validate one measure record; return its canonical sets and scores."""
+    if not isinstance(record, dict):
+        raise ValidationError(
+            f"measure: record {position} must be an object, got {type(record).__name__}"
+        )
+    if "predicted" not in record or "consumed" not in record:
+        raise ValidationError(
+            f"measure: record {position} must contain 'predicted' and 'consumed'"
+        )
+    predicted = _canonical_unique(record["predicted"], f"measure.record[{position}].predicted")
+    consumed = _canonical_unique(record["consumed"], f"measure.record[{position}].consumed")
+    predicted_set = set(predicted)
+    consumed_set = set(consumed)
+    intersection = predicted_set & consumed_set
+    block_d = d_score(predicted, consumed)
+    covered = full_cover(predicted, consumed)
+    return predicted, consumed, predicted_set, consumed_set, intersection, block_d, covered
+
+
+def _accumulate_measure_breakdowns(
+    record, position, block_d, covered, predicted, consumed,
+    intersection, predicted_set, consumed_set,
+    by_domain, by_gate, per_address, cost, default_baseline,
+) -> None:
+    """Fold one validated record into domain/gate/per-address/cost tallies."""
+    for breakdown, field in ((by_domain, "domain"), (by_gate, "gate")):
+        key = _breakdown_key(record, field)
+        if key is None:
+            continue
+        bucket = breakdown.setdefault(key, _empty_bucket())
+        bucket["blocks"] += 1
+        bucket["d_sum"] += block_d
+        bucket["hits"] += 1 if covered else 0
+        bucket["predicted_total"] += len(predicted)
+        bucket["consumed_total"] += len(consumed)
+        bucket["intersection_total"] += len(intersection)
+        _accumulate_cost(bucket["cost"], record, position, default_baseline)
+
+    for address in consumed_set:
+        entry = per_address.setdefault(
+            address, {"consumed": 0, "predicted": 0, "hit": 0}
+        )
+        entry["consumed"] += 1
+        if address in predicted_set:
+            entry["predicted"] += 1
+            entry["hit"] += 1
+    _accumulate_cost(cost, record, position, default_baseline)
+
+
+def _measure_kpis(
+    *,
+    blocks, d_sum, hits, predicted_total, consumed_total, hits_precision,
+    missing, by_domain, by_gate, per_address, cost,
+) -> dict:
+    """Final KPI assembly for :func:`measure` (precision/recall/F1 + groups)."""
+    precision = (hits_precision / predicted_total) if predicted_total else 0.0
+    recall = (hits_precision / consumed_total) if consumed_total else 0.0
+    f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0.0 else 0.0
+
+    return {
+        "blocks": blocks,
+        "d": (d_sum / blocks) if blocks else 0.0,
+        "hit_rate": (hits / blocks) if blocks else 0.0,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "predicted_total": predicted_total,
+        "consumed_total": consumed_total,
+        "missing": sorted(missing, key=address_sort_key),
+        "by_domain": {key: _finalize_bucket(by_domain[key]) for key in sorted(by_domain)},
+        "by_gate": {key: _finalize_bucket(by_gate[key]) for key in sorted(by_gate)},
+        "per_address": {
+            address: dict(per_address[address])
+            for address in sorted(per_address, key=address_sort_key)
+        },
+        "cost": _finalize_cost(cost),
+    }
+
+
+def _accumulate_measure_record(
+    record,
+    position,
+    predicted,
+    consumed,
+    predicted_set,
+    consumed_set,
+    intersection,
+    block_d,
+    covered,
+    *,
+    blocks,
+    d_sum,
+    hits,
+    predicted_total,
+    consumed_total,
+    hits_precision,
+    missing,
+    by_domain,
+    by_gate,
+    per_address,
+    cost,
+    default_baseline,
+):
+    """Fold one resolved record into the running KPI accumulators."""
+    blocks += 1
+    d_sum += block_d
+    hits += 1 if covered else 0
+    predicted_total += len(predicted)
+    consumed_total += len(consumed)
+    hits_precision += len(intersection)
+    missing.update(consumed_set.difference(predicted_set))
+
+    _accumulate_measure_breakdowns(
+        record, position, block_d, covered, predicted, consumed,
+        intersection, predicted_set, consumed_set,
+        by_domain, by_gate, per_address, cost, default_baseline,
+    )
+    return blocks, d_sum, hits, predicted_total, consumed_total, hits_precision
+
+
 def measure(records: Iterable[dict], *, default_baseline: float | None = None) -> dict:
     """Aggregate per-block records into the KPI summary.
 
@@ -377,75 +498,30 @@ def measure(records: Iterable[dict], *, default_baseline: float | None = None) -
     cost = _empty_cost()
 
     for position, record in enumerate(records):
-        if not isinstance(record, dict):
-            raise ValidationError(
-                f"measure: record {position} must be an object, got {type(record).__name__}"
+        predicted, consumed, predicted_set, consumed_set, intersection, block_d, covered = (
+            _measure_record_sets(record, position)
+        )
+        blocks, d_sum, hits, predicted_total, consumed_total, hits_precision = (
+            _accumulate_measure_record(
+                record, position, predicted, consumed, predicted_set,
+                consumed_set, intersection, block_d, covered,
+                blocks=blocks, d_sum=d_sum, hits=hits,
+                predicted_total=predicted_total,
+                consumed_total=consumed_total,
+                hits_precision=hits_precision, missing=missing,
+                by_domain=by_domain, by_gate=by_gate,
+                per_address=per_address, cost=cost,
+                default_baseline=default_baseline,
             )
-        if "predicted" not in record or "consumed" not in record:
-            raise ValidationError(
-                f"measure: record {position} must contain 'predicted' and 'consumed'"
-            )
-        predicted = _canonical_unique(record["predicted"], f"measure.record[{position}].predicted")
-        consumed = _canonical_unique(record["consumed"], f"measure.record[{position}].consumed")
-        predicted_set = set(predicted)
-        consumed_set = set(consumed)
-        intersection = predicted_set & consumed_set
-        block_d = d_score(predicted, consumed)
-        covered = full_cover(predicted, consumed)
+        )
 
-        blocks += 1
-        d_sum += block_d
-        hits += 1 if covered else 0
-        predicted_total += len(predicted)
-        consumed_total += len(consumed)
-        hits_precision += len(intersection)
-        missing.update(consumed_set.difference(predicted_set))
-
-        for breakdown, field in ((by_domain, "domain"), (by_gate, "gate")):
-            key = _breakdown_key(record, field)
-            if key is None:
-                continue
-            bucket = breakdown.setdefault(key, _empty_bucket())
-            bucket["blocks"] += 1
-            bucket["d_sum"] += block_d
-            bucket["hits"] += 1 if covered else 0
-            bucket["predicted_total"] += len(predicted)
-            bucket["consumed_total"] += len(consumed)
-            bucket["intersection_total"] += len(intersection)
-            _accumulate_cost(bucket["cost"], record, position, default_baseline)
-
-        for address in consumed_set:
-            entry = per_address.setdefault(
-                address, {"consumed": 0, "predicted": 0, "hit": 0}
-            )
-            entry["consumed"] += 1
-            if address in predicted_set:
-                entry["predicted"] += 1
-                entry["hit"] += 1
-        _accumulate_cost(cost, record, position, default_baseline)
-
-    precision = (hits_precision / predicted_total) if predicted_total else 0.0
-    recall = (hits_precision / consumed_total) if consumed_total else 0.0
-    f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0.0 else 0.0
-
-    return {
-        "blocks": blocks,
-        "d": (d_sum / blocks) if blocks else 0.0,
-        "hit_rate": (hits / blocks) if blocks else 0.0,
-        "precision": precision,
-        "recall": recall,
-        "f1": f1,
-        "predicted_total": predicted_total,
-        "consumed_total": consumed_total,
-        "missing": sorted(missing, key=address_sort_key),
-        "by_domain": {key: _finalize_bucket(by_domain[key]) for key in sorted(by_domain)},
-        "by_gate": {key: _finalize_bucket(by_gate[key]) for key in sorted(by_gate)},
-        "per_address": {
-            address: dict(per_address[address])
-            for address in sorted(per_address, key=address_sort_key)
-        },
-        "cost": _finalize_cost(cost),
-    }
+    return _measure_kpis(
+        blocks=blocks, d_sum=d_sum, hits=hits,
+        predicted_total=predicted_total, consumed_total=consumed_total,
+        hits_precision=hits_precision, missing=missing,
+        by_domain=by_domain, by_gate=by_gate,
+        per_address=per_address, cost=cost,
+    )
 
 
 def _validate_jit_table(table, where: str = "jit_table") -> tuple[tuple[float, float], ...]:
@@ -513,9 +589,22 @@ def jit_retrievals_per_block(d: float, jit_table=None) -> float:
         return table[-1][1]
     for (left_d, left_jit), (right_d, right_jit) in zip(table, table[1:]):
         if left_d <= value <= right_d:
+            # Audit F-05: exact breakpoint hits return the table value
+            # verbatim (no interpolation drift like 1.9999999999999996).
+            if value == left_d:
+                return left_jit
+            if value == right_d:
+                return right_jit
             span = right_d - left_d
             ratio = (value - left_d) / span
-            return left_jit + (right_jit - left_jit) * ratio
+            result = left_jit + (right_jit - left_jit) * ratio
+            # Audit F-05: snap interpolation results that land within
+            # float noise of an integer (e.g. 1.9999999999999996 -> 2.0)
+            # so exact midpoints do not drift across platforms.
+            nearest = round(result)
+            if abs(result - nearest) < 1e-9:
+                return float(nearest)
+            return result
     return table[-1][1]
 
 
@@ -553,31 +642,41 @@ def calibrate_jit_table(records: Iterable[dict]) -> dict:
     burst_sums = [0.0, 0.0, 0.0, 0.0]
     samples = 0
     for position, record in enumerate(records):
-        if not isinstance(record, dict):
-            raise ValidationError(
-                f"calibrate_jit_table: record {position} must be an object, got {type(record).__name__}"
-            )
-        if "predicted" not in record or "consumed" not in record:
-            raise ValidationError(
-                f"calibrate_jit_table: record {position} must contain 'predicted' and 'consumed'"
-            )
-        predicted = set(
-            _canonical_unique(record["predicted"], f"calibrate_jit_table.record[{position}].predicted")
-        )
-        consumed = set(
-            _canonical_unique(record["consumed"], f"calibrate_jit_table.record[{position}].consumed")
-        )
-        block_d = d_score(sorted(predicted), sorted(consumed)) if consumed else 1.0
-        # d_score returns 0.0 for empty consumed by contract; a block that
-        # consumed nothing needed no JIT retrievals, so calibrate it in the
-        # top bucket with burst 0 rather than the bottom bucket.
-        burst = len(consumed - predicted)
-        for index, upper in enumerate(uppers):
-            if block_d <= upper:
-                counts[index] += 1
-                burst_sums[index] += float(burst)
-                break
+        _jit_record_bucket(record, position, uppers, counts, burst_sums)
         samples += 1
+    return _jit_calibration_table(uppers, counts, burst_sums, samples)
+
+
+def _jit_record_bucket(record, position: int, uppers, counts: list, burst_sums: list) -> None:
+    """Validate one record and fold its (d, burst) into its bucket."""
+    if not isinstance(record, dict):
+        raise ValidationError(
+            f"calibrate_jit_table: record {position} must be an object, got {type(record).__name__}"
+        )
+    if "predicted" not in record or "consumed" not in record:
+        raise ValidationError(
+            f"calibrate_jit_table: record {position} must contain 'predicted' and 'consumed'"
+        )
+    predicted = set(
+        _canonical_unique(record["predicted"], f"calibrate_jit_table.record[{position}].predicted")
+    )
+    consumed = set(
+        _canonical_unique(record["consumed"], f"calibrate_jit_table.record[{position}].consumed")
+    )
+    block_d = d_score(sorted(predicted), sorted(consumed)) if consumed else 1.0
+    # d_score returns 0.0 for empty consumed by contract; a block that
+    # consumed nothing needed no JIT retrievals, so calibrate it in the
+    # top bucket with burst 0 rather than the bottom bucket.
+    burst = len(consumed - predicted)
+    for index, upper in enumerate(uppers):
+        if block_d <= upper:
+            counts[index] += 1
+            burst_sums[index] += float(burst)
+            break
+
+
+def _jit_calibration_table(uppers, counts: list, burst_sums: list, samples: int) -> dict:
+    """Build (table, buckets) from per-bucket counts/burst sums."""
     table: list[tuple[float, float]] = []
     buckets: list[dict] = []
     for index, upper in enumerate(uppers):
@@ -643,11 +742,17 @@ def _mean_ci(values: list[float], *, lo_bound: float, hi_bound: float) -> dict:
     base = {"n": n, "level": 0.95, "method": _CI_METHOD}
     if n == 0:
         return {**base, "mean": 0.0, "std": 0.0, "se": 0.0, "ci_low": None, "ci_high": None, "ci": None}
-    mean = sum(values) / n
+    # Audit F-05: fsum keeps the mean exact for constant samples
+    # (sum([0.8]*6)/6 drifts), and a zero-variance sample snaps the CI
+    # to [mean, mean] instead of [0.7999999999999998, 0.8].
+    mean = math.fsum(values) / n
     if n == 1:
         return {**base, "mean": mean, "std": 0.0, "se": 0.0, "ci_low": mean, "ci_high": mean, "ci": [mean, mean]}
-    variance = sum((value - mean) ** 2 for value in values) / (n - 1)
+    variance = math.fsum((value - mean) ** 2 for value in values) / (n - 1)
     std = math.sqrt(variance)
+    # Snap truly-constant samples: float mean error leaves std ~1e-16.
+    if std == 0.0 or std <= 1e-12 * max(1.0, abs(mean)):
+        return {**base, "mean": mean, "std": 0.0, "se": 0.0, "ci_low": mean, "ci_high": mean, "ci": [mean, mean]}
     se = std / math.sqrt(n)
     ci_low = max(lo_bound, mean - _Z_95 * se)
     ci_high = min(hi_bound, mean + _Z_95 * se)
@@ -688,32 +793,8 @@ def d_ci(records) -> dict:
     return _mean_ci([d for d, _hit in scored], lo_bound=0.0, hi_bound=1.0)
 
 
-def significance(records_before, records_after) -> dict:
-    """Paired before/after significance summary over per-block records.
-
-    Both iterables must have the same length and pair up positionally
-    (record *i* after is the same block as record *i* before); a length
-    mismatch is a :class:`ValidationError`, never a silent zip-truncation.
-    Per-block ``d`` (and full cover) come from ``predicted``/``consumed``
-    or a numeric ``d`` field -- see :func:`_per_block_d_hit`.
-
-    Returns improvement counts (ties excluded from the sign test),
-    before/after mean ``d`` and hit rate, the mean ``d`` difference with
-    a normal-approximation 95% CI, the same treatment for the hit-rate
-    difference, and the exact two-sided sign-test p-value
-    (:func:`sign_test_p`, ``None`` when every pair ties).  Limits stated
-    honestly: the normal approximation is rough for small ``n`` (below
-    ~20 pairs treat intervals as indicative, not exact) and the sign
-    test discards tie magnitudes by design -- it tests direction, not
-    size.  Deterministic: identical inputs give identical floats.
-    """
-    before = _collect_d_hits(records_before, "significance.records_before")
-    after = _collect_d_hits(records_after, "significance.records_after")
-    if len(before) != len(after):
-        raise ValidationError(
-            f"significance: records_before ({len(before)} records) and "
-            f"records_after ({len(after)} records) must pair up one-to-one"
-        )
+def _paired_diffs(before, after):
+    """Pairwise d/hit diffs + improve/worsen/tie counts + sums (order preserved)."""
     diffs: list[float] = []
     hit_diffs: list[float] = []
     improved = worsened = ties = 0
@@ -733,7 +814,26 @@ def significance(records_before, records_after) -> dict:
         d_after_sum += d_after
         hits_before += 1 if hit_before else 0
         hits_after += 1 if hit_after else 0
-    pairs = len(before)
+    return (
+        diffs, hit_diffs, improved, worsened, ties,
+        d_before_sum, d_after_sum, hits_before, hits_after,
+    )
+
+
+def _significance_report(
+    *,
+    pairs,
+    diffs,
+    hit_diffs,
+    improved,
+    worsened,
+    ties,
+    d_before_sum,
+    d_after_sum,
+    hits_before,
+    hits_after,
+) -> dict:
+    """Assemble the significance summary mapping (exact sign test + CIs)."""
     p_value = sign_test_p(improved, worsened)
     return {
         "pairs": pairs,
@@ -760,6 +860,44 @@ def significance(records_before, records_after) -> dict:
         "level": 0.95,
         "ci_method": _CI_METHOD,
     }
+
+
+def significance(records_before, records_after) -> dict:
+    """Paired before/after significance summary over per-block records.
+
+    Both iterables must have the same length and pair up positionally
+    (record *i* after is the same block as record *i* before); a length
+    mismatch is a :class:`ValidationError`, never a silent zip-truncation.
+    Per-block ``d`` (and full cover) come from ``predicted``/``consumed``
+    or a numeric ``d`` field -- see :func:`_per_block_d_hit`.
+
+    Returns improvement counts (ties excluded from the sign test),
+    before/after mean ``d`` and hit rate, the mean ``d`` difference with
+    a normal-approximation 95% CI, the same treatment for the hit-rate
+    difference, and the exact two-sided sign-test p-value
+    (:func:`sign_test_p`, ``None`` when every pair ties).  Limits stated
+    honestly: the normal approximation is rough for small ``n`` (below
+    ~20 pairs treat intervals as indicative, not exact) and the sign
+    test discards tie magnitudes by design -- it tests direction, not
+    size.  Deterministic: identical inputs give identical floats.
+    """
+    before = _collect_d_hits(records_before, "significance.records_before")
+    after = _collect_d_hits(records_after, "significance.records_after")
+    if len(before) != len(after):
+        raise ValidationError(
+            f"significance: records_before ({len(before)} records) and "
+            f"records_after ({len(after)} records) must pair up one-to-one"
+        )
+    diffs, hit_diffs, improved, worsened, ties, d_before_sum, d_after_sum, hits_before, hits_after = (
+        _paired_diffs(before, after)
+    )
+    pairs = len(before)
+    return _significance_report(
+        pairs=pairs, diffs=diffs, hit_diffs=hit_diffs,
+        improved=improved, worsened=worsened, ties=ties,
+        d_before_sum=d_before_sum, d_after_sum=d_after_sum,
+        hits_before=hits_before, hits_after=hits_after,
+    )
 
 
 class HistoryLog:

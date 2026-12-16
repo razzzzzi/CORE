@@ -459,25 +459,9 @@ def _average_linkage_cut(
 
     last_merge_distance = 0.0
     while len(clusters) > cluster_count:
-        best: tuple[float, tuple[tuple[int, ...], tuple[int, ...]], int, int] | None = None
-        for left_index in range(len(clusters)):
-            for right_index in range(left_index + 1, len(clusters)):
-                pair_key = (
-                    member_key(clusters[left_index]),
-                    member_key(clusters[right_index]),
-                )
-                if pair_key[0] > pair_key[1]:
-                    pair_key = (pair_key[1], pair_key[0])
-                candidate = (
-                    average_distance(clusters[left_index], clusters[right_index]),
-                    pair_key,
-                    left_index,
-                    right_index,
-                )
-                if best is None or candidate[:2] < best[:2]:
-                    best = candidate
-        assert best is not None  # loop guard: len(clusters) > cluster_count >= 1
-        last_merge_distance, _key, left_index, right_index = best
+        last_merge_distance, left_index, right_index = _closest_cluster_pair(
+            clusters, member_key, average_distance
+        )
         merged = sorted(set(clusters[left_index]) | set(clusters[right_index]))
         clusters = [
             members
@@ -486,6 +470,38 @@ def _average_linkage_cut(
         ]
         clusters.append(merged)
 
+    assignments, centroids = _cut_assignments(
+        addresses, docs, clusters, member_key, cluster_count
+    )
+    return assignments, centroids, last_merge_distance
+
+
+def _closest_cluster_pair(clusters, member_key, average_distance):
+    """Closest cluster pair by (average distance, canonical pair key)."""
+    best: tuple[float, tuple[tuple[int, ...], tuple[int, ...]], int, int] | None = None
+    for left_index in range(len(clusters)):
+        for right_index in range(left_index + 1, len(clusters)):
+            pair_key = (
+                member_key(clusters[left_index]),
+                member_key(clusters[right_index]),
+            )
+            if pair_key[0] > pair_key[1]:
+                pair_key = (pair_key[1], pair_key[0])
+            candidate = (
+                average_distance(clusters[left_index], clusters[right_index]),
+                pair_key,
+                left_index,
+                right_index,
+            )
+            if best is None or candidate[:2] < best[:2]:
+                best = candidate
+    assert best is not None  # loop guard: len(clusters) > cluster_count >= 1
+    distance, _key, left_index, right_index = best
+    return distance, left_index, right_index
+
+
+def _cut_assignments(addresses, docs, clusters, member_key, cluster_count):
+    """Final cut: sort clusters, assign ids by smallest member, mean centroids."""
     clusters.sort(key=member_key)
     assignments: dict[str, int] = {}
     for cluster, members in enumerate(clusters):
@@ -497,7 +513,150 @@ def _average_linkage_cut(
         assignments,
         cluster_count,
     )
-    return assignments, centroids, last_merge_distance
+    return assignments, centroids
+
+
+def _finalize_cluster_model(
+    *,
+    addresses,
+    docs,
+    assignments,
+    centroids,
+    cluster_count: int,
+    seed: int,
+    method: str,
+    linkage_distance: float,
+) -> ClusterModel:
+    """Labels + quality metrics + model assembly (shared tail)."""
+    labels: dict[int, list[str]] = {cluster: [] for cluster in range(cluster_count)}
+    for address in sorted(assignments, key=address_sort_key):
+        labels[assignments[address]].append(address)
+    inertia, silhouette = _compute_metrics(
+        addresses=addresses,
+        docs=docs,
+        assignments=assignments,
+        centroids=centroids,
+        cluster_count=cluster_count,
+    )
+    return ClusterModel(
+        k=cluster_count,
+        assignments=assignments,
+        centroids=centroids,
+        labels=labels,
+        inertia=inertia,
+        silhouette=silhouette,
+        seed=seed,
+        method=method,
+        linkage_distance=linkage_distance,
+    )
+
+
+def _recluster_agglomerative(addresses, docs, cluster_count: int, seed: int) -> ClusterModel:
+    """WORK030 average-linkage path (seed/iterations ignored by design)."""
+    assignments, centroids, linkage_distance = _average_linkage_cut(
+        addresses, docs, cluster_count=cluster_count
+    )
+    labels = _labels_from_assignments(assignments, cluster_count)
+    inertia, silhouette = _compute_metrics(
+        addresses=addresses,
+        docs=docs,
+        assignments=assignments,
+        centroids=centroids,
+        cluster_count=cluster_count,
+    )
+    return ClusterModel(
+        k=cluster_count,
+        assignments=assignments,
+        centroids=centroids,
+        labels=labels,
+        inertia=inertia,
+        silhouette=silhouette,
+        seed=seed,
+        method="agglomerative",
+        linkage_distance=linkage_distance,
+    )
+
+
+def _kmeans_zero_iteration(addresses, docs, *, cluster_count: int, seed: int, total: int):
+    """Single assignment step from the seeded k-means++ start (no update)."""
+    rng = _seeded_rng(seed, "recluster", f"k={cluster_count}", f"n={total}")
+    init_indices = _kmeanspp_indices(docs, cluster_count=cluster_count, rng=rng)
+    centroids = [_normalize(dict(docs[index])) for index in init_indices]
+    assignments = {}
+    for position, vector in enumerate(docs):
+        best_cluster = 0
+        best_similarity = -1.0
+        for cluster, centroid in enumerate(centroids):
+            similarity = _cosine(vector, centroid)
+            if similarity > best_similarity:
+                best_similarity = similarity
+                best_cluster = cluster
+        assignments[addresses[position]] = best_cluster
+    return assignments, centroids
+
+
+def _kmeanspp_start(
+    vectors: list[dict[str, float]], count: int, rng: random.Random
+) -> list[int]:
+    """Seeded k-means++ restart initializer."""
+    return _kmeanspp_indices(vectors, cluster_count=count, rng=rng)
+
+
+def _legacy_start(
+    vectors: list[dict[str, float]], count: int, rng: random.Random
+) -> list[int]:
+    """Legacy evenly-spaced restart initializer (WORK018, rng ignored)."""
+    # Legacy evenly-spaced init kept as one restart candidate (WORK018:
+    # "old init retained as option if cheap").
+    del rng
+    return _evenly_spaced_indices(len(vectors), count)
+
+
+def _run_inertia(docs, total: int, run_assignments, run_centroids) -> float:
+    """Total squared distance of one restart run (lower wins)."""
+    return sum(
+        _distance_sq(docs[position], run_centroids[run_assignments[position]])
+        for position in range(total)
+    )
+
+
+def _kmeans_restarts(addresses, docs, *, cluster_count: int, seed: int, total: int, passes: int):
+    """Seeded restarts (k-means++ + legacy): lowest inertia wins, ties keep earliest.
+
+    Deterministic functions of (seed, sorted addresses): the selection is
+    permutation-invariant, which is what makes the default seed separate
+    cleanly separated fixture groups instead of depending on one draw.
+    """
+
+    restarts: list[tuple[str, Callable]] = [
+        ("kmeanspp", _kmeanspp_start),
+        ("legacy", _legacy_start),
+    ]
+    best_assignments: dict[int, int] | None = None
+    best_centroids: list[dict[str, float]] = []
+    best_inertia: float | None = None
+    for restart_index, (_name, start) in enumerate(restarts):
+        rng = _seeded_rng(
+            seed, "recluster", f"k={cluster_count}", f"n={total}",
+            f"restart={restart_index}",
+        )
+        run_assignments, run_centroids = _best_of_runs(
+            docs,
+            cluster_count=cluster_count,
+            rng=rng,
+            run_indices=start,
+            passes=passes,
+        )
+        run_inertia = _run_inertia(docs, total, run_assignments, run_centroids)
+        if best_inertia is None or run_inertia < best_inertia:
+            best_assignments = run_assignments
+            best_centroids = run_centroids
+            best_inertia = run_inertia
+    assert best_assignments is not None  # restarts is never empty
+    assignments = {
+        addresses[position]: best_assignments[position] for position in range(total)
+    }
+    return assignments, best_centroids
 
 
 def recluster(
@@ -558,128 +717,24 @@ def recluster(
     docs = [vectors[address] for address in addresses]
 
     if method == "agglomerative":
-        assignments, centroids, linkage_distance = _average_linkage_cut(
-            addresses, docs, cluster_count=cluster_count
-        )
-        labels = _labels_from_assignments(assignments, cluster_count)
-        inertia, silhouette = _compute_metrics(
-            addresses=addresses,
-            docs=docs,
-            assignments=assignments,
-            centroids=centroids,
-            cluster_count=cluster_count,
-        )
-        return ClusterModel(
-            k=cluster_count,
-            assignments=assignments,
-            centroids=centroids,
-            labels=labels,
-            inertia=inertia,
-            silhouette=silhouette,
-            seed=seed,
-            method="agglomerative",
-            linkage_distance=linkage_distance,
-        )
-
-    passes = max(1, iterations)
-
-    def _kmeanspp_start(
-        vectors: list[dict[str, float]], count: int, rng: random.Random
-    ) -> list[int]:
-        return _kmeanspp_indices(vectors, cluster_count=count, rng=rng)
-
-    def _legacy_start(
-        vectors: list[dict[str, float]], count: int, rng: random.Random
-    ) -> list[int]:
-        # Legacy evenly-spaced init kept as one restart candidate (WORK018:
-        # "old init retained as option if cheap").
-        del rng
-        return _evenly_spaced_indices(len(vectors), count)
-
-    def _inertia_for(
-        run_assignments: dict[int, int], run_centroids: list[dict[str, float]]
-    ) -> float:
-        return sum(
-            _distance_sq(docs[position], run_centroids[run_assignments[position]])
-            for position in range(total)
-        )
+        return _recluster_agglomerative(addresses, docs, cluster_count, seed)
 
     if iterations == 0:
         # Documented semantics: a single assignment step from the seeded
         # k-means++ start, no mean update.
-        rng = _seeded_rng(seed, "recluster", f"k={cluster_count}", f"n={total}")
-        init_indices = _kmeanspp_indices(docs, cluster_count=cluster_count, rng=rng)
-        centroids = [_normalize(dict(docs[index])) for index in init_indices]
-        assignments = {}
-        for position, vector in enumerate(docs):
-            best_cluster = 0
-            best_similarity = -1.0
-            for cluster, centroid in enumerate(centroids):
-                similarity = _cosine(vector, centroid)
-                if similarity > best_similarity:
-                    best_similarity = similarity
-                    best_cluster = cluster
-            assignments[addresses[position]] = best_cluster
+        assignments, centroids = _kmeans_zero_iteration(
+            addresses, docs, cluster_count=cluster_count, seed=seed, total=total
+        )
     else:
-        # Seeded restarts: the seed drives every k-means++ draw, and the
-        # legacy evenly-spaced start competes as one candidate.  The
-        # lowest-inertia result wins (ties keep the earliest restart), which
-        # is what makes the default seed separate cleanly separated fixture
-        # groups instead of depending on one lucky draw.  All restarts are
-        # deterministic functions of (seed, sorted addresses), so the whole
-        # selection is permutation-invariant.
-        restarts: list[tuple[str, Callable]] = [
-            ("kmeanspp", _kmeanspp_start),
-            ("legacy", _legacy_start),
-        ]
-        best_assignments: dict[int, int] | None = None
-        best_centroids: list[dict[str, float]] = []
-        best_inertia: float | None = None
-        for restart_index, (_name, start) in enumerate(restarts):
-            rng = _seeded_rng(
-                seed, "recluster", f"k={cluster_count}", f"n={total}",
-                f"restart={restart_index}",
-            )
-            run_assignments, run_centroids = _best_of_runs(
-                docs,
-                cluster_count=cluster_count,
-                rng=rng,
-                run_indices=start,
-                passes=passes,
-            )
-            run_inertia = _inertia_for(run_assignments, run_centroids)
-            if best_inertia is None or run_inertia < best_inertia:
-                best_assignments = run_assignments
-                best_centroids = run_centroids
-                best_inertia = run_inertia
-        assert best_assignments is not None  # restarts is never empty
-        assignments = {
-            addresses[position]: best_assignments[position] for position in range(total)
-        }
-        centroids = best_centroids
+        assignments, centroids = _kmeans_restarts(
+            addresses, docs, cluster_count=cluster_count,
+            seed=seed, total=total, passes=max(1, iterations),
+        )
 
-    labels: dict[int, list[str]] = {cluster: [] for cluster in range(cluster_count)}
-    for address in sorted(assignments, key=address_sort_key):
-        labels[assignments[address]].append(address)
-
-    inertia, silhouette = _compute_metrics(
-        addresses=addresses,
-        docs=docs,
-        assignments=assignments,
-        centroids=centroids,
-        cluster_count=cluster_count,
-    )
-
-    return ClusterModel(
-        k=cluster_count,
-        assignments=assignments,
-        centroids=centroids,
-        labels=labels,
-        inertia=inertia,
-        silhouette=silhouette,
-        seed=seed,
-        method="kmeans",
-        linkage_distance=0.0,
+    return _finalize_cluster_model(
+        addresses=addresses, docs=docs, assignments=assignments,
+        centroids=centroids, cluster_count=cluster_count, seed=seed,
+        method="kmeans", linkage_distance=0.0,
     )
 
 
@@ -790,6 +845,21 @@ def stability(
     return {cluster: total_score / reps for cluster, total_score in jaccard_sums.items()}
 
 
+def _assign_added_to_nearest(model: ClusterModel, added: list[str], vectors: dict, assignments: dict[str, int]) -> None:
+    """Assign each added address to its nearest existing centroid (cosine)."""
+    base_centroids = [dict(centroid) for centroid in model.centroids]
+    for address in added:
+        vector = vectors.get(address, {})
+        best_cluster = 0
+        best_similarity = -1.0
+        for cluster, centroid in enumerate(base_centroids):
+            similarity = _cosine(vector, centroid)
+            if similarity > best_similarity:
+                best_similarity = similarity
+                best_cluster = cluster
+        assignments[address] = best_cluster
+
+
 def incremental_recluster(
     model: ClusterModel,
     new_entries: Iterable[Entry],
@@ -835,17 +905,7 @@ def incremental_recluster(
     if documents:
         _vocabulary, vectors = build_vectors(documents)
         if added and len(model.centroids) == model.k and model.k > 0:
-            base_centroids = [dict(centroid) for centroid in model.centroids]
-            for address in added:
-                vector = vectors.get(address, {})
-                best_cluster = 0
-                best_similarity = -1.0
-                for cluster, centroid in enumerate(base_centroids):
-                    similarity = _cosine(vector, centroid)
-                    if similarity > best_similarity:
-                        best_similarity = similarity
-                        best_cluster = cluster
-                assignments[address] = best_cluster
+            _assign_added_to_nearest(model, added, vectors, assignments)
         centroids = _mean_centroids(
             addresses, vectors, assignments, model.k, previous=model.centroids
         )

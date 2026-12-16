@@ -80,14 +80,40 @@ _DURATION_PATTERN = re.compile(
 )
 
 
-def _clock_now() -> str:
-    """Return the injected module clock used to resolve duration TTLs."""
-    clock = getattr(sys.modules.get("core3.registry"), "_module_clock", None)
+def _clock_now(clock: Any = None) -> str:
+    """Return ``clock()`` when a clock was injected, else ``utc_now()``.
+
+    Audit F-10: duration-TTL resolution no longer reads a cross-module
+    global (``core3.registry._module_clock``).  Callers that construct
+    entries under a registry clock pass it explicitly
+    (``Entry.from_dict(..., clock=...)``); direct construction falls
+    back to ``utc_now`` -- but note direct construction now KEEPS the
+    raw duration (see ``Entry.resolve_duration_ttl``); ``utc_now`` is
+    only consulted via that explicit-resolution path in Registry.put.
+    """
     if clock is not None:
         return clock()
     from .canonical import utc_now
 
     return utc_now()
+
+
+def resolve_duration_ttl(ttl: str, now_iso: str) -> str:
+    """Resolve an ISO-8601 duration TTL against instant ``now_iso``.
+
+    Returns the absolute ``YYYY-MM-DDTHH:MM:SSZ`` expiry.  Non-duration
+    values are returned unchanged (callers validate separately).
+    """
+    duration = _DURATION_PATTERN.match(ttl) if isinstance(ttl, str) else None
+    if duration is None or not any(duration.groups()):
+        return ttl
+    days, hours, minutes, seconds = (
+        int(part) if part else 0 for part in duration.groups()
+    )
+    base = parse_iso(now_iso)
+    return format_iso(
+        base + timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
+    )
 
 
 def _validate_timestamp(value: Any, where: str) -> str:
@@ -583,6 +609,79 @@ class VerifiedBy:
         )
 
 
+def _validate_need_profile(value) -> list[str]:
+    """Validate need_profile: non-empty list of non-empty strings."""
+    if not isinstance(value, (list, tuple)):
+        raise ValidationError("Entry.need_profile: expected a list of strings")
+    profile = list(value)
+    if not profile:
+        raise ValidationError("Entry.need_profile: must not be empty")
+    for position, item in enumerate(profile):
+        if not isinstance(item, str) or not item.strip():
+            raise ValidationError(f"Entry.need_profile[{position}]: must be a non-empty string")
+    return profile
+
+
+def _resolve_entry_ttl_value(ttl, clock) -> str | None:
+    """Validate TTL (None / ISO instant / duration) and resolve durations.
+
+    WORK013/F-10: a duration TTL (P30D, PT12H, ...) resolves at
+    construction against the explicitly injected clock (``_clock``
+    field / ``from_dict(clock=...)``), falling back to utc_now.
+    Resolution MUST happen before signing (the signature covers ttl)
+    -- hence at construction, never re-resolved in Registry.put.  No
+    cross-module global clock is consulted.
+    """
+    if ttl is None:
+        return None
+    if not isinstance(ttl, str):
+        raise ValidationError(
+            f"Entry.ttl: expected 'YYYY-MM-DDTHH:MM:SSZ', an ISO-8601 "
+            f"duration, or None, got {ttl!r}"
+        )
+    duration = _DURATION_PATTERN.match(ttl)
+    if duration is not None and any(duration.groups()):
+        return resolve_duration_ttl(ttl, _clock_now(clock))
+    if not TTL_PATTERN.match(ttl):
+        raise ValidationError(
+            "Entry.ttl: expected full 'YYYY-MM-DDTHH:MM:SSZ' form, "
+            f"an ISO-8601 duration, or None, got {ttl!r}"
+        )
+    parse_iso(ttl)
+    return ttl
+
+
+def _validate_entry_tags(address: str, tags) -> list[str]:
+    """Normalize tags; reject self-tagging (WORK013/F-17, strict at Entry)."""
+    # An entry must not tag itself; reject loudly instead of silently
+    # dropping (normalize_tags(exclude=...) is the quiet path for query
+    # hints, Entry construction is strict).
+    raw_tags = normalize_tags(tags)
+    if address in raw_tags:
+        raise ValidationError(
+            f"Entry.tags: {address!r} is the entry's own address (self-tag)"
+        )
+    return raw_tags
+
+
+def _entry_components(payload: dict) -> tuple[list, list, list, Any, Any, Any]:
+    """Build Entry component objects (tools/knowledge/workflow + singletons)."""
+    tools = [ToolRef.from_dict(item) for item in _items(payload, "tools", "Entry")]
+    knowledge = [KnowledgeRef.from_dict(item) for item in _items(payload, "knowledge", "Entry")]
+    workflow = [WorkflowStep.from_dict(item) for item in _items(payload, "workflow", "Entry")]
+
+    acceptance_data = _mapping_field(payload, "acceptance", "Entry")
+    acceptance = Acceptance.from_dict(acceptance_data) if acceptance_data is not None else Acceptance("custom")
+
+    confidence_data = _mapping_field(payload, "confidence", "Entry")
+    confidence = Confidence.from_dict(confidence_data) if confidence_data is not None else Confidence()
+
+    verified_data = _mapping_field(payload, "verified_by", "Entry")
+    verified = VerifiedBy.from_dict(verified_data) if verified_data is not None else VerifiedBy()
+
+    return tools, knowledge, workflow, acceptance, confidence, verified
+
+
 # --------------------------------------------------------------------------- #
 # Entry
 # --------------------------------------------------------------------------- #
@@ -607,6 +706,10 @@ class Entry:
     created_at: str = ""
     updated_at: str = ""
     content_hash: str = ""
+    # Audit F-10: injected clock for duration-TTL resolution, set only by
+    # Registry-mediated construction (from_dict); excluded from the
+    # stable payload/hash.  None -> utc_now fallback.
+    _clock: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         try:
@@ -617,58 +720,20 @@ class Entry:
         if not isinstance(self.title, str) or not self.title.strip():
             raise ValidationError("Entry.title: must be a non-empty string")
 
-        if not isinstance(self.need_profile, (list, tuple)):
-            raise ValidationError("Entry.need_profile: expected a list of strings")
-        profile = list(self.need_profile)
-        if not profile:
-            raise ValidationError("Entry.need_profile: must not be empty")
-        for position, item in enumerate(profile):
-            if not isinstance(item, str) or not item.strip():
-                raise ValidationError(f"Entry.need_profile[{position}]: must be a non-empty string")
-        self.need_profile = profile
+        self.need_profile = _validate_need_profile(self.need_profile)
 
         if not isinstance(self.version, str) or not SEMVER_PATTERN.match(self.version):
             raise ValidationError(f"Entry.version: expected semver 'X.Y.Z', got {self.version!r}")
 
-        if self.ttl is not None:
-            if not isinstance(self.ttl, str):
-                raise ValidationError(
-                    f"Entry.ttl: expected 'YYYY-MM-DDTHH:MM:SSZ', an ISO-8601 "
-                    f"duration, or None, got {self.ttl!r}"
-                )
-            duration = _DURATION_PATTERN.match(self.ttl)
-            if duration is not None and any(duration.groups()):
-                # WORK013: resolve a duration TTL (P30D, PT12H, ...) against
-                # the injected clock and store the resolved instant, so the
-                # stable payload always carries a canonical expiry.
-                days, hours, minutes, seconds = (
-                    int(part) if part else 0 for part in duration.groups()
-                )
-                base = parse_iso(_clock_now())
-                self.ttl = format_iso(
-                    base + timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
-                )
-            elif not TTL_PATTERN.match(self.ttl):
-                raise ValidationError(
-                    "Entry.ttl: expected full 'YYYY-MM-DDTHH:MM:SSZ' form, "
-                    f"an ISO-8601 duration, or None, got {self.ttl!r}"
-                )
-            else:
-                parse_iso(self.ttl)
+        self.ttl = _resolve_entry_ttl_value(
+            self.ttl, getattr(self, "_clock", None)
+        )
 
         # WORK013/F-09: canonical timestamps ("" allowed: provisional state).
         self.created_at = _validate_timestamp(self.created_at, "Entry.created_at")
         self.updated_at = _validate_timestamp(self.updated_at, "Entry.updated_at")
 
-        # WORK013/F-17: an entry must not tag itself; reject loudly instead
-        # of silently dropping (normalize_tags(exclude=...) is the quiet path
-        # for query hints, Entry construction is strict).
-        raw_tags = normalize_tags(self.tags)
-        if self.address in raw_tags:
-            raise ValidationError(
-                f"Entry.tags: {self.address!r} is the entry's own address (self-tag)"
-            )
-        self.tags = raw_tags
+        self.tags = _validate_entry_tags(self.address, self.tags)
 
         self.tools = self._component_list(self.tools, ToolRef, "tools")
         self.knowledge = self._component_list(self.knowledge, KnowledgeRef, "knowledge")
@@ -797,12 +862,14 @@ class Entry:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict, *, require_hash: bool = False) -> "Entry":
+    def from_dict(cls, data: dict, *, require_hash: bool = False, clock: Any = None) -> "Entry":
         """Build an entry from a strict mapping.
 
         Unknown keys, missing required keys, and wrong types are rejected.
         Seed input may leave ``created_at``, ``updated_at``, and
         ``content_hash`` empty; ``require_hash=True`` demands a 64-hex pin.
+        ``clock`` (audit F-10) is the explicit duration-TTL resolution
+        clock; it is construction-only and never serialized.
         """
         payload = _require_mapping(data, "Entry")
         _reject_unknown_keys(payload, _ENTRY_KEYS, "Entry")
@@ -813,18 +880,9 @@ class Entry:
         except ValidationError as exc:
             raise ValidationError(f"Entry.address: {exc}") from exc
 
-        tools = [ToolRef.from_dict(item) for item in _items(payload, "tools", "Entry")]
-        knowledge = [KnowledgeRef.from_dict(item) for item in _items(payload, "knowledge", "Entry")]
-        workflow = [WorkflowStep.from_dict(item) for item in _items(payload, "workflow", "Entry")]
-
-        acceptance_data = _mapping_field(payload, "acceptance", "Entry")
-        acceptance = Acceptance.from_dict(acceptance_data) if acceptance_data is not None else Acceptance("custom")
-
-        confidence_data = _mapping_field(payload, "confidence", "Entry")
-        confidence = Confidence.from_dict(confidence_data) if confidence_data is not None else Confidence()
-
-        verified_data = _mapping_field(payload, "verified_by", "Entry")
-        verified = VerifiedBy.from_dict(verified_data) if verified_data is not None else VerifiedBy()
+        tools, knowledge, workflow, acceptance, confidence, verified = (
+            _entry_components(payload)
+        )
 
         ttl = _optional_text(payload, "ttl", "Entry")
         if ttl is not None:
@@ -850,6 +908,7 @@ class Entry:
             created_at=_text(payload, "created_at", "Entry", default=""),
             updated_at=_text(payload, "updated_at", "Entry", default=""),
             content_hash=content_hash,
+            _clock=clock,
         )
 
     @classmethod

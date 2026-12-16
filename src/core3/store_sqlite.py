@@ -1,4 +1,11 @@
-"""Pluggable sqlite3 event-store adapter (WORK024).
+"""Pluggable sqlite3 event-store adapter (WORK024) -- EXPERIMENTAL.
+
+Audit F-15 supported-surface ruling: this adapter is experimental and
+NOT part of the supported package surface.  It is not re-exported from
+``core3/__init__``; import it as ``core3.store_sqlite.SqliteEventStore``.
+The supported store is the JSONL ``RegistryStore``.  The sqlite adapter
+may change or be removed without a semver-major guarantee until wired
+into ``Registry`` (deferred design decision, see 7.6.8/7.6.13).
 
 A stdlib ``sqlite3`` backend mirroring the ``RegistryStore`` append / replay /
 head / locked surface over a single ``.sqlite`` file, with chain semantics
@@ -43,10 +50,35 @@ from .store import (
     EVENT_OPS,
     GENESIS_PREV,
     RegistryStore,
+    _build_append_event,
+    _validate_append_args,
 )
 
 _LOCK_TIMEOUT_SECONDS = 30.0
 _LOCK_POLL_SECONDS = 0.02
+
+
+def _read_jsonl_events(source_path: pathlib.Path) -> list[dict]:
+    """Parse a JSONL event log (blank lines skipped, objects required)."""
+    if not source_path.exists():
+        raise IntegrityError(f"{source_path}: JSONL source does not exist")
+    events: list[dict] = []
+    try:
+        text = source_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise IntegrityError(f"{source_path}: cannot read JSONL source: {exc}") from exc
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            event = strict_loads(stripped)
+        except ValidationError as exc:
+            raise IntegrityError(f"{source_path}: malformed event JSON on line {lineno}: {exc}") from exc
+        if not isinstance(event, dict):
+            raise IntegrityError(f"{source_path}: event on line {lineno} is not an object")
+        events.append(event)
+    return events
 
 
 class SqliteEventStore:
@@ -272,43 +304,12 @@ class SqliteEventStore:
                     f"event log ({len(events)} events)"
                 )
         if from_checkpoint:
-            entries: dict[str, dict] = {}
-            for event in events[:from_checkpoint]:
-                if event.get("op") == "checkpoint":
-                    continue
-                entry = event.get("entry")
-                address = str(event.get("address", ""))
-                if entry is None:
-                    entries.pop(address, None)
-                elif isinstance(entry, dict):
-                    entries[address] = entry
+            entries = RegistryStore._replay_prefix(events, from_checkpoint)
             start = from_checkpoint
         else:
             entries = {}
             start = 0
-        for index, event in enumerate(events[start:], start=start + 1):
-            if event.get("op") == "checkpoint":
-                continue
-            try:
-                address = str(parse_address(event["address"]))
-            except ValidationError as exc:
-                raise IntegrityError(f"event {index}: invalid address {event['address']!r}") from exc
-            entry = event.get("entry")
-            if entry is None:
-                entries.pop(address, None)
-                continue
-            if not isinstance(entry, dict):
-                raise IntegrityError(f"event {index}: entry is not an object")
-            try:
-                entry_address = str(parse_address(entry.get("address")))
-            except ValidationError as exc:
-                raise IntegrityError(f"event {index}: entry has an invalid address") from exc
-            if entry_address != address:
-                raise IntegrityError(
-                    f"event {index}: entry address {entry_address} does not match "
-                    f"event address {address}"
-                )
-            entries[address] = entry
+        RegistryStore._apply_replay_tail(entries, events, start=start)
         return entries
 
     # -- append ----------------------------------------------------------------- #
@@ -334,31 +335,10 @@ class SqliteEventStore:
         :class:`ConflictError` before anything is written.  The INSERT
         commits with ``synchronous=FULL`` -- one transaction per append.
         """
-        if op not in EVENT_OPS:
-            raise ValidationError(f"append: unknown op {op!r}; expected one of {', '.join(EVENT_OPS)}")
-        if not isinstance(actor, str) or not actor.strip():
-            raise ValidationError("append: actor must be a non-empty string")
-        if not isinstance(at, str) or not at.strip():
-            raise ValidationError("append: at must be a non-empty timestamp string")
-        if op in ("put", "sign"):
-            if not isinstance(entry, dict):
-                raise ValidationError("append: entry must be the full entry mapping")
-        elif entry is not None:
-            raise ValidationError(f"append: op {op!r} must carry entry=None (tombstone/anchor)")
-        if op == "checkpoint":
-            if str(address) != CHECKPOINT_ADDRESS or version != CHECKPOINT_VERSION:
-                raise ValidationError(
-                    "append: checkpoint events must use address/version "
-                    f"{CHECKPOINT_ADDRESS!r}/{CHECKPOINT_VERSION!r}"
-                )
-            canonical_address = CHECKPOINT_ADDRESS
-        else:
-            try:
-                canonical_address = str(parse_address(address))
-            except ValidationError as exc:
-                raise ValidationError(f"append: {exc}") from exc
-        if compacted_head is not None and op != "checkpoint":
-            raise ValidationError("append: compacted_head is only valid on checkpoint events")
+        canonical_address = _validate_append_args(
+            op=op, address=address, version=version, entry=entry,
+            actor=actor, at=at, compacted_head=compacted_head,
+        )
 
         self._ensure_schema()
         conn = self._connect()
@@ -378,19 +358,11 @@ class SqliteEventStore:
                     f"(expected {expected_prev!r}, found {previous!r}); "
                     "reload and retry"
                 )
-            event: dict[str, Any] = {
-                "seq": seq,
-                "op": op,
-                "at": at,
-                "actor": actor,
-                "address": canonical_address,
-                "version": version,
-                "entry": entry,
-                "prev": previous,
-            }
-            if compacted_head is not None:
-                event["compacted_head"] = compacted_head
-            event["hash"] = hash_obj(event)
+            event = _build_append_event(
+                seq=seq, op=op, at=at, actor=actor,
+                canonical_address=canonical_address, version=version,
+                entry=entry, previous=previous, compacted_head=compacted_head,
+            )
             body = canonical_bytes(event).decode("utf-8")
             conn.execute(
                 "INSERT INTO events (seq, hash, prev, body) VALUES (?, ?, ?, ?)",
@@ -423,42 +395,8 @@ class SqliteEventStore:
         destination.write_bytes(data)
         return len(events)
 
-    def import_jsonl(self, source: pathlib.Path | str) -> int:
-        """Ingest a JSONL event log verbatim; return the number imported.
-
-        The source log is chain-verified (JSONL rules) before anything is
-        written, then inserted in one transaction preserving seq/hash/prev
-        and canonical bodies, so post-import ``replay``/``verify_chain`` /
-        ``chain_head`` equal the source store's exactly.  A non-empty
-        sqlite log raises :class:`ConflictError` (no implicit merge).
-        """
-        source_path = pathlib.Path(source)
-        if not source_path.exists():
-            raise IntegrityError(f"{source_path}: JSONL source does not exist")
-        events: list[dict] = []
-        try:
-            text = source_path.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise IntegrityError(f"{source_path}: cannot read JSONL source: {exc}") from exc
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                event = strict_loads(stripped)
-            except ValidationError as exc:
-                raise IntegrityError(f"{source_path}: malformed event JSON on line {lineno}: {exc}") from exc
-            if not isinstance(event, dict):
-                raise IntegrityError(f"{source_path}: event on line {lineno} is not an object")
-            events.append(event)
-        self._verify_events(events)
-        existing = self.chain_head()
-        if existing != GENESIS_PREV:
-            raise ConflictError(
-                "import_jsonl: sqlite log is non-empty; refusing to merge implicitly "
-                "(use a fresh sqlite file for import parity)"
-            )
-        self._ensure_schema()
+    def _insert_jsonl_events(self, events: list[dict]) -> None:
+        """Insert verified events in one transaction (seq/hash/prev preserved)."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -477,6 +415,26 @@ class SqliteEventStore:
             raise IntegrityError(f"{self._path}: import_jsonl failed: {exc}") from exc
         finally:
             conn.close()
+
+    def import_jsonl(self, source: pathlib.Path | str) -> int:
+        """Ingest a JSONL event log verbatim; return the number imported.
+
+        The source log is chain-verified (JSONL rules) before anything is
+        written, then inserted in one transaction preserving seq/hash/prev
+        and canonical bodies, so post-import ``replay``/``verify_chain`` /
+        ``chain_head`` equal the source store's exactly.  A non-empty
+        sqlite log raises :class:`ConflictError` (no implicit merge).
+        """
+        events = _read_jsonl_events(pathlib.Path(source))
+        self._verify_events(events)
+        existing = self.chain_head()
+        if existing != GENESIS_PREV:
+            raise ConflictError(
+                "import_jsonl: sqlite log is non-empty; refusing to merge implicitly "
+                "(use a fresh sqlite file for import parity)"
+            )
+        self._ensure_schema()
+        self._insert_jsonl_events(events)
         return len(events)
 
 
