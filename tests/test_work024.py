@@ -16,7 +16,7 @@ Covers:
 * Old-format (pre-WORK016 ``put``/``sign``) log still verifies and proofs
   work over its single implicit segment.
 
-Scratch roots under ``tempfile/`` via ``helpers.tmp_root`` only; no live
+Scratch roots under ``.scratch/`` via ``helpers.tmp_root`` only; no live
 registry writes.  Stdlib only (``sqlite3`` is stdlib; S3 deferred).
 """
 

@@ -8,7 +8,11 @@ from helpers import FIXED_KEY, cleanup, fixed_clock, signed, tmp_root, make_entr
 class ExportsTests(unittest.TestCase):
     def test_new_public_names_present(self):
         import core3
-        for n in ["entry_json_schema","export_schemas","SqliteEventStore","blend_candidates",
+        # Audit F-15: SqliteEventStore is experimental and deliberately
+        # NOT a package-level export (core3.store_sqlite only); the
+        # module itself remains present (asserted in the list below).
+        self.assertFalse(hasattr(core3, "SqliteEventStore"))
+        for n in ["entry_json_schema","export_schemas","blend_candidates",
                   "HashingVectorScorer","HybridScorer","light_stem","auto_migrate_on_open",
                   "migrate_history","REGISTRY_SCHEMA_V3","BranchStep","LoopStep","InducedStep",
                   "induce_branching","induce_from_events","AgentSpec","handoff_packet",

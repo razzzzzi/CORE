@@ -17,12 +17,11 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.errors import ValidationError
-from core3.registry import Registry
+from core3.registry import Registry, load_key
 from core3.retrieval import NeedQuery, TfidfIndex
-from helpers import FIXED_KEY, WORKSPACE_ROOT, cleanup, make_entry, signed, virgin_root
+from helpers import WORKSPACE_ROOT, make_entry, signed
 
 
 def _adjacency_entries():
@@ -122,11 +121,9 @@ class HintOnlyFloorTests(unittest.TestCase):
         self.assertGreater(plain[0].components["text"], 0.0)
 
 
-class VirginSeedCanonicalTests(unittest.TestCase):
+class LiveSeedCanonicalTests(unittest.TestCase):
     def test_canonical_query_tops_111_with_floor_01(self):
-        root = virgin_root("work004-virgin")
-        self.addCleanup(cleanup, root)
-        registry = Registry.open(root, key=FIXED_KEY)
+        registry = Registry.open(WORKSPACE_ROOT, key=load_key(WORKSPACE_ROOT / "core3.key"))
         index = TfidfIndex(registry.entries)
         query = NeedQuery(need="canonical JSON sorted keys sha256 pinning")
         plain = index.search(query, k=3, include_pending=True)

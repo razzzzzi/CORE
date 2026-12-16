@@ -11,7 +11,7 @@ verdict on clean and tampered fixtures; parallel signature sweep verdict
 == sequential. Async write queue: deferred by design (see registry.py
 ``put_batch`` docstring) -- no queue API is asserted here.
 
-Scratch roots under ``tempfile/`` via ``helpers.tmp_root`` only; no live
+Scratch roots under ``.scratch/`` via ``helpers.tmp_root`` only; no live
 registry writes. Stdlib only.
 """
 

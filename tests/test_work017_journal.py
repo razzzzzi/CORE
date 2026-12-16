@@ -8,8 +8,8 @@ canonical ``core3.journal/1`` JSONL line per retrieval under the store lock;
 journal replay is by construction the explicit ``record_outcome`` sequence --
 with a dry-run report that writes nothing.
 
-Writable roots are plain temporary directories via ``helpers``;
-no live registry state is written.
+Scratch roots are plain ``.scratch/`` dirs via ``helpers`` (tempfile is
+broken in this sandbox); no live registry state is written.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.address import Address
 from core3.canonical import canonical_bytes, strict_loads

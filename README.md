@@ -34,11 +34,17 @@ python -m core3 get "how does the next agent use the core3 index" --k 1 --json
 
 # 3. Inspect and verify
 python -m core3 show 1.2.1 --json
+python -m core3 explain 1.2.1 --need "append-only registry version ttl human verify" --json
+python -m core3 context "append-only registry version ttl human verify" --budget 1500 --json
+python -m core3 doctor --json
+python -m core3 release --json
 python -m core3 verify --json
 python -m core3 stats --json
 
-# 4. Acceptance
-python -m unittest discover -s tests -v
+# 4. Acceptance (per-module sweep under the 5-second rule -- never one
+#    uncapped discover; see AGENTS.md section 5)
+python .scratch/run_timed.py tests.test_audit_f01 tests.test_audit_f02 --timeout 5
+python .scratch/sweep_all.py
 ```
 
 The first query is expected to return address `1.1.1`; the last, `7.1.1`. The
@@ -128,7 +134,7 @@ count after recording is expected, not drift.
 | `core3/pathpolicy.py` | One syntactic workspace-path policy shared by knowledge refs and workpackage paths (no absolute paths, no `..`, backslash counts as a separator). |
 | `core3/workpackage.py` | `WORKNNN.json` + `WORKFLOW.json` drop-protocol validation and the package-to-PRE_CONSTRUCT bridge. |
 | `core3/cli.py`, `core3/__main__.py` | `python -m core3 ...` operator surface, canonical JSON output, explicit exit codes. |
-| `src/core3/seed.json` | 17 provisional entries across all 7 domains (bundled package seed; copies at `examples/seed/entries.json` and `tests/fixtures/seed.json`); bootstrap fills timestamps, knowledge hashes and signatures. |
+| `data/seed/entries.json` | 17 provisional entries across all 7 domains; bootstrap fills timestamps, knowledge hashes and signatures. |
 | `tests/` | `unittest` acceptance suite; run from the workspace root. |
 
 ## The address scheme: `x.y.z`
@@ -183,12 +189,10 @@ trained state. Prep is allowed to know **most** needs, never all of them.
   alone — but its big-integer arithmetic is not constant-time, so it is a local
   trust anchor, not a hardened identity system. State which method a signed
   entry uses whenever it is discussed.
-- **The router defaults to TF-IDF, not embeddings.** It is lexical: shared
-  tokens are required (a character n-gram fallback below the text floor
-  rescues near-misses and CJK runs). BM25 is selectable per index/call but is
-  **not** the default (see `src/core3/retrieval.py`). It is deterministic and
-  offline by design, but a paraphrase with no shared vocabulary can miss.
-  Address/tag boosts are small supplements, not semantic rescue.
+- **The router is TF-IDF, not embeddings.** It is lexical: shared tokens are
+  required. It is deterministic and offline by design, but a paraphrase with no
+  shared vocabulary can miss. Address/tag boosts are small supplements, not
+  semantic rescue.
 - **Prep knows most needs, not all.** `PRE_CONSTRUCT` and the rendered
   `AGENTS.md` are best-effort crystallization, not closed specifications. The JIT
   fallback must stay in every execution; `d < 1` always, by construction.
@@ -204,7 +208,7 @@ trained state. Prep is allowed to know **most** needs, never all of them.
 
 ## Files and links
 
-- `CORE3_INDEX.md` — generated handoff: thesis, loop, domain
+- [CORE3_INDEX.md](CORE3_INDEX.md) — generated handoff: thesis, loop, domain
   tables, how/what, traps. Entry point with `AGENTS.md` (index wins for
   content, AGENTS wins for procedure): read this first as the next agent.
 - [AGENTS.md](AGENTS.md) — operating instructions for the next similar-work
@@ -212,7 +216,7 @@ trained state. Prep is allowed to know **most** needs, never all of them.
 - [docs/CORE3_CONTRACT.md](docs/CORE3_CONTRACT.md) — authoritative interfaces and
   acceptance.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — data flow and module invariants.
-- [src/core3/seed.json](src/core3/seed.json) — the 17 provisional entries (bundled seed).
+- [data/seed/entries.json](data/seed/entries.json) — the 17 provisional entries.
 
 Regenerate the index after any registry change:
 

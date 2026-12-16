@@ -8,7 +8,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.preconstruct import P0_HASH, build_preconstruct, write_preconstruct
 from core3.workflow import describe_workflow, induce_workflow, workflow_signature, workflow_similarity

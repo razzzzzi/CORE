@@ -6,7 +6,7 @@ cyclic / unknown-target / duplicate-id batches rejected; migrate dry-run on
 a scratch copy writes nothing; migrate apply upgrades fixture versions and
 round-trips v1<->v2 with identical ``content_hash`` values and a still-valid
 registry; old-version fixtures load via tolerant read-back.
-Scratch roots under ``the temporary tree`` via ``helpers.tmp_root`` only; stdlib only.
+Scratch roots under ``.scratch/`` via ``helpers.tmp_root`` only; stdlib only.
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.bootstrap import load_seed
 from core3.canonical import canonical_bytes, hash_obj, sha256_hex, strict_loads
@@ -52,11 +51,10 @@ from helpers import (
 )
 
 SHIPPED_IDS = [f"WORK{number:03d}" for number in range(1, 22)]
-WORK_PACKAGES = WORKSPACE_ROOT / "examples" / "work-packages"
 
 
 def _load(name: str) -> dict:
-    return json.loads((WORK_PACKAGES / name).read_text(encoding="utf-8"))
+    return json.loads((WORKSPACE_ROOT / name).read_text(encoding="utf-8"))
 
 
 def _minimal_pkg(pid: str, deps=(), write=()) -> dict:
@@ -125,7 +123,7 @@ class StrictPackageTests(unittest.TestCase):
         failures = []
         checked = 0
         for wid in SHIPPED_IDS:
-            path = WORK_PACKAGES / f"{wid}.json"
+            path = WORKSPACE_ROOT / f"{wid}.json"
             if not path.exists():
                 continue
             checked += 1
@@ -313,7 +311,7 @@ class MigrationTests(unittest.TestCase):
     def test_seed_and_index_migration(self):
         root = tmp_root("work019-mig-seed")
         try:
-            seed_src = WORKSPACE_ROOT / "tests" / "fixtures" / "seed.json"
+            seed_src = WORKSPACE_ROOT / "data" / "seed" / "entries.json"
             seed_copy = root / "entries.json"
             seed_copy.write_bytes(seed_src.read_bytes())
             before = seed_copy.read_bytes()

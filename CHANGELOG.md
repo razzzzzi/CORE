@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.3.0 -- production readiness (FULL-audit roadmap)
+
+- **Security/correctness**: libsodium ed25519 FFI fixed to the real
+  3-argument `crypto_sign_seed_keypair(pk, sk, seed)` with an RFC 8032
+  probe self-test gating the native backend (fallback to pure Python);
+  module-global duration-TTL clock removed (explicit injection);
+  atomic 0600 key creation; import archive caps (members/bytes/ratio,
+  duplicate/backslash rejection) with unpredictable staging and
+  `--key-file` verification.
+- **Context economics**: `get`/`show --brief`/`--fields` projections
+  (7.6x smaller lookups), `core3 context` budget-capped ContextPack,
+  `core3 doctor` health report, `core3 explain` provenance report;
+  compact slim index is now the default handoff (`index --full`
+  restores full entries); preconstruct text-floor admission and
+  suffix-aware Markdown/JSON output.
+- **Hermetic production path**: virgin bootstrap works from the
+  bundled in-package seed (src layout); live-corpus test pins are
+  dual-corpus (seed17 fallback) so clean clones pass; conformance
+  gate sweeps per module under the 5-second rule; CI splits the slow
+  compaction stress into its own job; publish is manual + OIDC.
+- **Float exactness**: JIT interpolation breakpoint snapping and
+  `math.fsum` zero-variance CI collapse (no 1.9999999999999996 drift).
+- **Surfaces**: `SqliteEventStore` marked experimental and de-exported
+  from the package root (`core3.store_sqlite` only); supported-surface
+  table in CONTRACT section 16.5. `build_parser` and both renderers
+  split with golden-identical output.
+
 ## 1.2.0 -- audit-v2 batch WORK022-WORK034
 
 - Atomic batch-put with partial-failure recovery and categorized

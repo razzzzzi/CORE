@@ -1,8 +1,9 @@
 """Shared test helpers.
 
-Writable roots are plain ``tempfile`` roots (stdlib); ``tmp_root``
-returns a fresh directory path and ``cleanup`` removes it best-effort.
-Leftover directories are tolerated.
+Sandbox rule (contract section 16): ``tempfile`` roots are broken in this
+DSH Windows sandbox, so every writable root lives under a plain
+``.scratch/`` directory in the workspace, created with ``mkdir`` and removed
+best-effort.  Leftover directories are tolerated.
 """
 
 from __future__ import annotations
@@ -11,7 +12,6 @@ import itertools
 import os
 import pathlib
 import shutil
-import tempfile
 
 from core3.models import (
     Acceptance,
@@ -24,6 +24,7 @@ from core3.models import (
 from core3.registry import sign_entry
 
 WORKSPACE_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRATCH = WORKSPACE_ROOT / ".scratch"
 FIXED_TIME = "2026-01-15T12:00:00Z"
 FIXED_KEY = bytes(range(32))
 ALT_KEY = bytes(range(32, 64))
@@ -37,10 +38,15 @@ def fixed_clock() -> str:
 
 
 def tmp_root(label: str = "t") -> pathlib.Path:
-    """Create a fresh temporary directory root under the system temp dir."""
+    """Create (or reuse the name of) a fresh plain directory under .scratch."""
+    SCRATCH.mkdir(parents=True, exist_ok=True)
     pid = os.getpid()
-    name = f"core3-it-{label}-{next(_counter)}-{pid}"
-    return pathlib.Path(tempfile.mkdtemp(prefix=name + "-"))
+    while True:
+        candidate = SCRATCH / f"it-{label}-{next(_counter)}-{pid}"
+        if not candidate.exists():
+            break
+    candidate.mkdir(parents=True, exist_ok=True)
+    return candidate
 
 
 def cleanup(path: pathlib.Path) -> None:
@@ -49,24 +55,8 @@ def cleanup(path: pathlib.Path) -> None:
 
 
 def seed_path() -> pathlib.Path:
-    """Return the shipped test-fixture seed file path."""
-    return WORKSPACE_ROOT / "tests" / "fixtures" / "seed.json"
-
-
-def virgin_root(label: str = "virgin") -> pathlib.Path:
-    """Bootstrap a fresh registry root from the bundled seed (virgin boot).
-
-    Uses the pinned test key and clock so results are deterministic.
-    Knowledge refs in the seed point at workspace files; bootstrap pins
-    only refs that exist under the root, so a virgin root boots cleanly
-    with empty pins for missing refs and ``verify_integrity`` still
-    passes (missing refs warn, never fail).
-    """
-    from core3.bootstrap import bootstrap
-
-    root = tmp_root(label)
-    bootstrap(root, key=FIXED_KEY, clock=fixed_clock)
-    return root
+    """Return the workspace seed file path."""
+    return WORKSPACE_ROOT / "data" / "seed" / "entries.json"
 
 
 def make_entry(
@@ -80,9 +70,15 @@ def make_entry(
     gate: str = "custom",
     status: str = "pending",
     knowledge=(),
+    clock=None,
 ) -> Entry:
-    """Build a valid (by default pending/unsigned) entry."""
+    """Build a valid (by default pending/unsigned) entry.
+
+    ``clock`` (audit F-10) is threaded to the Entry's explicit
+    duration-TTL resolution clock; ``None`` keeps the utc_now fallback.
+    """
     return Entry(
+        _clock=clock,
         address=address,
         title=title,
         need_profile=list(need_profile or ["canonical JSON sorted keys sha256 pinning"]),
@@ -105,3 +101,22 @@ def signed(entry: Entry, key: bytes = FIXED_KEY, at: str = FIXED_TIME) -> Entry:
 def knowledge_ref(ref: str) -> KnowledgeRef:
     """Return an unpinned knowledge reference."""
     return KnowledgeRef(ref=ref, sha256="", kind="file")
+
+
+def live_or_seed_registry():
+    """Open the live workspace registry if present, else a seed bootstrap.
+
+    Returns ``(registry, is_live)``.  Hermetic suites (work015/work023
+    live pins) use this so a clean clone measures the 17-entry seed
+    corpus instead of erroring on a missing workspace registry.
+    """
+    from core3.bootstrap import bootstrap as _bootstrap
+    from core3.registry import Registry as _Registry
+    from core3.registry import load_key as _load_key
+
+    ws = WORKSPACE_ROOT
+    if (ws / "registry" / "registry.json").exists() and (ws / "core3.key").exists():
+        return _Registry.open(ws, key=_load_key(ws / "core3.key")), True
+    scratch = tmp_root("liveorseed")
+    _bootstrap(scratch)
+    return _Registry.open(scratch, key=_load_key(scratch / "core3.key")), False

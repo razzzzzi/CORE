@@ -5,7 +5,7 @@ series.
 All WORK017/v1 ``measure`` keys keep their exact values (pinned below);
 ``cost`` is additive.  Cost fields absent from a record stay ``None``
 (never fabricated zeros).  Sign-test expectations are hand-computed
-binomial values.  Scratch roots are plain tempfile dirs via
+binomial values.  Scratch roots are plain ``.scratch/`` dirs via
 ``helpers`` (tempfile is broken in this sandbox); no live state written.
 """
 

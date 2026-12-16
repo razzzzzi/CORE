@@ -18,7 +18,7 @@ Covers:
   contains the private key (fingerprint only); a tampered archive is refused
   without touching the target.
 
-Writable roots are plain temporary directories (via helpers).
+Scratch roots under ``.scratch/work014`` (plain dirs; tempfile broken).
 """
 
 from __future__ import annotations
@@ -37,7 +37,6 @@ import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.bootstrap import (
     PACKAGE_SEED_PATH,

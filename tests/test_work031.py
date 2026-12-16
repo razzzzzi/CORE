@@ -9,7 +9,7 @@ auto policies ``off``/``never`` (strict no-op proof by mtime+hash),
 ``report``/``stamp-only``/``apply``/``full`` behavior, and bad-version /
 bad-policy rejection named in the error.  WORK019 must stay green.
 
-Scratch roots under ``tempfile/`` via ``helpers.tmp_root`` only; stdlib only.
+Scratch roots under ``.scratch/`` via ``helpers.tmp_root`` only; stdlib only.
 """
 
 from __future__ import annotations

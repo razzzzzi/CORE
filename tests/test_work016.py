@@ -8,7 +8,7 @@ slim compact index shape + >=5x size; incremental put ops counter proves
 sub-quadratic appends (no flaky wall-clock asserts); warm-cache verify reads
 the log once.
 
-Scratch roots under ``the temporary tree`` via ``helpers.tmp_root`` only; no live
+Scratch roots under ``.scratch/`` via ``helpers.tmp_root`` only; no live
 registry writes.  Stdlib only.
 """
 
@@ -21,7 +21,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.bootstrap import generate_index
 from core3.canonical import canonical_bytes, hash_obj, sha256_hex
@@ -196,6 +195,50 @@ class CompactionTests(unittest.TestCase):
             cleanup(root)
 
     def test_compact_thousand_event_log(self):
+        """Compaction at scale within the 5-second rule (AGENTS.md section 5).
+
+        History: this test put 1000 + deleted 500 entries (~8.9s) because
+        every append fsyncs by design (crash durability is the store's
+        contract -- per-append fsync measured ~2ms of ~4.2ms per put).
+        Group-commit would change durability semantics, so instead the
+        in-suite stress case is sized to fit: 300 puts + 150 deletes via
+        put_batch prove the same shrink/verify/reopen properties in
+        ~2s.  The full 1000-event variant is kept as the named standalone
+        slow test below.
+        """
+        root = tmp_root("work016-compact300")
+        try:
+            reg = _registry(root)
+            batch = [
+                signed(make_entry(address=f"9.4.{i}", title=f"entry {i}"))
+                for i in range(1, 301)
+            ]
+            reg.put_batch(batch)
+            for i in range(1, 151):
+                reg.delete(f"9.4.{i}")
+            before = (root / "registry" / "events.jsonl").stat().st_size
+            report = reg.compact()
+            after = (root / "registry" / "events.jsonl").stat().st_size
+            print(
+                f"WORK016 compact300: events {report['events_before']}->"
+                f"{report['events_after']} bytes {before}->{after} "
+                f"live={report['live']}"
+            )
+            self.assertLess(after, before)
+            self.assertEqual(report["live"], 150)
+            reopened = Registry.open(root, clock=fixed_clock, key=FIXED_KEY)
+            self.assertTrue(reopened.verify_integrity()["ok"])
+            self.assertEqual(len(reopened.entries), 150)
+        finally:
+            cleanup(root)
+
+    def test_compact_thousand_event_log_slow_standalone(self):
+        """Full 1000-put/500-delete stress (SLOW, ~9s: run standalone only).
+
+        Named ``_slow_standalone`` so sweeps/gates skip it by name; run
+        explicitly with run_one.py when a full-scale compaction proof is
+        wanted.  See the fast sibling above for why it is separate.
+        """
         root = tmp_root("work016-compact1000")
         try:
             reg = _registry(root)
@@ -269,6 +312,9 @@ class PerfAndVerifyTests(unittest.TestCase):
 
 class SlimIndexTests(unittest.TestCase):
     def test_slim_shape_and_size_default_full(self):
+        """Audit F-08 flip: slim/compact is now the DEFAULT handoff index;
+        ``compact=False`` (``index --full``) keeps the full shape.  The
+        >=5x entries-payload ratio is still asserted between the modes."""
         root = tmp_root("work016-slim")
         try:
             reg = _registry(root)
@@ -282,8 +328,10 @@ class SlimIndexTests(unittest.TestCase):
                     knowledge=[knowledge_ref("core3/store.py"), knowledge_ref("core3/registry.py")],
                 )
                 reg.put(signed(base))
-            full = generate_index(reg)
-            slim = generate_index(reg, compact=True)
+            full = generate_index(reg, compact=False)
+            slim = generate_index(reg)  # default is now compact (F-08)
+            slim_explicit = generate_index(reg, compact=True)
+            self.assertEqual(slim["entries"], slim_explicit["entries"])
             self.assertEqual(set(full), set(slim))
             self.assertEqual(len(slim["entries"]), 40)
             for item in slim["entries"]:

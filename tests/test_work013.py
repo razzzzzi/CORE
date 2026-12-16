@@ -10,8 +10,8 @@ oversized-segment rejection; duration TTLs resolved on the injected
 clock; and the shared workspace-path helper agreeing between
 KnowledgeRef and workpackage paths.
 
-Writable roots are plain temporary directories via ``helpers.tmp_root``.
-Stdlib only.
+Scratch roots live under ``.scratch/`` via ``helpers.tmp_root``
+(tempfile is broken in this sandbox).  Stdlib only.
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.address import normalize_tags, parse_address
 from core3.canonical import sha256_hex
@@ -42,7 +41,6 @@ from helpers import (
     make_entry,
     signed,
     tmp_root,
-    virgin_root,
 )
 
 BAD_TIMESTAMPS = [
@@ -145,7 +143,7 @@ class SymlinkPinTests(unittest.TestCase):
             cleanup(root)
 
 
-class TagSortAndVirginImpactTests(unittest.TestCase):
+class TagSortAndLiveImpactTests(unittest.TestCase):
     def test_numeric_tag_order(self):
         """F-08: numeric, not lexicographic, ordering."""
         self.assertEqual(
@@ -157,45 +155,37 @@ class TagSortAndVirginImpactTests(unittest.TestCase):
             ["1.2.1", "1.2.9", "1.2.10"],
         )
 
-    def test_virgin_tag_impact_zero(self):
-        """HASH-STABILITY GUARD: numeric sort must not reorder virgin tags."""
-        root = virgin_root("work013-tagimpact")
-        try:
-            snapshot = root / "registry" / "registry.json"
-            data = json.loads(snapshot.read_text(encoding="utf-8"))
-            entries = data["entries"]
-            self.assertGreater(len(entries), 0)
-            changed = [
-                e["address"]
-                for e in entries
-                if normalize_tags(e.get("tags") or []) != list(e.get("tags") or [])
-            ]
-            self.assertEqual(changed, [], f"virgin tag order would change for: {changed}")
-        finally:
-            cleanup(root)
+    def test_live_tag_impact_zero(self):
+        """HASH-STABILITY GUARD: numeric sort must not reorder live tags."""
+        snapshot = WORKSPACE_ROOT / "registry" / "registry.json"
+        data = json.loads(snapshot.read_text(encoding="utf-8"))
+        entries = data["entries"]
+        self.assertGreater(len(entries), 0)
+        changed = [
+            e["address"]
+            for e in entries
+            if normalize_tags(e.get("tags") or []) != list(e.get("tags") or [])
+        ]
+        self.assertEqual(changed, [], f"live tag order would change for: {changed}")
 
-    def test_virgin_timestamps_all_canonical(self):
-        """F-09 guard: every virgin bookkeeping timestamp passes.
+    def test_live_timestamps_all_canonical(self):
+        """F-09 guard: every live bookkeeping timestamp passes.
 
-        Each virgin value must be ``""`` or a strict canonical timestamp
-        that the models accept -- verified by constructing
-        Confidence/VerifiedBy and re-validating the Entry fields through
-        ``_validate_timestamp``.
+        Each live value must be ``""`` or a strict canonical timestamp that
+        the models accept -- verified by constructing Confidence/VerifiedBy
+        and re-validating the Entry fields through ``_validate_timestamp``.
+        (Live stamps are real clock times, not the FIXED_TIME literal.)
         """
         from core3.models import _validate_timestamp
 
-        root = virgin_root("work013-timestamps")
-        try:
-            snapshot = root / "registry" / "registry.json"
-            data = json.loads(snapshot.read_text(encoding="utf-8"))
-            self.assertGreater(len(data["entries"]), 0)
-            for entry in data["entries"]:
-                _validate_timestamp(entry.get("created_at", ""), "created_at")
-                _validate_timestamp(entry.get("updated_at", ""), "updated_at")
-                Confidence(updated_at=(entry.get("confidence") or {}).get("updated_at", ""))
-                VerifiedBy(at=(entry.get("verified_by") or {}).get("at", ""))
-        finally:
-            cleanup(root)
+        snapshot = WORKSPACE_ROOT / "registry" / "registry.json"
+        data = json.loads(snapshot.read_text(encoding="utf-8"))
+        self.assertGreater(len(data["entries"]), 0)
+        for entry in data["entries"]:
+            _validate_timestamp(entry.get("created_at", ""), "created_at")
+            _validate_timestamp(entry.get("updated_at", ""), "updated_at")
+            Confidence(updated_at=(entry.get("confidence") or {}).get("updated_at", ""))
+            VerifiedBy(at=(entry.get("verified_by") or {}).get("at", ""))
 
 
 class TimestampValidationTests(unittest.TestCase):
@@ -242,12 +232,14 @@ class DurationTtlTests(unittest.TestCase):
     def test_duration_ttl_resolves_against_injected_clock(self):
         root = tmp_root("work013-duration")
         try:
-            # Constructing the registry points the module clock at the
-            # injected (fixed) clock; duration TTLs then resolve from it.
+            # Audit F-10: no module-global clock.  Duration TTLs resolve
+            # at construction against the explicitly injected clock
+            # (Entry._clock / from_dict(clock=...)); registry-mediated
+            # dict puts thread the registry clock automatically.
             Registry.init(root, clock=fixed_clock, key=FIXED_KEY)
-            entry = make_entry(address="1.1.1", title="duration ttl", ttl="P30D")
+            entry = make_entry(address="1.1.1", title="duration ttl", ttl="P30D", clock=fixed_clock)
             self.assertEqual(entry.ttl, "2026-02-14T12:00:00Z")
-            entry_h = make_entry(address="1.1.2", title="duration ttl h", ttl="PT12H")
+            entry_h = make_entry(address="1.1.2", title="duration ttl h", ttl="PT12H", clock=fixed_clock)
             self.assertEqual(entry_h.ttl, "2026-01-16T00:00:00Z")
         finally:
             cleanup(root)

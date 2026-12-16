@@ -84,7 +84,11 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(index["registry"]["count"], len(index["entries"]))
             md = (root / "CORE3_INDEX.md").read_text(encoding="utf-8")
             self.assertIn("CORE3 Index", md)
-            self.assertIn("python -m core3 bootstrap", md)
+            # Audit F-07: the Regenerate footer lists `core3 index` only --
+            # bootstrap is init/seed, not the regenerate verb.
+            self.assertIn("python -m core3 index", md)
+            regenerate = md.rsplit("## Regenerate", 1)[-1]
+            self.assertNotIn("bootstrap", regenerate)
         finally:
             cleanup(root)
 
@@ -95,13 +99,24 @@ class BootstrapTests(unittest.TestCase):
         index = json.loads(live.read_text(encoding="utf-8"))
         checked = 0
         for entry in index["entries"]:
+            # Audit F-08: the default handoff index is compact/slim, so
+            # entries carry a flattened "status" instead of verified_by
+            # and knowledge refs.  Only full entries (index --full) get
+            # the deep knowledge-hash check below.
+            if "verified_by" not in entry:
+                self.assertEqual(entry.get("status"), "signed")
+                continue
             self.assertEqual(entry["verified_by"]["status"], "signed")
             for ref in entry["knowledge"]:
                 path = WORKSPACE_ROOT / ref["ref"]
                 if path.exists() and ref["sha256"]:
                     self.assertEqual(hash_file(path), ref["sha256"], ref["ref"])
                     checked += 1
-        self.assertGreater(checked, 0)
+        # Full index: knowledge pins were deep-checked above.  Compact
+        # index: entries intentionally carry no knowledge refs, so the
+        # status assertions above are the check.
+        if any("knowledge" in e for e in index["entries"]):
+            self.assertGreater(checked, 0)
 
     def test_generate_index_from_registry(self):
         root = tmp_root("genindex")

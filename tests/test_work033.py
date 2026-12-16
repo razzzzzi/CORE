@@ -18,7 +18,7 @@ lead routed here:
   the WORK031 ladder seams; WORK018 pins reproduce live; WORK030
   incremental/stability present; WORK032 metrics additive surface.
 
-Scratch roots are plain tempfile dirs via ``helpers`` (tempfile is
+Scratch roots are plain ``.scratch/`` dirs via ``helpers`` (tempfile is
 broken in this sandbox); no live registry writes. Stdlib only.
 """
 

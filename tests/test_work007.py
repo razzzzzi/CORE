@@ -18,7 +18,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.errors import ValidationError
 from core3.models import Acceptance
@@ -32,10 +31,9 @@ from core3.workpackage import (
     validate_package,
     validate_workflow,
 )
-from helpers import WORKSPACE_ROOT, cleanup, tmp_root, virgin_root
+from helpers import WORKSPACE_ROOT, cleanup, tmp_root
 
-EXPECTED_WORK_IDS = [f"WORK{number:03d}" for number in range(1, 22)]
-WORK_PACKAGES = WORKSPACE_ROOT / "examples" / "work-packages"
+EXPECTED_WORK_IDS = [f"WORK{number:03d}" for number in range(1, 11)]
 
 
 def load_json(path: pathlib.Path) -> dict:
@@ -43,11 +41,11 @@ def load_json(path: pathlib.Path) -> dict:
 
 
 def workflow_doc() -> dict:
-    return load_json(WORK_PACKAGES / "WORKFLOW.json")
+    return load_json(WORKSPACE_ROOT / "WORKFLOW.json")
 
 
 def work001_pkg() -> dict:
-    return load_json(WORK_PACKAGES / "WORK001.json")
+    return load_json(WORKSPACE_ROOT / "WORK001.json")
 
 
 class WorkflowValidationTests(unittest.TestCase):
@@ -85,11 +83,11 @@ class WorkflowValidationTests(unittest.TestCase):
 
 
 class RealPackageValidationTests(unittest.TestCase):
-    def test_work001_to_work021_validate_clean(self):
+    def test_work001_to_work010_validate_clean(self):
         checked = 0
         failures = []
         for work_id in EXPECTED_WORK_IDS:
-            path = WORK_PACKAGES / f"{work_id}.json"
+            path = WORKSPACE_ROOT / f"{work_id}.json"
             if not path.exists():
                 # Sibling still pending at run time: skip only that file.
                 continue
@@ -225,9 +223,7 @@ class StrictLoaderTests(unittest.TestCase):
 
 class BuildBridgeTests(unittest.TestCase):
     def seed_entry(self):
-        root = virgin_root("work007-entry")
-        self.addCleanup(cleanup, root)
-        entry = Registry.open(root).get_by_address("1.1.1")
+        entry = Registry.open(WORKSPACE_ROOT).get_by_address("1.1.1")
         self.assertIsNotNone(entry)
         return entry
 

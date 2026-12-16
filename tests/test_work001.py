@@ -19,7 +19,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.bootstrap import load_seed
 from core3.canonical import canonical_bytes, canonical_json, hash_obj, strict_loads
@@ -27,7 +26,7 @@ from core3.errors import IntegrityError, ValidationError
 from core3.models import Entry
 from core3.predictor import NeedPredictor
 from core3.store import RegistryStore
-from helpers import WORKSPACE_ROOT, cleanup, fixed_clock, make_entry, seed_path, signed, tmp_root, virgin_root
+from helpers import WORKSPACE_ROOT, cleanup, fixed_clock, make_entry, seed_path, signed, tmp_root
 
 PY = sys.executable or "python"
 
@@ -269,18 +268,15 @@ class LiveFileParseTests(unittest.TestCase):
         seed = load_seed(seed_path())
         self.assertGreater(len(seed["entries"]), 0)
 
-    def test_virgin_seed_and_index_parse_via_strict_loads(self):
-        # Clean-room: the fixture seed parses, and a virgin-boot index
-        # (bootstrap into a temp root) parses with the pinned schema.
-        seed = strict_loads(seed_path().read_text(encoding="utf-8"))
-        self.assertIsInstance(seed, dict)
-        root = virgin_root("work001-virgin")
-        try:
-            index = strict_loads((root / "CORE3_INDEX.json").read_text(encoding="utf-8"))
-            self.assertEqual(index["schema"], "core3.index/1")
-            self.assertGreater(len(index["entries"]), 0)
-        finally:
-            cleanup(root)
+    def test_live_seed_and_index_parse_via_strict_loads_read_only(self):
+        for relative in ("data/seed/entries.json", "CORE3_INDEX.json"):
+            target = WORKSPACE_ROOT / relative
+            with self.subTest(path=relative):
+                data = strict_loads(target.read_text(encoding="utf-8"))
+                self.assertIsInstance(data, dict)
+        index = strict_loads((WORKSPACE_ROOT / "CORE3_INDEX.json").read_text(encoding="utf-8"))
+        self.assertEqual(index["schema"], "core3.index/1")
+        self.assertGreater(len(index["entries"]), 0)
 
 
 if __name__ == "__main__":

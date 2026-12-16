@@ -7,7 +7,7 @@ probabilities); per-domain overrides change only that domain's
 predictions; sparse domains fall back to the pooled prior; the blend is
 monotone in the retrieval weight and preserves the low-support
 ``mode="search"`` fallback; feeding journal lines twice equals feeding
-them once.  Scratch state lives under plain tempfile dirs via
+them once.  Scratch state lives under plain ``.scratch/`` dirs via
 ``helpers`` (tempfile is broken in this sandbox); no live
 ``predictor.json`` is ever written.
 """

@@ -8,8 +8,8 @@ exact beyond the retained-outcome cap.  ``measure`` gains additive
 ``recall``/``f1``/``by_domain``/``by_gate``/``per_address`` keys while every
 v1 key keeps its meaning, and the JIT table gains a validated calibration
 hook with the v1 default preserved.  ``record_outcome`` is the U-20
-feedback convenience.  Writable roots are plain temporary directories via
-``helpers``; no live state is written.
+feedback convenience.  Scratch roots are plain ``.scratch/`` dirs via
+``helpers`` (tempfile is broken in this sandbox); no live state is written.
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.errors import ValidationError
 from core3.metrics import calibrate_jit_table, jit_retrievals_per_block, measure

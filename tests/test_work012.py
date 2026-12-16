@@ -18,7 +18,7 @@ Covers:
   and produces a ``put``-able entry from the same seed shape; ``verify``
   still reports structured JSON.
 
-Writable roots are plain temporary directories via ``helpers.tmp_root``.
+Scratch roots live under plain ``.scratch/work012`` dirs (tempfile broken).
 """
 
 from __future__ import annotations
@@ -34,7 +34,6 @@ from dataclasses import replace
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.canonical import canonical_bytes
 from core3.cli import main as cli_main

@@ -1,6 +1,6 @@
 """WORK003 end-to-end tests: ``train`` persists predictor state, ``predict`` reads it.
 
-Subprocess tests run ``python -m core3 ...`` against plain ``the temporary tree``
+Subprocess tests run ``python -m core3 ...`` against plain ``.scratch/``
 roots (no tempfile, per workspace sandbox rules).  A cold root honestly
 predicts ``search``; after two distinct ``train`` observations for the same
 sector the same root flips to ``predict``; a tampered ``predictor.json``
@@ -17,7 +17,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3 import cli
 from core3.canonical import canonical_bytes, canonical_json

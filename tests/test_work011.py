@@ -6,8 +6,8 @@ process file lock), re-reads the head under the lock, and aborts on a CAS
 mismatch; ``put`` reloads once and retries once.  Event appends are fsynced;
 ``NeedPredictor.save`` and ``write_preconstruct`` write temp+fsync+replace.
 
-Scratch roots are plain ``the temporary tree`` dirs via ``helpers.tmp_root``
-No live registry writes.
+Scratch roots are plain ``.scratch/`` dirs via ``helpers.tmp_root``
+(tempfile is broken in this sandbox).  No live registry writes.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.errors import ConflictError, IntegrityError
 from core3.preconstruct import build_preconstruct, write_preconstruct

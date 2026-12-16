@@ -7,7 +7,7 @@ run.  Bootstrap leaves expected generated refs unpinned with an additive,
 non-fatal ``generated artifact left unpinned: <ref>`` warning; normal
 source refs are still pinned, and missing source refs keep the ordinary
 warning.  The rendered index header says ``python -m core3 index`` (not
-``bootstrap``).  Temporary roots only (plain dirs via helpers);
+``bootstrap``).  Scratch roots only (``.scratch/`` plain dirs via helpers);
 the live root is never bootstrapped or indexed here.
 """
 
@@ -20,7 +20,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.bootstrap import bootstrap, render_index_md
 from core3.canonical import hash_file
@@ -158,7 +157,7 @@ class ArchitectureConventionTests(unittest.TestCase):
         self.assertIn("generated_at", text)
         # Pre-existing known-limits / devil-limit notes stay intact.
         self.assertIn("Known limits", text)
-        self.assertIn("Duplicate keys are rejected", text)
+        self.assertIn("JSON loaders use last-wins semantics for duplicate keys", text)
 
 
 if __name__ == "__main__":

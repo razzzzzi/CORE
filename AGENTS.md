@@ -98,6 +98,65 @@ The gate is one of `code.tests`, `art.rubric`, `research.citations`,
 `data.metric`, `refactor.invariant`, `custom`. `command` is authoritative when
 present; otherwise follow `spec` and record the evidence reference.
 
+### The 5-second rule (hard gate, owner directive 2026-12-15)
+
+**No test batch may run longer than 5 seconds.** This supersedes any looser
+limit (a 55-second cap burned ~10 minutes on one hung batch — never again):
+
+1. Never run `python -m unittest discover` (or any multi-module batch) as a
+   single uncapped command. One module per invocation, with a hard timeout.
+2. Use the timed runner — it enforces the cap per module and reports
+   `TIMEOUT` instead of hanging the session:
+
+   ```powershell
+   python .scratch\run_timed.py tests.test_audit_f03_f04 --timeout 5
+   python .scratch\run_timed.py tests.test_work007 tests.test_work010 --timeout 5
+   ```
+
+   Each module gets a fresh subprocess with inherited stdio (piped child
+   stdio hangs under this sandbox) and its own `--timeout` budget.
+3. If a module exceeds 5s: stop, split it class-by-class
+   (`python .scratch\run_one.py tests.mod.Class 5`), name the slow or
+   hanging test with a `faulthandler` dump, fix the cause — do not raise
+   the cap to make it pass. A test that needs >5s is a defect to report,
+   not a batch to tolerate.
+4. Full-suite acceptance (`discover`) is only ever run module-by-module
+   through the timed runner; a green full suite is the AND of green
+   per-module runs, each ≤5s, never one long command.
+5. Fixture dirs: plain `mkdir` under `.scratch/` only — never
+   `tempfile.mkdtemp` dirs (`mkstemp` inside them hangs here) and never
+   the system temp dir (fresh writes denied).
+
+### "GitHub push" means syncing GITHUB2 (owner definition, 2026-12-15)
+
+**Never run `git push` (or any real GitHub operation) from this workspace.**
+In CORE3 vocabulary, "GitHub push" / "push GITHUB2" means exactly one
+thing: **sync the workspace tree into the sibling `GITHUB2/` publish tree**
+(flat `core3/` → `GITHUB2/src/core3/`, `tests/` → `GITHUB2/tests/`, plus
+`AGENTS.md`, `README.md`, `docs/`, seed copies). The owner pushes to real
+GitHub from their own machine.
+
+Sync procedure (copy changed files, then prove byte-identity):
+
+```powershell
+Copy-Item core3\*.py GITHUB2\src\core3\ -Force
+Copy-Item tests\test_*.py GITHUB2\tests\ -Force
+Copy-Item AGENTS.md, README.md GITHUB2\ -Force
+Copy-Item docs\CORE3_CONTRACT.md GITHUB2\docs\ -Force
+# then hash-compare every file (core3/*.py + tests/test_*.py + AGENTS.md)
+# until zero diffs remain -- never claim "synced" without the hash proof
+```
+
+Rules:
+
+1. Sync on every completed batch that changed code, tests, seed, or docs
+   — before recording the outcome as done.
+2. Never sync secrets: `core3.key`, `registry/`, `predictor.json`, and
+   generated indexes stay out (GITHUB2's `.gitignore` already covers
+   them; do not copy them).
+3. Report syncs as "synced to GITHUB2 (hash-verified, N files)" — never
+   as "pushed to GitHub". There is no `.git` in GITHUB2 by design.
+
 ## 6. Record new knowledge
 
 Only record an entry when the block actually produced reusable, verified
@@ -175,11 +234,8 @@ addresses involved) and what you already tried.
   version when the knowledge changes.
 - **TF-IDF is lexical.** Paraphrase without shared tokens can miss. Rephrase, use
   a tag hint, or record a better `need_profile`; do not invent an address.
-- **The default signature is a local HMAC stand-in; ed25519 is also
-  supported.** `ed25519` is a real asymmetric scheme but its big-integer
-  arithmetic is not constant-time, so either method authenticates this
-  workspace only, not a human owner. Do not present either as production
-  identity; state the method whenever a signed entry is discussed.
+- **The signature is a local HMAC stand-in, not ed25519.** It authenticates this
+  workspace, not a human owner. Do not present it as production identity.
 - **Seed entries are provisional.** Bootstrap fills timestamps, knowledge hashes
   and signatures; do not add `content_hash` or timestamps by hand.
 

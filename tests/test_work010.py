@@ -8,8 +8,8 @@ dup-key probe writes a raw dup-key file and asserts the strict loader path
 used by the reload rejects it; a monkeypatched bad-write simulation covers
 the reload branch itself.)
 
-CLI e2e cases run ``python -m core3 ... --root <temp-root>`` subprocesses on
-plain temporary roots via helpers.
+CLI e2e cases run ``python -m core3 ... --root <scratch>`` subprocesses on
+plain .scratch roots (tempfile is broken in this sandbox).
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from core3.canonical import canonical_bytes, strict_loads
 from core3.errors import IntegrityError, ValidationError
