@@ -1,9 +1,9 @@
 """WORK034 integrator tests: exports, sqlite seam smoke, outcome presence."""
 from __future__ import annotations
-import pathlib, sys, unittest
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-from helpers import FIXED_KEY, cleanup, fixed_clock, signed, tmp_root, make_entry
+
+import unittest
+
+from tests.helpers import FIXED_KEY, cleanup, fixed_clock, make_entry, signed, tmp_root
 
 class ExportsTests(unittest.TestCase):
     def test_new_public_names_present(self):

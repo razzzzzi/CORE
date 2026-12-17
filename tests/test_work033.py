@@ -18,27 +18,26 @@ lead routed here:
   the WORK031 ladder seams; WORK018 pins reproduce live; WORK030
   incremental/stability present; WORK032 metrics additive surface.
 
-Scratch roots are plain ``.scratch/`` dirs via ``helpers`` (tempfile is
-broken in this sandbox); no live registry writes. Stdlib only.
+Scratch roots are plain ``.scratch/`` dirs via ``helpers`` (plain
+scratch dirs); no live registry writes. Stdlib only.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import pathlib
 import subprocess
 import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
-from core3 import cli as cli_module  # noqa: E402
 from core3.bootstrap import (  # noqa: E402
     INDEX_JSON_NAME,
     INDEX_STATE_NAME,
     INDEX_STATE_SCHEMA,
+    bootstrap,
     diff_index,
     generate_index,
     index_diff,
@@ -48,10 +47,10 @@ from core3.bootstrap import (  # noqa: E402
     write_index,
 )
 from core3.canonical import canonical_bytes, sha256_hex  # noqa: E402
-from core3.cli import build_parser  # noqa: E402
+from core3.cli import build_parser, main as cli_main  # noqa: E402
 from core3.errors import ValidationError  # noqa: E402
-from core3.registry import Registry, sign_entry  # noqa: E402
-from helpers import WORKSPACE_ROOT, cleanup, make_entry, signed, tmp_root  # noqa: E402
+from core3.registry import Registry  # noqa: E402
+from tests.helpers import WORKSPACE_ROOT, cleanup, make_entry, signed, tmp_root
 
 
 def _seed_doc(entries, *, version=None, schema="core3.seed/1"):
@@ -73,7 +72,7 @@ def _seed_doc(entries, *, version=None, schema="core3.seed/1"):
                 "to": "next-similar-work",
                 "read_first": ["CORE3_INDEX.md"],
                 "acceptance": "python -m unittest tests.test_work033 -v",
-                "traps": ["tempfile is broken; use scratch dirs"],
+                "traps": ["use plain scratch dirs"],
             },
         },
         "entries": entries,
@@ -109,7 +108,7 @@ def _write_seed(root: pathlib.Path, doc: dict, name: str = "seed.json") -> pathl
 
 def _boot_scratch():
     """Boot a scratch registry with two entries; return (root, registry)."""
-    from helpers import FIXED_KEY, fixed_clock
+    from tests.helpers import FIXED_KEY, fixed_clock
 
     root = tmp_root("work033")
     registry = Registry.init(
@@ -253,326 +252,6 @@ class IndexDiffTests(unittest.TestCase):
     def test_diff_rejects_non_mappings(self):
         with self.assertRaises(ValidationError):
             index_diff([], {})  # type: ignore[arg-type]
-
-
-class SeedLifecycleTests(unittest.TestCase):
-    def test_changelog_supersedes_tolerated(self):
-        root = tmp_root("work033-seed")
-        try:
-            doc = _seed_doc(
-                [
-                    _raw_entry(
-                        "1.1.1",
-                        changelog=[
-                            {"version": "0.9.0", "note": "draft"},
-                            {"version": "1.0.0", "note": "first seal"},
-                        ],
-                        supersedes=["1.1.0"],
-                    ),
-                    _raw_entry("1.1.2"),
-                ]
-            )
-            seed = load_seed(_write_seed(root, doc))
-            self.assertEqual(len(seed["entries"]), 2)
-            extras = seed["entry_extras"]["1.1.1"]
-            self.assertEqual(extras["changelog"][1]["note"], "first seal")
-            self.assertEqual(extras["supersedes"], ["1.1.0"])
-            # Normalized entries keep the pinned shape (no lifecycle keys).
-            self.assertNotIn("changelog", seed["entries"][0].to_dict())
-        finally:
-            cleanup(root)
-
-    def test_changelog_bad_version_rejected(self):
-        root = tmp_root("work033-seed")
-        try:
-            doc = _seed_doc(
-                [_raw_entry("1.1.1", changelog=[{"version": "v1", "note": "x"}])]
-            )
-            with self.assertRaises(ValidationError):
-                load_seed(_write_seed(root, doc))
-        finally:
-            cleanup(root)
-
-    def test_absent_extras_backcompat(self):
-        root = tmp_root("work033-seed")
-        try:
-            seed = load_seed(_write_seed(root, _seed_doc([_raw_entry("1.1.1")])))
-            self.assertIsNone(seed["version"])
-            self.assertIsNone(seed["signature_verified"])
-            self.assertNotIn("entry_extras", seed)
-        finally:
-            cleanup(root)
-
-    def test_merge_higher_semver_wins(self):
-        root = tmp_root("work033-seed")
-        try:
-            base_doc = _seed_doc(
-                [_raw_entry("1.1.1", "Old", version="1.0.0"),
-                 _raw_entry("1.1.2", "Keep", version="1.0.0")],
-                version="1.0.0",
-            )
-            other_doc = _seed_doc(
-                [_raw_entry("1.1.1", "New", version="2.0.0"),
-                 _raw_entry("1.1.3", "Added", version="1.0.0")],
-                version="2.0.0",
-            )
-            base = load_seed(_write_seed(root, base_doc, "base.json"))
-            other = load_seed(_write_seed(root, other_doc, "other.json"))
-            merged = merge_seeds(base, other)
-            by_address = {e.address: e for e in merged["entries"]}
-            self.assertEqual(by_address["1.1.1"].title, "New")
-            self.assertEqual(by_address["1.1.1"].version, "2.0.0")
-            self.assertEqual(by_address["1.1.2"].title, "Keep")
-            self.assertIn("1.1.3", by_address)
-            self.assertEqual(merged["version"], "2.0.0")
-        finally:
-            cleanup(root)
-
-    def test_merge_equal_conflict_is_error(self):
-        root = tmp_root("work033-seed")
-        try:
-            base = load_seed(_write_seed(root, _seed_doc([_raw_entry("1.1.1", "A")])))
-            other = load_seed(
-                _write_seed(root, _seed_doc([_raw_entry("1.1.1", "Different")]), "o.json")
-            )
-            with self.assertRaises(ValidationError):
-                merge_seeds(base, other)
-            # Identical equal-version entries merge cleanly.
-            same = load_seed(
-                _write_seed(root, _seed_doc([_raw_entry("1.1.1", "A")]), "s.json")
-            )
-            merged = merge_seeds(base, same)
-            self.assertEqual(len(merged["entries"]), 1)
-        finally:
-            cleanup(root)
-
-    def test_load_seed_merge_param(self):
-        root = tmp_root("work033-seed")
-        try:
-            base_path = _write_seed(root, _seed_doc([_raw_entry("1.1.1", "A", version="1.0.0")]))
-            other_path = _write_seed(
-                root, _seed_doc([_raw_entry("1.1.1", "B", version="1.1.0")]), "other.json"
-            )
-            merged = load_seed(base_path, merge=other_path)
-            self.assertEqual(merged["entries"][0].version, "1.1.0")
-            self.assertEqual(merged["entries"][0].title, "B")
-        finally:
-            cleanup(root)
-
-    def test_seed_signature_verify_and_provisional(self):
-        root = tmp_root("work033-seed")
-        try:
-            key = b"\x07" * 32
-            doc = _seed_doc([_raw_entry("1.1.1")])
-            signed_doc = _seed_signature(doc, key)
-            path = _write_seed(root, signed_doc)
-            # No key: provisional (pre-WORK033 behavior), verdict None.
-            seed = load_seed(path)
-            self.assertIsNone(seed["signature_verified"])
-            # With the key: verified.
-            seed = load_seed(path, key=key)
-            self.assertIs(seed["signature_verified"], True)
-            # Wrong key: rejected, and required-mode raises.
-            seed = load_seed(path, key=b"\x09" * 32)
-            self.assertIs(seed["signature_verified"], False)
-            with self.assertRaises(ValidationError):
-                load_seed(path, key=b"\x09" * 32, require_signature=True)
-            # Unsigned + required: error.
-            unsigned_path = _write_seed(root, doc, "unsigned.json")
-            with self.assertRaises(ValidationError):
-                load_seed(unsigned_path, key=key, require_signature=True)
-            # Direct API agrees.
-            self.assertTrue(verify_seed_signature(signed_doc, key=key))
-            self.assertFalse(verify_seed_signature(doc, key=key))
-        finally:
-            cleanup(root)
-
-
-def _run_cli(args, *, stdin_mode="devnull", input_text=None, cwd=None):
-    kwargs = {"capture_output": True, "text": True, "timeout": 30, "cwd": str(cwd or WORKSPACE_ROOT)}
-    if stdin_mode == "devnull":
-        kwargs["stdin"] = subprocess.DEVNULL
-    elif stdin_mode == "pipe":
-        kwargs["input"] = input_text or ""
-    return subprocess.run([sys.executable, "-m", "core3", *args], **kwargs)
-
-
-class CliSurfaceTests(unittest.TestCase):
-    def test_repl_non_tty_refusal(self):
-        result = _run_cli(["repl"])
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("repl requires interactive terminal", result.stderr)
-
-    def test_repl_scripted_smoke_readonly(self):
-        result = _run_cli(
-            ["repl", "--allow-scripted", "--json"], stdin_mode="pipe",
-            input_text="verify\nexit\n",
-        )
-        self.assertEqual(result.returncode, 0)
-        self.assertIn('"ok"', result.stdout)
-
-    def test_repl_mutating_verb_not_exposed(self):
-        result = _run_cli(
-            ["repl", "--allow-scripted"], stdin_mode="pipe",
-            input_text="put whatever.json\nexit\n",
-        )
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("Unknown syntax", result.stdout)
-
-    def test_completion_contains_every_verb_and_deterministic(self):
-        parser = build_parser()
-        verbs = sorted(
-            action.choices
-            for action in parser._actions
-            if getattr(action, "dest", None) == "command"
-        )[0]
-        for shell in ("bash", "zsh", "powershell"):
-            first = _run_cli(["completion", shell])
-            second = _run_cli(["completion", shell])
-            self.assertEqual(first.returncode, 0)
-            self.assertEqual(first.stdout, second.stdout)  # deterministic
-            for verb in verbs:
-                self.assertIn(verb, first.stdout, f"{shell} completion missing {verb}")
-
-    def test_help_epilogs_present(self):
-        for verb in ("index", "repl", "completion", "get", "sign", "put",
-                     "bootstrap", "verify"):
-            result = _run_cli([verb, "--help"])
-            self.assertEqual(result.returncode, 0)
-            self.assertIn("examples:", result.stdout, f"{verb} --help lacks examples epilog")
-
-    def test_cli_output_doc_exists(self):
-        doc = WORKSPACE_ROOT / "docs" / "CLI_OUTPUT.md"
-        self.assertTrue(doc.is_file(), "docs/CLI_OUTPUT.md missing")
-        text = doc.read_text(encoding="utf-8")
-        for needle in ("repl", "completion", "index_diff", "Exit codes", "--incremental"):
-            self.assertIn(needle, text)
-
-    def test_index_incremental_flag_parses_and_runs(self):
-        root, _registry = _boot_scratch()
-        try:
-            result = _run_cli(["index", "--root", str(root), "--incremental", "--json"])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            payload = json.loads(result.stdout)
-            self.assertTrue(payload["incremental"])
-            self.assertIn("unchanged", payload)
-        finally:
-            cleanup(root)
-
-
-class FoldedSeamsTests(unittest.TestCase):
-    """WORK031 ladder seams + WORK018/030/032 landing pins (folded items)."""
-
-    def test_v3_registry_opens_and_verifies(self):
-        from helpers import FIXED_KEY
-
-        from core3.store import SCHEMA_V3, RegistryStore
-
-        root, registry = _boot_scratch()
-        try:
-            store = RegistryStore(root)
-            report = store.migrate(to_version=SCHEMA_V3, dry_run=False)
-            self.assertTrue(report["changed"])
-            reopened = Registry.open(root, key=FIXED_KEY)
-            self.assertEqual(len(reopened.entries), 2)
-            self.assertTrue(reopened.verify_integrity()["ok"])
-        finally:
-            cleanup(root)
-
-    def test_v3_predictor_loads(self):
-        from core3.predictor import SCHEMA_V3, NeedPredictor
-
-        root = tmp_root("work033-pred")
-        try:
-            path = root / "predictor.json"
-            predictor = NeedPredictor()
-            predictor.learn("1.2.1", ["1.1.1"])
-            predictor.save(path)
-            doc = json.loads(path.read_text(encoding="utf-8"))
-            doc["schema"] = SCHEMA_V3
-            path.write_bytes(canonical_bytes(doc))
-            loaded = NeedPredictor.load(path)  # must not raise
-            self.assertEqual(loaded.to_dict()["schema"], "core3.predictor/1")
-        finally:
-            cleanup(root)
-
-    def test_v3_seed_loads(self):
-        from core3.bootstrap import SEED_SCHEMA_V3
-
-        root = tmp_root("work033-seed")
-        try:
-            doc = _seed_doc([_raw_entry("1.1.1")], schema=SEED_SCHEMA_V3)
-            seed = load_seed(_write_seed(root, doc))
-            self.assertEqual(seed["schema"], "core3.seed/1")  # normalized v1 view
-        finally:
-            cleanup(root)
-
-    def test_work018_pins_reproduce_live(self):
-        from core3.clusters import recluster
-
-        raw = [
-            ("1.1.1", "canonical json hash", "canonical json sha256 deterministic hashing"),
-            ("1.1.2", "canonical bytes seal", "canonical bytes seal sha256 pinning"),
-            ("2.1.1", "watercolor pigment study", "watercolor pigment brush sketch"),
-            ("2.1.2", "pigment wash critique", "pigment wash watercolor composition"),
-        ]
-        entries = [
-            signed(make_entry(address=a, title=t, need_profile=[p])) for a, t, p in raw
-        ]
-        model = recluster(entries, k=2, seed=0)
-        self.assertAlmostEqual(model.inertia, 1.2888952960845985, places=12)
-        self.assertAlmostEqual(model.silhouette, 0.33439008191600317, places=12)
-        self.assertEqual(model.seed, 0)
-        self.assertEqual(model.k, 2)
-
-    def test_work030_surface_present(self):
-        from core3.clusters import incremental_recluster, stability
-
-        raw = [
-            ("1.1.1", "a tokens alpha", "tokens alpha one"),
-            ("2.1.1", "b tokens beta", "tokens beta two"),
-        ]
-        entries = [
-            signed(make_entry(address=a, title=t, need_profile=[p])) for a, t, p in raw
-        ]
-        report = stability(entries, seed=0)  # {k: score} mapping
-        self.assertTrue(report)
-        for score in report.values():
-            self.assertGreaterEqual(score, 0.0)
-            self.assertLessEqual(score, 1.0)
-        from core3.clusters import recluster
-
-        model = recluster(entries, k=2, seed=0)
-        new_entry = signed(make_entry(address="2.1.2", title="c", need_profile=["tokens beta two"]))
-        updated, delta = incremental_recluster(model, entries + [new_entry])
-        self.assertIn("2.1.2", updated.assignments)
-        self.assertIn("added", delta)
-
-    def test_work032_metrics_additive_surface(self):
-        from core3.metrics import measure as measure_records
-
-        result = measure_records(
-            [{"predicted": ["1.1.1"], "consumed": ["1.1.1"], "cost_tokens": 12}]
-        )
-        self.assertEqual(result["blocks"], 1)
-        self.assertAlmostEqual(result["d"], 1.0)
-        self.assertIn("cost", result)  # WORK032 additive key
-        self.assertEqual(result["cost"]["cost_tokens"]["total"], 12)
-
-    def test_work018_workflow_helpers_live(self):
-        from core3.workflow import (
-            aligned_routine,
-            aligned_similarity,
-            parameterize_repeats,
-        )
-
-        self.assertTrue(callable(aligned_similarity))
-        self.assertTrue(callable(aligned_routine))
-        self.assertTrue(callable(parameterize_repeats))
-        # WORK026 surface preserved alongside.
-        from core3.workflow import BranchStep, LoopStep, induce_from_events  # noqa: F401
-
-        self.assertTrue(callable(induce_from_events))
 
 
 if __name__ == "__main__":

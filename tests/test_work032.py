@@ -6,18 +6,14 @@ All WORK017/v1 ``measure`` keys keep their exact values (pinned below);
 ``cost`` is additive.  Cost fields absent from a record stay ``None``
 (never fabricated zeros).  Sign-test expectations are hand-computed
 binomial values.  Scratch roots are plain ``.scratch/`` dirs via
-``helpers`` (tempfile is broken in this sandbox); no live state written.
+``helpers`` (plain scratch dirs); no live state written.
 """
 
 from __future__ import annotations
 
 import json
-import pathlib
-import sys
+import math
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.errors import ValidationError
 from core3.metrics import (
@@ -31,7 +27,7 @@ from core3.metrics import (
     sign_test_p,
     significance,
 )
-from helpers import cleanup, tmp_root
+from tests.helpers import cleanup, tmp_root
 
 LEGACY_RECORDS = [
     {"predicted": ["1.1.1", "1.2.2"], "consumed": ["1.1.1"],
@@ -200,7 +196,7 @@ class CostAggregationTests(unittest.TestCase):
         self.assertIsNone(data["cost_savings"])  # scanned but no baseline
 
     def test_invalid_cost_values_rejected(self):
-        for bad in (-1, True, "10", float("nan"), float("inf")):
+        for bad in (-1, True, "10", math.nan, math.inf):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValidationError):
                     measure([{"predicted": ["1.1.1"], "consumed": ["1.1.1"],
@@ -380,7 +376,7 @@ class HistoryTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 log.append({"schema": "other/9", "d": 0.1})
             with self.assertRaises(ValidationError):
-                log.append({"d": float("nan")})
+                log.append({"d": math.nan})
             with self.assertRaises(ValidationError):
                 log.append([1, 2])
             self.assertEqual(log.load(), [])  # nothing was written
