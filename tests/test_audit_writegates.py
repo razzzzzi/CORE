@@ -16,11 +16,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.cli import main
 from tests.helpers import FIXED_KEY, make_entry, signed, tmp_root

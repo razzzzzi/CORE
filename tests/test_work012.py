@@ -18,7 +18,7 @@ Covers:
   and produces a ``put``-able entry from the same seed shape; ``verify``
   still reports structured JSON.
 
-Scratch roots live under plain ``.scratch/work012`` dirs (tempfile broken).
+Scratch roots live under plain ``.scratch/work012`` dirs.
 """
 
 from __future__ import annotations
@@ -32,24 +32,13 @@ import sys
 import unittest
 from dataclasses import replace
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
 from core3.canonical import canonical_bytes
 from core3.cli import main as cli_main
 from core3.errors import SignatureError, ValidationError
 from core3.models import ED25519_SIG_PATTERN, Confidence, Entry, VerifiedBy
 from core3.registry import Registry, sign_entry
-from core3.signatures_ed25519 import (
-    Ed25519KeyPair,
-    generate_keypair,
-    key_id_of,
-    keypair_from_hex,
-    keypair_from_seed,
-    sign,
-    verify,
-)
-from helpers import FIXED_KEY, FIXED_TIME, WORKSPACE_ROOT, cleanup, fixed_clock, make_entry, signed, tmp_root
+from core3.signatures_ed25519 import generate_keypair, key_id_of, keypair_from_hex, keypair_from_seed, sign, verify
+from tests.helpers import FIXED_KEY, FIXED_TIME, WORKSPACE_ROOT, cleanup, fixed_clock, make_entry, signed, tmp_root
 
 SEED_A = bytes(range(32, 64))
 SEED_B = bytes(range(64, 96))
@@ -420,6 +409,9 @@ class CliEd25519Tests(unittest.TestCase):
             cleanup(root)
 
     def test_sign_default_method_stays_hmac(self):
+        # WORK055/F-11: the CLI default flipped to ed25519 (extended
+        # payload) for entries born via the CLI; the library default
+        # remains hmac-sha256, and --method hmac-sha256 stays explicit.
         root = tmp_root("w012-cli-default")
         try:
             entry_path = self._write_entry_file(root)
@@ -435,7 +427,16 @@ class CliEd25519Tests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
-            self.assertEqual(Entry.load(out_path).verified_by.method, "hmac-sha256")
+            self.assertEqual(Entry.load(out_path).verified_by.method, "ed25519")
+            legacy_out = root / "signed-legacy.json"
+            rc = cli_main(
+                [
+                    "sign", str(entry_path), "--method", "hmac-sha256",
+                    "--key-file", str(root / "core3.key"), "--out", str(legacy_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(Entry.load(legacy_out).verified_by.method, "hmac-sha256")
         finally:
             cleanup(root)
 

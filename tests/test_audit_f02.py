@@ -4,10 +4,14 @@ Covers:
 * ``get --brief`` returns the compact shape (no full ``entry`` blob) and
   is materially smaller than the default full payload;
 * ``get --fields`` projects entry + hit-level fields; unknown fields and
-  ``--brief --fields`` combination fail with a handled error (exit 1);
+   ``--brief --fields`` combination fail with a handled error (exit 1);
 * ``show --brief`` / ``show --fields`` project a single entry;
-* default (no flags) output is unchanged (full ``entry`` present);
+* WORK036/U-02a: default (no flags) output is the brief projection;
+  ``--full`` restores the full ``entry`` payload;
 * human (non-JSON) output still works with ``--brief``.
+
+Runs against a bootstrapped scratch root (not the live 166-entry
+workspace registry) so the module stays inside the 5-second cap.
 """
 
 from __future__ import annotations
@@ -15,15 +19,30 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import pathlib
+import subprocess
 import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
 from core3.cli import BRIEF_FIELDS, main
+from tests.helpers import WORKSPACE_ROOT, cleanup, tmp_root
 
 NEED = "append-only registry version ttl human verify"
+
+
+def setUpModule():
+    global _ROOT
+    _ROOT = tmp_root("audit-f02")
+    proc = subprocess.run(
+        [sys.executable, "-m", "core3", "bootstrap", "--root", str(_ROOT)],
+        cwd=str(WORKSPACE_ROOT), capture_output=True, text=True,
+        encoding="utf-8", timeout=60,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"bootstrap failed: {proc.stderr}")
+
+
+def tearDownModule():
+    cleanup(_ROOT)
 
 
 def _run(*argv):
@@ -31,7 +50,7 @@ def _run(*argv):
     err = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
         try:
-            code = main(list(argv))
+            code = main([*argv, "--root", str(_ROOT)])
         except SystemExit as exc:  # argparse errors
             code = int(exc.code or 0)
     return code, buf.getvalue(), err.getvalue()
@@ -50,12 +69,15 @@ class GetBriefTests(unittest.TestCase):
             self.assertEqual(set(row["acceptance"]), {"gate", "command"})
 
     def test_brief_materially_smaller_than_full(self):
-        _, full, _ = _run("get", NEED, "--k", "3", "--json")
+        _, full, _ = _run("get", NEED, "--k", "3", "--full", "--json")
         _, brief, _ = _run("get", NEED, "--k", "3", "--brief", "--json")
         self.assertLess(len(brief.encode()), len(full.encode()) // 3)
 
-    def test_default_unchanged_full_entry(self):
-        code, out, _ = _run("get", NEED, "--k", "1", "--json")
+    def test_default_is_brief_and_full_flag_restores_entry(self):
+        code, brief_out, _ = _run("get", NEED, "--k", "1", "--json")
+        self.assertEqual(code, 0)
+        self.assertNotIn("entry", json.loads(brief_out)[0])
+        code, out, _ = _run("get", NEED, "--k", "1", "--full", "--json")
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertIn("entry", payload[0])

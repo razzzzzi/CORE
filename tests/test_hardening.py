@@ -11,12 +11,7 @@ from __future__ import annotations
 
 import json
 import pathlib
-import shutil
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.address import parse_address
 from core3.bootstrap import bootstrap
@@ -25,14 +20,14 @@ from core3.errors import ValidationError
 from core3.metrics import measure
 from core3.models import Entry, KnowledgeRef
 from core3.predictor import NeedPredictor
-from core3.registry import Registry, sign_entry
-from helpers import (
+from core3.registry import Registry
+from tests.helpers import (
     FIXED_KEY,
-    FIXED_TIME,
     WORKSPACE_ROOT,
     cleanup,
     fixed_clock,
     make_entry,
+    requires_canonical_seed,
     seed_path,
     signed,
     tmp_root,
@@ -242,6 +237,7 @@ class KnowledgePinTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             KnowledgeRef(ref="")
 
+    @requires_canonical_seed
     def test_seed_and_live_refs_are_relative(self):
         seed = json.loads(seed_path().read_text(encoding="utf-8"))
         refs = [

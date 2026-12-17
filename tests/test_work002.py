@@ -4,20 +4,15 @@
 ``checks`` stays bool-only, ``errors`` is unchanged, and pending-only
 registries keep ``ok=True``.  The already fail-closed signed+no-key case
 must still report ``ok=False``.  Scratch roots live under ``.scratch/``
-via ``helpers.tmp_root`` (tempfile is broken in this sandbox).
+via ``helpers.tmp_root`` (plain scratch dirs).
 """
 
 from __future__ import annotations
 
-import pathlib
-import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
 from core3.registry import Registry
-from helpers import FIXED_KEY, cleanup, fixed_clock, make_entry, signed, tmp_root
+from tests.helpers import FIXED_KEY, cleanup, fixed_clock, make_entry, signed, tmp_root
 
 
 class VerifyPendingVisibilityTests(unittest.TestCase):

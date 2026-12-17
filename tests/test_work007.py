@@ -13,11 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.errors import ValidationError
 from core3.models import Acceptance
@@ -31,7 +27,7 @@ from core3.workpackage import (
     validate_package,
     validate_workflow,
 )
-from helpers import WORKSPACE_ROOT, cleanup, tmp_root
+from tests.helpers import WORKSPACE_ROOT, cleanup, requires_work_evidence, tmp_root
 
 EXPECTED_WORK_IDS = [f"WORK{number:03d}" for number in range(1, 11)]
 
@@ -48,6 +44,7 @@ def work001_pkg() -> dict:
     return load_json(WORKSPACE_ROOT / "WORK001.json")
 
 
+@requires_work_evidence
 class WorkflowValidationTests(unittest.TestCase):
     def test_workflow_top_keys_exact_and_clean(self):
         workflow = workflow_doc()
@@ -82,6 +79,7 @@ class WorkflowValidationTests(unittest.TestCase):
         self.assertEqual(validate_package(example, source_id="WORK999"), [])
 
 
+@requires_work_evidence
 class RealPackageValidationTests(unittest.TestCase):
     def test_work001_to_work010_validate_clean(self):
         checked = 0
@@ -102,6 +100,7 @@ class RealPackageValidationTests(unittest.TestCase):
         self.assertGreaterEqual(checked, 9)
 
 
+@requires_work_evidence
 class NegativeFixtureTests(unittest.TestCase):
     def pkg(self) -> dict:
         return copy.deepcopy(work001_pkg())
@@ -221,6 +220,7 @@ class StrictLoaderTests(unittest.TestCase):
             cleanup(root)
 
 
+@requires_work_evidence
 class BuildBridgeTests(unittest.TestCase):
     def seed_entry(self):
         entry = Registry.open(WORKSPACE_ROOT).get_by_address("1.1.1")
@@ -261,6 +261,7 @@ class BuildBridgeTests(unittest.TestCase):
         self.assertIn("retry cap: `3`", preconstruct.AGENTS_md)
 
 
+@requires_work_evidence
 class DispatchSummaryTests(unittest.TestCase):
     def test_summary_shape(self):
         package = work001_pkg()

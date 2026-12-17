@@ -17,15 +17,12 @@ import contextlib
 import io
 import json
 import os
-import pathlib
 import shutil
 import subprocess
 import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
-from tests.helpers import WORKSPACE_ROOT, tmp_root
+from tests.helpers import WORKSPACE_ROOT, requires_canonical_seed, requires_publish_tree, tmp_root
 
 GH = WORKSPACE_ROOT / "GITHUB2"
 
@@ -41,6 +38,8 @@ def _run_cli(args, cwd, env):
     return proc.returncode, proc.stdout, proc.stderr
 
 
+@requires_canonical_seed
+@requires_publish_tree
 class BundledSeedTests(unittest.TestCase):
     def test_publish_tree_seed_present_and_identical(self):
         bundled = GH / "src" / "core3" / "seed.json"
@@ -54,7 +53,61 @@ class BundledSeedTests(unittest.TestCase):
         self.assertEqual(doc.get("schema"), "core3.seed/1")
         self.assertEqual(len(doc.get("entries", [])), 17)
 
+    def test_every_publish_seed_copy_matches_the_workspace_seed(self):
+        """All publish seed placements must carry one identical corpus.
 
+        A fresh clone bootstraps from whichever placement its layout
+        resolves (``src/core3/seed.json`` for the installed package,
+        ``tests/fixtures/seed.json`` or ``examples/seed/entries.json`` for
+        in-tree runs), so a stale copy silently ships an older corpus while
+        every other check stays green.  Scratch trees in this workspace hold
+        seed copies from earlier corpora, so this drift is not hypothetical.
+        """
+        workspace_seed = WORKSPACE_ROOT / "data" / "seed" / "entries.json"
+        canonical = workspace_seed.read_bytes()
+        documented = [
+            GH / "src" / "core3" / "seed.json",
+            GH / "examples" / "seed" / "entries.json",
+            GH / "tests" / "fixtures" / "seed.json",
+        ]
+        for copy in documented:
+            rel = copy.relative_to(WORKSPACE_ROOT).as_posix()
+            self.assertTrue(copy.exists(), f"{rel} missing from the publish tree")
+            self.assertEqual(
+                copy.read_bytes(), canonical,
+                f"{rel} drifted from data/seed/entries.json",
+            )
+        # Any other seed copy in the publish tree is allowed, but must match.
+        found = {p.resolve() for p in GH.rglob("seed.json")}
+        found |= {p.resolve() for p in GH.rglob("seed/entries.json")}
+        for extra in sorted(found - {c.resolve() for c in documented}):
+            self.assertEqual(
+                extra.read_bytes(), canonical,
+                f"extra publish seed copy {extra} drifted from the workspace seed",
+            )
+
+    def test_workspace_package_seed_stays_publish_only(self):
+        """``core3/seed.json`` must not exist in the workspace flat layout.
+
+        ``_resolve_seed_path`` checks ``_BUNDLED_SEED_PATH``
+        (``core3/seed.json`` beside the module) *before*
+        ``PACKAGE_SEED_PATH`` (``data/seed/entries.json``), and
+        ``test_work014`` pins ``_resolve_seed_path(None) == PACKAGE_SEED_PATH``.
+        A well-meant copy of the seed into the workspace package directory
+        would flip that resolution and break the pin, so the absence is
+        asserted here where the packaging contract lives.
+        """
+        from core3.bootstrap import PACKAGE_SEED_PATH, _resolve_seed_path
+
+        self.assertFalse(
+            (WORKSPACE_ROOT / "core3" / "seed.json").exists(),
+            "workspace core3/seed.json must stay publish-only "
+            "(it shadows PACKAGE_SEED_PATH and breaks the resolution pin)",
+        )
+        self.assertEqual(_resolve_seed_path(None), PACKAGE_SEED_PATH.resolve())
+
+
+@requires_publish_tree
 class PyprojectContractTests(unittest.TestCase):
     def test_src_layout_and_entry_point(self):
         text = (GH / "pyproject.toml").read_text(encoding="utf-8")
@@ -80,6 +133,7 @@ class PyprojectContractTests(unittest.TestCase):
         self.assertNotIn("exclude", text.split("packages = ")[-1].split("]")[0])
 
 
+@requires_publish_tree
 class InstalledLayoutSmokeTests(unittest.TestCase):
     def test_isolated_package_bootstraps_and_verifies(self):
         site = tmp_root("installed-site")

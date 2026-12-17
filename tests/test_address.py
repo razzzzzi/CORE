@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.address import Address, address_sort_key, domain_name, normalize_tags, parse_address
 from core3.canonical import canonical_bytes, canonical_json, hash_obj, sha256_hex
 from core3.errors import ValidationError
-from helpers import cleanup, tmp_root
+from tests.helpers import cleanup, tmp_root
 
 
 class AddressTests(unittest.TestCase):

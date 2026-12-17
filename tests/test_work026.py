@@ -15,12 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.errors import ValidationError
 from core3.models import Acceptance, Entry, WorkflowStep
@@ -349,7 +344,10 @@ class RenderSimilarityTests(unittest.TestCase):
 
     def test_wrapper_render_deterministic(self):
         items = induce_branching([_ops("A", "B", "C"), _ops("A", "D", "C")])
-        self.assertEqual(describe_workflow(items), describe_workflow(items))
+        # Two independent renderings, not one object compared with itself.
+        first = describe_workflow(items)
+        second = describe_workflow(list(items))
+        self.assertEqual(first, second)
         induced = induce_with_confidence([_ops("a", "b"), _ops("a", "b"), _ops("a")])
         self.assertEqual(
             describe_workflow(induced),

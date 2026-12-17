@@ -11,11 +11,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.migrate import append_migration_log, migration_log_path
 from tests.helpers import tmp_root

@@ -17,12 +17,7 @@ seeded k-means):
 
 from __future__ import annotations
 
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.clusters import (
     ClusterModel,
@@ -31,7 +26,7 @@ from core3.clusters import (
     stability,
 )
 from core3.errors import ValidationError
-from helpers import make_entry, signed
+from tests.helpers import make_entry, signed
 
 
 def _entries():
@@ -119,7 +114,9 @@ class StabilityTests(unittest.TestCase):
 
     def test_deterministic_same_seed(self):
         entries = _entries()
-        self.assertEqual(stability(entries, k=2, seed=3), stability(entries, k=2, seed=3))
+        first = stability(entries, k=2, seed=3)
+        second = stability(entries, k=2, seed=3)
+        self.assertEqual(first, second)
 
     def test_model_field_default_and_attach(self):
         entries = _entries()

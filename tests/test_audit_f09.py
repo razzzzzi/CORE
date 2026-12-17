@@ -11,11 +11,7 @@ post-F-05 float exactness for the metrics covered by the same finding.
 from __future__ import annotations
 
 import copy
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.metrics import _mean_ci, d_ci, jit_retrievals_per_block
 from core3.predictor import NeedPredictor

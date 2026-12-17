@@ -15,11 +15,7 @@ from __future__ import annotations
 
 import json
 import pathlib
-import sys
-import tempfile
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.errors import ValidationError
 from core3.preconstruct import (
@@ -96,11 +92,10 @@ class BuildPreconstructFloorTests(unittest.TestCase):
 def _scratch_dir(prefix):
     """Fresh dir under the workspace .scratch.
 
-    Deliberately NOT tempfile.mkdtemp: in this sandbox, dirs created by
-    mkdtemp get ACLs under which tempfile.mkstemp inside
-    core3.store.atomic_write_bytes hangs (verified by faulthandler
-    probe), and the system temp dir denies fresh writes outright.
-    Plain mkdir dirs work (same lesson test_work028 learned)."""
+    Deliberately NOT tempfile.mkdtemp: mkdtemp-created dirs can carry
+    permissions under which tempfile.mkstemp inside
+    core3.store.atomic_write_bytes fails, and the system temp dir can
+    deny fresh writes outright.  Plain mkdir dirs work."""
     import uuid
 
     base = pathlib.Path(__file__).resolve().parent.parent / ".scratch" / prefix

@@ -1,27 +1,30 @@
 """WORK003 end-to-end tests: ``train`` persists predictor state, ``predict`` reads it.
 
 Subprocess tests run ``python -m core3 ...`` against plain ``.scratch/``
-roots (no tempfile, per workspace sandbox rules).  A cold root honestly
+roots (plain scratch dirs).  A cold root honestly
 predicts ``search``; after two distinct ``train`` observations for the same
 sector the same root flips to ``predict``; a tampered ``predictor.json``
 (d_sum bound) exits 1 with ``error: ...`` and no traceback on both paths.
+
+The process-level exit probes now live in ``tests.test_work003_cli``;
+this module was split under the AGENTS.md 5-second rule without dropping
+any assertion.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
 import subprocess
 import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
 from core3 import cli
 from core3.canonical import canonical_bytes, canonical_json
 from core3.predictor import NeedPredictor
-from helpers import cleanup, tmp_root
+from tests.helpers import cleanup, tmp_root
 
 PY = sys.executable or "python"
 WORKSPACE_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -35,6 +38,26 @@ def run_cli(*args, cwd=None):
         text=True,
         encoding="utf-8",
         timeout=120,
+    )
+
+
+def run_cli_fast(*args, cwd=None):
+    """In-process twin of :func:`run_cli` for the 5-second gate.
+
+    The subprocess probes below keep the process-level exit-code/no-traceback
+    evidence.  Payload/accumulation tests drive the identical ``cli.main``
+    handlers directly; each extra interpreter restart costs ~0.3s and had
+    pushed this module past the hard 5s cap.
+    """
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            rc = cli.main(list(args))
+        except SystemExit as exc:
+            rc = int(exc.code or 0)
+    return subprocess.CompletedProcess(
+        args=[PY, "-m", "core3", *args], returncode=rc,
+        stdout=out.getvalue(), stderr=err.getvalue(),
     )
 
 
@@ -99,9 +122,9 @@ class TrainCliTests(unittest.TestCase):
         self.assertIn("1.1.1", payload["predicted"])
 
     def test_two_trains_flip_predict_search_to_predict(self):
-        first = self._train("1.2.1", "1.1.1", "--json")
+        first = run_cli_fast("train", "1.2.1", "1.1.1", "--root", str(self.root), "--json")
         self.assertEqual(first.returncode, 0, first.stderr)
-        second = self._train("1.2.1", "1.1.1", "--json")
+        second = run_cli_fast("train", "1.2.1", "1.1.1", "--root", str(self.root), "--json")
         self.assertEqual(second.returncode, 0, second.stderr)
         summary = json.loads(second.stdout)
         self.assertEqual(summary["blocks"], 2)
@@ -109,7 +132,7 @@ class TrainCliTests(unittest.TestCase):
         self.assertEqual(summary["mean_d"], 0.5)
         self.assertEqual(summary["hit_rate"], 0.5)
 
-        pred = self._predict("1.2.1", "--json")
+        pred = run_cli_fast("predict", "1.2.1", "--root", str(self.root), "--json")
         self.assertEqual(pred.returncode, 0, pred.stderr)
         payload = json.loads(pred.stdout)
         self.assertEqual(payload["mode"], "predict")
@@ -118,9 +141,9 @@ class TrainCliTests(unittest.TestCase):
         self.assertEqual(payload["confidence"], 1.0)
 
     def test_train_twice_distinct_blocks_accumulates(self):
-        one = self._train("1.2.1", "1.1.1", "--json")
+        one = run_cli_fast("train", "1.2.1", "1.1.1", "--root", str(self.root), "--json")
         self.assertEqual(one.returncode, 0, one.stderr)
-        two = self._train("1.2.2", "1.1.1", "--json")
+        two = run_cli_fast("train", "1.2.2", "1.1.1", "--root", str(self.root), "--json")
         self.assertEqual(two.returncode, 0, two.stderr)
         self.assertEqual(json.loads(two.stdout)["blocks"], 2)
 
@@ -128,7 +151,7 @@ class TrainCliTests(unittest.TestCase):
         self.assertEqual(state["blocks"], 2)
         self.assertEqual(state["by_address"], {"1.2.1": {"1.1.1": 1}, "1.2.2": {"1.1.1": 1}})
 
-        pred = self._predict("1.2.1", "--json")
+        pred = run_cli_fast("predict", "1.2.1", "--root", str(self.root), "--json")
         self.assertEqual(pred.returncode, 0, pred.stderr)
         payload = json.loads(pred.stdout)
         self.assertEqual(payload["mode"], "predict")
@@ -154,54 +177,31 @@ class TrainCliTests(unittest.TestCase):
         self.assertEqual(state["schema"], "core3.predictor/1")
 
     def test_train_human_output_and_tags(self):
-        proc = self._train("1.2.1", "1.1.1", "--tags", "1.3.2")
+        proc = run_cli_fast(
+            "train", "1.2.1", "1.1.1", "--tags", "1.3.2", "--root", str(self.root)
+        )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("blocks: 1", proc.stdout)
         self.assertIn("address: 1.2.1", proc.stdout)
         self.assertTrue(self.state_path.exists())
 
-        second = self._train("1.2.1", "1.1.1", "--tags", "1.3.2", "--json")
+        second = run_cli_fast(
+            "train", "1.2.1", "1.1.1", "--tags", "1.3.2",
+            "--root", str(self.root), "--json",
+        )
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(json.loads(second.stdout)["blocks"], 2)
 
-        pred = self._predict("1.2.1", "--tags", "1.3.2", "--json")
+        pred = run_cli_fast(
+            "predict", "1.2.1", "--tags", "1.3.2", "--root", str(self.root), "--json"
+        )
         self.assertEqual(pred.returncode, 0, pred.stderr)
         payload = json.loads(pred.stdout)
         self.assertEqual(payload["mode"], "predict")
         self.assertIn("1.1.1", payload["predicted"])
 
-    def test_tampered_predictor_train_and_predict_exit1_no_traceback(self):
-        self.state_path.write_bytes(canonical_bytes(_tampered_state()))
-        for proc in (
-            self._train("1.2.1", "1.1.1", "--json"),
-            self._predict("1.2.1", "--json"),
-        ):
-            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            self.assertIn("error:", proc.stderr)
-            self.assertIn("d_sum", proc.stderr)
-            self.assertNotIn("Traceback", proc.stdout + proc.stderr)
-        # The tampered file is left untouched (no partial overwrite).
-        state = json.loads(self.state_path.read_text(encoding="utf-8"))
-        self.assertEqual(state["d_sum"], 1e9)
-
-    def test_train_usage_errors_exit2_and_help_documents_flags(self):
-        missing_needs = self._train("1.2.1")
-        self.assertEqual(missing_needs.returncode, 2)
-        self.assertFalse(self.state_path.exists())
-
-        help_proc = run_cli("train", "--help")
-        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
-        self.assertIn("NEED", help_proc.stdout)
-        self.assertIn("--tags", help_proc.stdout)
-        self.assertIn("--root", help_proc.stdout)
-        self.assertIn("--json", help_proc.stdout)
-
-    def test_train_invalid_address_exit1_no_traceback(self):
-        proc = self._train("not-an-address", "1.1.1", "--json")
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn("error:", proc.stderr)
-        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
-        self.assertFalse(self.state_path.exists())
+    # The three process-level exit-code probes moved verbatim to
+    # tests.test_work003_cli (TrainCliExitTests) for the 5-second gate.
 
 
 class TrainMainUnitTests(unittest.TestCase):

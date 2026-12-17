@@ -11,14 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import pathlib
 import subprocess
 import sys
 import unicodedata
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.bootstrap import load_seed
 from core3.canonical import canonical_bytes, canonical_json, hash_obj, strict_loads
@@ -26,7 +22,16 @@ from core3.errors import IntegrityError, ValidationError
 from core3.models import Entry
 from core3.predictor import NeedPredictor
 from core3.store import RegistryStore
-from helpers import WORKSPACE_ROOT, cleanup, fixed_clock, make_entry, seed_path, signed, tmp_root
+from tests.helpers import (
+    WORKSPACE_ROOT,
+    cleanup,
+    fixed_clock,
+    make_entry,
+    requires_canonical_seed,
+    seed_path,
+    signed,
+    tmp_root,
+)
 
 PY = sys.executable or "python"
 
@@ -61,7 +66,7 @@ class StrictLoadsHelperTests(unittest.TestCase):
             strict_loads('{"outer": {"x": 1, "x": 2}}')
 
     def test_nfc_colliding_keys_rejected(self):
-        text = '{"%s": 1, "%s": 2}' % (NFC_CAFE, NFD_CAFE)
+        text = f'{{"{NFC_CAFE}": 1, "{NFD_CAFE}": 2}}'
         with self.assertRaises(ValidationError) as ctx:
             strict_loads(text)
         self.assertIn("duplicate key", str(ctx.exception))
@@ -129,7 +134,7 @@ class EntryLoadTests(unittest.TestCase):
                 json.dumps(data["address"]),
                 json.dumps("9.9.9"),
                 ", ".join(
-                    "%s: %s" % (json.dumps(key), json.dumps(value))
+                    f"{json.dumps(key)}: {json.dumps(value)}"
                     for key, value in data.items()
                     if key != "address"
                 ),
@@ -261,6 +266,7 @@ class CliWorkflowTests(unittest.TestCase):
             cleanup(root)
 
 
+@requires_canonical_seed
 class LiveFileParseTests(unittest.TestCase):
     """Read-only parse of live workspace files: strict loader must accept them."""
 

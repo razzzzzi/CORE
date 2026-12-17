@@ -13,16 +13,20 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import pathlib
 import shutil
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.bootstrap import bootstrap
 from core3.cli import main
-from tests.helpers import FIXED_KEY, tmp_root
+from core3.models import KnowledgeRef
+from core3.registry import Registry
+from tests.helpers import (
+    FIXED_KEY,
+    cleanup,
+    make_entry,
+    signed,
+    tmp_root,
+)
 
 
 def _run(*argv):
@@ -48,30 +52,54 @@ class BackupRestoreTests(unittest.TestCase):
         return src, archive
 
     def test_fresh_import_succeeds_with_unverifiable_pins_counted(self):
-        # Mirror the live probe: export the WORKSPACE registry (its
-        # entries carry filled pins for core3/*.py files that do not
-        # exist inside a fresh restore root).
-        from tests.helpers import WORKSPACE_ROOT
+        """Pins to files absent from the restore root must count, not fail.
 
-        src = tmp_root("bk-live-src")
-        shutil.copytree(WORKSPACE_ROOT / "registry", src / "registry")
-        shutil.copyfile(WORKSPACE_ROOT / "core3.key", src / "core3.key")
-        archive = src / "backup.zip"
-        code, _out, err = _run(
-            "export", "--root", str(src), "--out", str(archive), "--json"
-        )
-        self.assertEqual(code, 0, err)
-        dst = tmp_root("bk-dst")
-        code, out, err = _run(
-            "import", str(archive), "--root", str(dst),
-            "--key-file", str(src / "core3.key"), "--json",
-        )
-        self.assertEqual(code, 0, err)
-        summary = json.loads(out)
-        self.assertGreater(summary["entries"], 17)
-        self.assertIn("unverifiable_pins", summary)
-        # Live entries pin core3/*.py files absent from the archive.
-        self.assertGreater(summary["unverifiable_pins"], 0)
+        This mirrors the original live probe (which found "... pin
+        unverifiable" x208 when restoring the workspace registry) but
+        synthesises the pins instead of copying 167 live entries.  The
+        property under test is the pin CLASSIFICATION, not the live data:
+        a seed-only root carries no filled pins at all, so it could never
+        exercise the branch.
+
+        Round 47: the previous version copied the whole live registry just
+        to obtain `entries > 17` plus a non-zero pin count.  That cost 4.2s
+        of this module's 4.5s and, once the registry grew, tipped the module
+        over the 5-second gate (TIMEOUT(>5s) under 3.14).  Synthetic pins cut
+        it to a fraction while asserting the same two things.
+        """
+        src = tmp_root("bk-pins-src")
+        dst = tmp_root("bk-pins-dst")
+        try:
+            bootstrap(src, key=FIXED_KEY)
+            registry = Registry.open(src, key=FIXED_KEY)
+            for index in range(3):
+                entry = make_entry(
+                    address=f"9.9.{index + 1}", title=f"pinned {index + 1}"
+                )
+                # A fill-time hash for a file that will not exist in the
+                # restore root -- exactly the live-probe condition.
+                entry.knowledge = [
+                    KnowledgeRef(ref=f"core3/absent_{index}.py", sha256="a" * 64)
+                ]
+                registry.put(signed(entry, key=FIXED_KEY))
+
+            archive = src / "backup.zip"
+            code, _out, err = _run(
+                "export", "--root", str(src), "--out", str(archive), "--json"
+            )
+            self.assertEqual(code, 0, err)
+            code, out, err = _run(
+                "import", str(archive), "--root", str(dst),
+                "--key-file", str(src / "core3.key"), "--json",
+            )
+            self.assertEqual(code, 0, err)
+            summary = json.loads(out)
+            self.assertGreater(summary["entries"], 17)
+            self.assertIn("unverifiable_pins", summary)
+            self.assertEqual(summary["unverifiable_pins"], 3)
+        finally:
+            cleanup(src)
+            cleanup(dst)
 
     def test_restored_root_verifies_chain_and_content(self):
         src, archive = self._seeded_export("bk-src2")
@@ -97,7 +125,6 @@ class BackupRestoreTests(unittest.TestCase):
     def test_tampered_archive_still_refused(self):
         src, archive = self._seeded_export("bk-src3")
         # Corrupt one byte inside the snapshot member payload.
-        import zipfile
 
         raw = archive.read_bytes()
         tampered = archive.with_name("tampered.zip")

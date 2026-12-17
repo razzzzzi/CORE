@@ -18,7 +18,6 @@ Coverage (WORK029.json R):
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import io
 import json
@@ -26,11 +25,11 @@ import pathlib
 import re
 import unittest
 
-from core3 import models
+from core3 import models, schemexport
 from core3.address import (
     ADDRESS_PATTERN,
-    DOMAINS,
     DOMAIN_ALIASES,
+    DOMAINS,
     Address,
     check_parent_consistency,
     domain_aliases,
@@ -55,7 +54,6 @@ from core3.canonical import (
     sha256_hex_stream,
 )
 from core3.errors import ValidationError
-from core3.models import Entry
 from core3.pathpolicy import check_syntactic_ref, resolve_within_root
 from core3.schemexport import (
     entry_json_schema,
@@ -172,9 +170,9 @@ class SchemaExportTests(unittest.TestCase):
             set(schema["required"]), {"address", "title", "need_profile"}
         )
         # Canonical json dump stable across calls (fresh dicts each time).
-        self.assertEqual(
-            canonical_json(entry_json_schema()), canonical_json(entry_json_schema())
-        )
+        first = canonical_json(entry_json_schema())
+        second = canonical_json(entry_json_schema())
+        self.assertEqual(first, second)
         self.assertEqual(entry_schema(), entry_json_schema())
         bundle = export_schemas()
         self.assertEqual(
@@ -270,6 +268,27 @@ class SchemaExportTests(unittest.TestCase):
         finally:
             cleanup(root)
 
+    def test_write_schemas_writes_bytes_with_lf_only(self):
+        # read_text() applies universal-newline translation, so the assertion
+        # above cannot see a CRLF file: assert on raw bytes instead.  Text
+        # mode (pathlib.write_text) defaults to newline=None and would emit
+        # "\r\n" on Windows, breaking the documented byte-stability.
+        root = tmp_root("work029-schema-bytes")
+        try:
+            target = root / "schemas.json"
+            write_schemas(target)
+            raw = target.read_bytes()
+            expected = (canonical_json(export_schemas()) + "\n").encode("utf-8")
+            self.assertEqual(raw, expected)
+            self.assertNotIn(b"\r", raw)
+            self.assertTrue(raw.endswith(b"}\n"))
+            self.assertFalse(raw.endswith(b"\n\n"))
+            # Rewriting is idempotent at the byte level.
+            write_schemas(target)
+            self.assertEqual(target.read_bytes(), raw)
+        finally:
+            cleanup(root)
+
     def test_schema_required_matches_from_dict(self):
         # from_dict requires exactly address/title/need_profile.
         schema = entry_json_schema()
@@ -279,6 +298,30 @@ class SchemaExportTests(unittest.TestCase):
         self.assertFalse(schema["additionalProperties"])
         for component in schema["$defs"].values():
             self.assertFalse(component["additionalProperties"])
+
+    def test_doc_lists_every_public_schema_function(self):
+        # docs/JSON_SCHEMA.md is the third-party entry point for this module;
+        # its API table must name every public function `__all__` exposes.
+        # Round 38 found `pointer_index_json_schema` shipped and exported but
+        # absent from the table -- a reader would never discover it.
+        doc = WORKSPACE_ROOT / "docs" / "JSON_SCHEMA.md"
+        self.assertTrue(doc.is_file(), f"{doc} missing")
+        text = doc.read_text(encoding="utf-8")
+        public = {
+            name
+            for name in schemexport.__all__
+            if callable(getattr(schemexport, name, None))
+        }
+        missing = sorted(name for name in public if f"`{name}(" not in text)
+        self.assertEqual(missing, [], f"undocumented schema API: {missing}")
+        # ...and the reverse direction, scoped to the API table: no row names a
+        # function this module no longer has.  The rest of the doc documents
+        # sibling modules (address.py, canonical.py, pathpolicy.py), so a
+        # whole-file scan would report their functions as dead.
+        table = text.split("## API", 1)[1].split("\n## ", 1)[0]
+        documented = set(re.findall(r"`([a-z_]+)\(\)`", table))
+        self.assertTrue(documented, "API table parsed empty")
+        self.assertEqual(documented - public, set(), "doc names a dead function")
 
 
 class CanonicalStreamingTests(unittest.TestCase):

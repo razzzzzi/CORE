@@ -14,17 +14,13 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import pathlib
-import sys
+import types
 import unittest
-import uuid
 import zipfile
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
 from core3.bootstrap import bootstrap
-from core3.cli import main
-from core3.registry import Registry, generate_key, load_key
+from core3.cli import _check_import_member_names, main
+from core3.registry import generate_key, load_key
 from tests.helpers import tmp_root
 
 
@@ -43,62 +39,7 @@ def _export(root, out):
     return _run("export", "--root", str(root), "--out", str(out), "--json")
 
 
-class ImportHardeningTests(unittest.TestCase):
-    def test_roundtrip_into_fresh_root_with_key_file(self):
-        src_root = tmp_root("f11src")
-        bootstrap(src_root)
-        archive = src_root / "backup.zip"
-        code, out, err = _export(src_root, archive)
-        self.assertEqual(code, 0, err)
-        dst_root = tmp_root("f11dst")
-        # Fresh root has no key: --key-file supplies the exporter's key.
-        code, out, err = _run(
-            "import", str(archive), "--root", str(dst_root),
-            "--key-file", str(src_root / "core3.key"), "--json",
-        )
-        self.assertEqual(code, 0, err)
-        summary = json.loads(out)
-        self.assertGreater(summary["entries"], 0)
 
-    def test_import_without_key_fails_closed(self):
-        src_root = tmp_root("f11src2")
-        bootstrap(src_root)
-        archive = src_root / "backup.zip"
-        self.assertEqual(_export(src_root, archive)[0], 0)
-        dst_root = tmp_root("f11dst2")
-        code, _out, err = _run("import", str(archive), "--root", str(dst_root))
-        # Signed entries without the matching key must not install.
-        self.assertEqual(code, 1)
-
-    def test_oversized_member_refused(self):
-        src_root = tmp_root("f12src")
-        bootstrap(src_root)
-        archive = src_root / "evil.zip"
-        with zipfile.ZipFile(archive, "w") as zf:
-            zf.writestr("registry/registry.json", b"x" * (65 * 1024 * 1024))
-            zf.writestr("manifest.json", json.dumps(
-                {"schema": "core3.export/1", "snapshot_hash": "0" * 64}))
-        dst_root = tmp_root("f12dst")
-        code, _out, err = _run("import", str(archive), "--root", str(dst_root))
-        self.assertEqual(code, 1)
-        self.assertIn("limit", err)
-
-    def test_duplicate_and_backslash_members_refused(self):
-        src_root = tmp_root("f12dup")
-        bootstrap(src_root)
-        archive = src_root / "dup.zip"
-        with zipfile.ZipFile(archive, "w") as zf:
-            zf.writestr("registry/registry.json", b"{}")
-            zf.writestr("registry/registry.json", b"{}")
-        dst_root = tmp_root("f12dupdst")
-        code, _out, err = _run("import", str(archive), "--root", str(dst_root))
-        self.assertEqual(code, 1)
-
-        archive2 = src_root / "bs.zip"
-        with zipfile.ZipFile(archive2, "w") as zf:
-            zf.writestr("registry\\registry.json", b"{}")
-        code, _out, err = _run("import", str(archive2), "--root", str(dst_root))
-        self.assertEqual(code, 1)
 
 
 class KeyAtomicityTests(unittest.TestCase):

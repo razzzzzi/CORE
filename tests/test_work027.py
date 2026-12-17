@@ -13,30 +13,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.canonical import canonical_bytes, canonical_json, sha256_hex, strict_loads
 from core3.errors import ValidationError
 from core3.models import KnowledgeRef
-from core3.preconstruct import (
-    BUDGET_DEFAULTS,
-    BUDGET_TIERS,
-    NEED_GRAPH_SCHEMA_VERSION,
-    AgentSpec,
-    budget_allocation,
-    build_preconstruct,
-    complexity_budget,
-    dependency_order,
-    handoff_packet,
-    render_agents_md,
-    write_preconstruct,
-)
-from helpers import cleanup, make_entry, tmp_root
+from core3.preconstruct import BUDGET_DEFAULTS, BUDGET_TIERS, NEED_GRAPH_SCHEMA_VERSION, AgentSpec, budget_allocation, build_preconstruct, complexity_budget, dependency_order, handoff_packet, write_preconstruct
+from tests.helpers import cleanup, make_entry, tmp_root
 
 # Legacy (pre-WORK027) pins, computed from the pre-change code path: the
 # no-agents / no-handoff / no-auto-tier single-agent render and content hash

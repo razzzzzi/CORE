@@ -11,7 +11,7 @@ clock; and the shared workspace-path helper agreeing between
 KnowledgeRef and workpackage paths.
 
 Scratch roots live under ``.scratch/`` via ``helpers.tmp_root``
-(tempfile is broken in this sandbox).  Stdlib only.
+(plain scratch dirs).  Stdlib only.
 """
 
 from __future__ import annotations
@@ -19,11 +19,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.address import normalize_tags, parse_address
 from core3.canonical import sha256_hex
@@ -33,12 +29,13 @@ from core3.pathpolicy import check_syntactic_ref, resolve_within_root
 from core3.registry import Registry
 from core3.retrieval import NeedQuery, TfidfIndex
 from core3.workpackage import _check_path
-from helpers import (
+from tests.helpers import (
     FIXED_KEY,
     WORKSPACE_ROOT,
     cleanup,
     fixed_clock,
     make_entry,
+    requires_live_registry,
     signed,
     tmp_root,
 )
@@ -155,6 +152,7 @@ class TagSortAndLiveImpactTests(unittest.TestCase):
             ["1.2.1", "1.2.9", "1.2.10"],
         )
 
+    @requires_live_registry
     def test_live_tag_impact_zero(self):
         """HASH-STABILITY GUARD: numeric sort must not reorder live tags."""
         snapshot = WORKSPACE_ROOT / "registry" / "registry.json"
@@ -168,6 +166,7 @@ class TagSortAndLiveImpactTests(unittest.TestCase):
         ]
         self.assertEqual(changed, [], f"live tag order would change for: {changed}")
 
+    @requires_live_registry
     def test_live_timestamps_all_canonical(self):
         """F-09 guard: every live bookkeeping timestamp passes.
 
@@ -210,16 +209,22 @@ class TimestampValidationTests(unittest.TestCase):
                     VerifiedBy(at=bad)
 
     def test_good_and_empty_timestamps_accepted(self):
+        # Construction alone would pass even if validation silently *rewrote*
+        # a good timestamp; assert the stored value is unchanged (the
+        # complement of test_bad_timestamps_rejected_every_field).
         for good in GOOD_TIMESTAMPS:
-            Confidence(updated_at=good)
-            VerifiedBy(at=good)
-            Entry(
-                address="1.1.1",
-                title="t",
-                need_profile=["p"],
-                created_at=good,
-                updated_at=good,
-            )
+            with self.subTest(value=good):
+                self.assertEqual(Confidence(updated_at=good).updated_at, good)
+                self.assertEqual(VerifiedBy(at=good).at, good)
+                entry = Entry(
+                    address="1.1.1",
+                    title="t",
+                    need_profile=["p"],
+                    created_at=good,
+                    updated_at=good,
+                )
+                self.assertEqual(entry.created_at, good)
+                self.assertEqual(entry.updated_at, good)
 
     def test_non_string_timestamps_rejected(self):
         with self.assertRaises(ValidationError):

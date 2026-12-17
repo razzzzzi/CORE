@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.errors import IntegrityError
 from core3.store import GENESIS_PREV, RegistryStore
-from helpers import cleanup, fixed_clock, make_entry, signed, tmp_root
+from tests.helpers import cleanup, fixed_clock, make_entry, signed, tmp_root
 
 
 class StoreTests(unittest.TestCase):

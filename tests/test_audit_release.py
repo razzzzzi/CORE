@@ -14,15 +14,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import pathlib
 import shutil
-import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
 from core3.cli import main
-from tests.helpers import WORKSPACE_ROOT, tmp_root
+from tests.helpers import WORKSPACE_ROOT, requires_publish_tree, tmp_root
 
 GH = WORKSPACE_ROOT / "GITHUB2"
 
@@ -39,13 +35,14 @@ def _run(*argv):
 
 
 class ReleaseGateTests(unittest.TestCase):
+    @requires_publish_tree
     def test_real_publish_tree_passes(self):
         code, out, err = _run("release", "--path", str(GH), "--json")
         self.assertEqual(code, 0, err)
         report = json.loads(out)
         self.assertTrue(report["ok"])
         self.assertEqual(report["errors"], [])
-        self.assertEqual(report["version"], "1.3.0")
+        self.assertEqual(report["version"], "1.4.0")
         self.assertTrue(report["checks"]["version_agrees"])
         self.assertTrue(report["checks"]["seed_valid"])
         self.assertTrue(report["checks"]["changelog_current"])
@@ -71,6 +68,7 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertTrue(any("missing required file" in e for e in report["errors"]))
         self.assertTrue(any("version" in e for e in report["errors"]))
 
+    @requires_publish_tree
     def test_pollution_warns_not_fails(self):
         tree = tmp_root("relpolluted")
         # Copy the real tree's required files by symlink-free copy of
@@ -78,7 +76,8 @@ class ReleaseGateTests(unittest.TestCase):
         for rel in ("pyproject.toml", "README.md", "CHANGELOG.md", "LICENSE",
                     "AGENTS.md", ".gitignore", ".github/workflows/ci.yml",
                     ".github/workflows/publish.yml", "src/core3/__init__.py",
-                    "src/core3/cli.py", "src/core3/seed.json",
+                    "src/core3/_version.py", "src/core3/cli.py",
+                    "src/core3/seed.json",
                     "tests/helpers.py", "docs/CORE3_CONTRACT.md"):
             src, dst = GH / rel, tree / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -90,6 +89,7 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertTrue(any(".scratch" in w for w in report["warnings"]))
 
+    @requires_publish_tree
     def test_human_output(self):
         code, out, _ = _run("release", "--path", str(GH))
         self.assertEqual(code, 0)

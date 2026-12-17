@@ -8,21 +8,16 @@ canonical ``core3.journal/1`` JSONL line per retrieval under the store lock;
 journal replay is by construction the explicit ``record_outcome`` sequence --
 with a dry-run report that writes nothing.
 
-Scratch roots are plain ``.scratch/`` dirs via ``helpers`` (tempfile is
-broken in this sandbox); no live registry state is written.
+Scratch roots are plain ``.scratch/`` dirs via ``helpers`` (plain
+scratch dirs); no live registry state is written.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import pathlib
-import sys
 import threading
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.address import Address
 from core3.canonical import canonical_bytes, strict_loads
@@ -30,7 +25,7 @@ from core3.errors import ValidationError
 from core3.predictor import NeedPredictor
 from core3.registry import JOURNAL_SCHEMA, JOURNAL_TRAIN_SCHEMA, Registry
 from core3.retrieval import Scored
-from helpers import FIXED_KEY, cleanup, fixed_clock, make_entry, tmp_root
+from tests.helpers import FIXED_KEY, cleanup, fixed_clock, make_entry, tmp_root
 
 JOURNAL_NAME = "journal.jsonl"
 

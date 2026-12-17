@@ -13,16 +13,12 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.cli import main
 from core3.clusters import recluster, similar_addresses
 from core3.registry import Registry
-from tests.helpers import FIXED_KEY, fixed_clock, make_entry, signed, tmp_root
+from tests.helpers import FIXED_KEY, fixed_clock, make_entry, requires_live_key, signed, tmp_root
 
 
 def _run(*argv):
@@ -72,6 +68,7 @@ class StaleSweepTests(unittest.TestCase):
         self.assertEqual(rep["counts"]["total"], 3)
 
 
+@requires_live_key
 class ClusterSimilarityTests(unittest.TestCase):
     def test_semantic_neighbors_not_numeric_adjacency(self):
         from tests.helpers import WORKSPACE_ROOT

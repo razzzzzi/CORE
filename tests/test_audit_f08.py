@@ -16,18 +16,17 @@ import contextlib
 import io
 import json
 import pathlib
-import sys
 import unittest
 import uuid
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.bootstrap import generate_index, write_index
 from core3.cli import main
 from core3.registry import Registry
 from tests.helpers import tmp_root
 
-SLIM_KEYS = {"address", "title", "version", "content_hash", "status", "domain"}
+# WORK044/U-07 (audit F-07): slim rows also carry gate+tags so the
+# compact Markdown table renders them without a dereference.
+SLIM_KEYS = {"address", "title", "version", "content_hash", "status", "gate", "tags", "domain"}
 
 
 def _seeded_registry():

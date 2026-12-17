@@ -10,11 +10,7 @@ a different clock re-anchors resolution (documented behavior).
 
 from __future__ import annotations
 
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.registry import Registry
 from tests.helpers import FIXED_KEY, fixed_clock, make_entry, signed, tmp_root

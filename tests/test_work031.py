@@ -16,11 +16,7 @@ from __future__ import annotations
 
 import copy
 import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.bootstrap import load_seed
 from core3.canonical import canonical_bytes, hash_obj, sha256_hex, strict_loads
@@ -45,12 +41,13 @@ from core3.models import Entry
 from core3.predictor import NeedPredictor
 from core3.registry import Registry
 from core3.store import RegistryStore
-from helpers import (
+from tests.helpers import (
     FIXED_KEY,
     WORKSPACE_ROOT,
     cleanup,
     fixed_clock,
     make_entry,
+    requires_canonical_seed,
     signed,
     tmp_root,
 )
@@ -178,6 +175,7 @@ class V3RoundTripTests(unittest.TestCase):
         finally:
             cleanup(root)
 
+    @requires_canonical_seed
     def test_seed_and_index_v3_roundtrip(self):
         root = tmp_root("work031-seed-index")
         try:

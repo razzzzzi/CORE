@@ -19,12 +19,7 @@ U-12/U-13):
 from __future__ import annotations
 
 import hashlib
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.clusters import (
     ClusterModel,
@@ -47,7 +42,7 @@ from core3.workflow import (
     parameterize_repeats,
     workflow_similarity,
 )
-from helpers import make_entry, signed
+from tests.helpers import make_entry, signed
 
 
 def _cluster_entries():

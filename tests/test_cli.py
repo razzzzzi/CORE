@@ -1,30 +1,50 @@
-"""CLI end-to-end tests (subprocess `python -m core3 ...`)."""
+"""CLI end-to-end tests, part 1 (in-process `cli.main`, WORK055 speed fix).
+
+Originally subprocess-driven; the pure-Python ed25519 default pushed
+the module over the 5-second cap.  In-process capture drives the
+identical ``main()`` code paths and exit codes (argparse ``SystemExit``
+is converted), so every assertion is preserved.
+
+The original eight-test module was split by test method under the
+AGENTS.md 5-second rule; the remaining four cases live in
+``tests.test_cli_ops``.  No assertion was dropped.
+"""
 
 from __future__ import annotations
 
 import json
-import pathlib
-import subprocess
-import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+from core3.cli import main as cli_main
+from tests.helpers import cleanup, tmp_root
 
-from helpers import cleanup, make_entry, seed_path, tmp_root
 
-PY = sys.executable or "python"
+class _Proc:
+    def __init__(self, returncode, stdout, stderr):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 def run_cli(*args, cwd=None):
-    return subprocess.run(
-        [PY, "-m", "core3", *args],
-        cwd=str(cwd or pathlib.Path(__file__).resolve().parent.parent),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=120,
-    )
+    """In-process twin of the old subprocess runner (see module docstring)."""
+    import contextlib
+    import io
+    import os
+
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    previous = os.getcwd()
+    try:
+        if cwd is not None:
+            os.chdir(str(cwd))
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                rc = cli_main(list(args))
+            except SystemExit as exc:
+                rc = int(exc.code or 0)
+    finally:
+        os.chdir(previous)
+    return _Proc(rc, out_buf.getvalue(), err_buf.getvalue())
 
 
 class CliTests(unittest.TestCase):
@@ -52,8 +72,18 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         hits = json.loads(proc.stdout)
         self.assertEqual(hits[0]["address"], "1.1.1")
-        self.assertIn("entry", hits[0])
-        self.assertEqual(hits[0]["entry"]["address"], "1.1.1")
+        # WORK036/U-02a: brief projection is the default agent surface;
+        # --full restores the full entry.
+        self.assertNotIn("entry", hits[0])
+        self.assertIn("workflow_ops", hits[0])
+        full = run_cli(
+            "get", "canonical JSON sorted keys sha256 pinning",
+            "--root", str(self.root), "--json", "--k", "1", "--full",
+        )
+        self.assertEqual(full.returncode, 0, full.stderr)
+        full_hits = json.loads(full.stdout)
+        self.assertIn("entry", full_hits[0])
+        self.assertEqual(full_hits[0]["entry"]["address"], "1.1.1")
         self.assertGreater(float(hits[0]["components"]["text"]), 0.0)
 
     def test_get_numeric_adjacency(self):
@@ -66,81 +96,6 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("1.13.7483", addresses)
         self.assertTrue({"1.2.2", "1.3.3"} & set(addresses))
 
-    def test_show_stats_predict_measure(self):
-        show = run_cli("show", "1.2.1", "--root", str(self.root), "--json")
-        self.assertEqual(show.returncode, 0, show.stderr)
-        self.assertEqual(json.loads(show.stdout)["address"], "1.2.1")
-
-        stats = run_cli("stats", "--root", str(self.root), "--json")
-        self.assertEqual(stats.returncode, 0, stats.stderr)
-        raw = json.loads(seed_path().read_text(encoding="utf-8"))
-        self.assertEqual(json.loads(stats.stdout)["entries"], len(raw["entries"]))
-
-        pred = run_cli("predict", "1.2.1", "--root", str(self.root), "--json")
-        self.assertEqual(pred.returncode, 0, pred.stderr)
-        payload = json.loads(pred.stdout)
-        self.assertIn(payload["mode"], ("predict", "search"))
-        self.assertIn("probabilities", payload)
-
-        meas = run_cli(
-            "measure", "--predicted", "1.1.1,1.2.1",
-            "--consumed", "1.1.1,1.2.1", "--json",
-        )
-        self.assertEqual(meas.returncode, 0, meas.stderr)
-        self.assertEqual(json.loads(meas.stdout)["d"], 1.0)
-
-    def test_init_index_workflow_preconstruct(self):
-        root2 = tmp_root("cli-init")
-        try:
-            init = run_cli("init", "--root", str(root2), "--json")
-            self.assertEqual(init.returncode, 0, init.stderr)
-            self.assertEqual(json.loads(init.stdout)["entries"], 0)
-        finally:
-            cleanup(root2)
-
-        idx = run_cli("index", "--root", str(self.root), "--json")
-        self.assertEqual(idx.returncode, 0, idx.stderr)
-
-        traj = self.root / "traj.json"
-        traj.write_text(json.dumps([
-            {"op": "read", "tool": "show", "description": "open"},
-            {"op": "read", "tool": "show", "description": "", "ok": True},
-            {"op": "bad", "tool": "", "description": "x", "ok": False},
-        ]), encoding="utf-8")
-        wf = run_cli("workflow", str(traj), "--json")
-        self.assertEqual(wf.returncode, 0, wf.stderr)
-        self.assertEqual(json.loads(wf.stdout)[0]["op"], "read")
-
-        pc = run_cli(
-            "preconstruct", "--result", "ship it", "--address", "1.2.2",
-            "--root", str(self.root), "--json",
-        )
-        self.assertEqual(pc.returncode, 0, pc.stderr)
-        self.assertEqual(json.loads(pc.stdout)["core3_primary"], "1.2.2")
-
-    def test_sign_put_roundtrip(self):
-        entry_path = self.root / "new_entry.json"
-        entry_path.write_text(
-            json.dumps(make_entry(
-                address="9.9.9", title="CLI roundtrip entry",
-                need_profile=["cli roundtrip signed entry"]).to_dict()),
-            encoding="utf-8",
-        )
-        signed_path = self.root / "signed.json"
-        proc = run_cli(
-            "sign", str(entry_path), "--key-file", str(self.root / "core3.key"),
-            "--out", str(signed_path),
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        signed = json.loads(proc.stdout)
-        self.assertEqual(signed["verified_by"]["status"], "signed")
-        self.assertTrue(signed_path.exists())
-
-        put = run_cli("put", str(signed_path), "--root", str(self.root), "--json")
-        # put prints the stored entry JSON to stdout.
-        self.assertEqual(put.returncode, 0, put.stderr)
-        self.assertEqual(json.loads(put.stdout)["address"], "9.9.9")
-
     def test_tamper_verify_json_not_traceback(self):
         snapshot = self.root / "registry" / "registry.json"
         original = snapshot.read_bytes()
@@ -151,17 +106,6 @@ class CliTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertTrue(payload["errors"])
         self.assertNotIn("Traceback", proc.stdout + proc.stderr)
-
-    def test_missing_registry_and_usage_errors(self):
-        empty = tmp_root("cli-empty")
-        try:
-            proc = run_cli("show", "1.1.1", "--root", str(empty), "--json")
-            self.assertEqual(proc.returncode, 1)
-            self.assertIn("error:", proc.stderr)
-        finally:
-            cleanup(empty)
-        usage = run_cli("get")  # missing NEED
-        self.assertEqual(usage.returncode, 2)
 
 
 if __name__ == "__main__":

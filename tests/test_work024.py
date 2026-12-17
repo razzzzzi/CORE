@@ -23,16 +23,13 @@ registry writes.  Stdlib only (``sqlite3`` is stdlib; S3 deferred).
 from __future__ import annotations
 
 import pathlib
-import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
+from core3.errors import ConflictError, ValidationError
 from core3.registry import Registry
 from core3.store import GENESIS_PREV, RegistryStore
 from core3.store_sqlite import SqliteEventStore
-from helpers import FIXED_KEY, cleanup, fixed_clock, make_entry, signed, tmp_root
+from tests.helpers import FIXED_KEY, cleanup, fixed_clock, make_entry, signed, tmp_root
 
 FIXED_AT = "2026-01-15T12:00:00Z"
 
@@ -218,9 +215,9 @@ class MerkleProofTests(unittest.TestCase):
             proof = store.inclusion_proof(6)
             self.assertEqual(proof["segment_index"], 0)
             self.assertTrue(store.verify_proof(proof, proof["leaf"]))
-            with self.assertRaises(Exception):
+            with self.assertRaises(ValidationError):
                 store.inclusion_proof(0)
-            with self.assertRaises(Exception):
+            with self.assertRaises(ValidationError):
                 store.inclusion_proof(10_000)
         finally:
             cleanup(root)
@@ -309,7 +306,7 @@ class SqliteAdapterTests(unittest.TestCase):
                 list(range(1, len(sql_events) + 1)),
             )
             # CAS: stale expected_prev conflicts before writing.
-            with self.assertRaises(Exception):
+            with self.assertRaises(ConflictError):
                 sql_store.append(
                     op="put",
                     address="9.4.9",
@@ -355,9 +352,9 @@ class ReplayResumeTests(unittest.TestCase):
             self.assertEqual(store.replay(from_checkpoint=0), full)
             for seq in (1, 4, 7, 11):
                 self.assertEqual(store.replay(from_checkpoint=seq), full)
-            with self.assertRaises(Exception):
+            with self.assertRaises(ValidationError):
                 store.replay(from_checkpoint=10_000)
-            with self.assertRaises(Exception):
+            with self.assertRaises(ValidationError):
                 store.replay(from_checkpoint=-1)
         finally:
             cleanup(root)

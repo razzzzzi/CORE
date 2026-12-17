@@ -11,13 +11,13 @@ Covers:
 * key/signature formats unchanged (registry wrapper compatibility);
 * pure sign/verify timing loose bound (<50ms/op, no flake).
 
-No real libsodium is present in this sandbox (``find_library('sodium')`` is
+No real libsodium is present in this environment (``find_library('sodium')`` is
 ``None``), so the native path is exercised ONLY through an injected fake
 library object implementing the three ``crypto_sign`` symbols on top of the
 pure implementation.  Real-libsodium interop is therefore NOT proven here --
 see the module docstring / WORK028 report.
 
-Scratch roots live under plain ``.scratch/work028`` dirs (tempfile broken).
+Scratch roots live under plain ``.scratch/work028`` dirs.
 """
 
 from __future__ import annotations
@@ -25,15 +25,9 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
-import pathlib
-import re
-import sys
 import time
 import unittest
 from unittest import mock
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 import core3.signatures_ed25519 as ed
 from core3.errors import ValidationError

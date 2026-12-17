@@ -4,26 +4,24 @@ from __future__ import annotations
 
 import json
 import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.bootstrap import bootstrap, generate_index, load_seed, write_index
 from core3.canonical import hash_file
 from core3.registry import Registry
-from helpers import (
+from tests.helpers import (
     FIXED_KEY,
     WORKSPACE_ROOT,
     cleanup,
     fixed_clock,
+    requires_canonical_seed,
     seed_path,
     tmp_root,
 )
 
 
 class BootstrapTests(unittest.TestCase):
+    @requires_canonical_seed
     def test_seed_validity_dynamic_count(self):
         seed = load_seed(seed_path())
         raw = json.loads(seed_path().read_text(encoding="utf-8"))
@@ -38,6 +36,7 @@ class BootstrapTests(unittest.TestCase):
                      "refactor.invariant", "code.tests", "custom"):
             self.assertIn(gate, gates)
 
+    @requires_canonical_seed
     def test_bootstrap_fills_knowledge_sha_and_signs(self):
         root = tmp_root("bootstrap")
         try:

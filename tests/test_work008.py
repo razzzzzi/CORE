@@ -17,14 +17,9 @@ Stdlib unittest only; docs are read, never written. No docs are executed.
 
 from __future__ import annotations
 
-import pathlib
-import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
-from helpers import WORKSPACE_ROOT
+from tests.helpers import WORKSPACE_ROOT
 
 DOCS = {
     "README.md": WORKSPACE_ROOT / "README.md",

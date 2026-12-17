@@ -2,37 +2,35 @@
 
 Covers the four audit findings this block closes at the root of the tree:
 
-* F-12 (VERIFY): ``GITHUB/`` really ships the promised CI and ignore rules.
-  Asserted, never rewritten -- this block does not recreate them.
-  WORK033 repoint: the old ``GITHUB/`` tree is ACL-blocked (enumerates
-  empty), so the publishing-tree asserts below target ``GITHUB2/`` (the
-  shim-verified publishing tree), keeping the same intent.  ``GITHUB2/``
-  content is never edited by these tests.
+* F-12 (VERIFY): the published tree really ships the promised CI and ignore
+  rules.  Asserted, never rewritten -- this block does not recreate them.
+  The publishing-tree asserts below target the sibling ``GITHUB2/`` tree
+  (kept identical to the workspace sources by the sync check).
 * F-13 (docs drift): README / ``docs/CORE3_CONTRACT.md`` must name the Python
   floor the code actually declares, the strict semver pattern the code
   actually enforces, and only CLI verbs / flags that the parser really has.
 * F-20 (coverage): the evidence note records a coverage command for the
-  subprocess-driven CLI tests; ``GITHUB/pyproject.toml`` stays untouched.
+  subprocess-driven CLI tests; the published ``pyproject.toml`` stays untouched.
 * F-21 (JCS): ``canonical_json(obj, number_mode="jcs")`` renders RFC 8785
   numbers, and the default ``number_mode="python"`` keeps every v1 hash
   byte-identical so already-pinned snapshots keep verifying.
 
-Scratch roots under ``.scratch/work020`` (plain dirs; ``tempfile`` is broken in
-this sandbox). Stdlib only, no network, no writes outside the scratch tree.
+Scratch roots under ``.scratch/work020`` (plain dirs). Stdlib only, no
+network, no writes outside the scratch tree.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import math
 import pathlib
 import re
 import shlex
-import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
+from core3.bootstrap import bootstrap
 from core3.canonical import (
     NUMBER_MODES,
     canonical_bytes,
@@ -41,16 +39,16 @@ from core3.canonical import (
     sha256_hex,
     strict_loads,
 )
-from core3.cli import build_parser
+from core3.cli import build_parser, main as cli_main
 from core3.errors import ValidationError
-from helpers import WORKSPACE_ROOT
+from tests.helpers import WORKSPACE_ROOT, cleanup, requires_publish_tree, tmp_root
 
-# WORK033 repoint: GITHUB/ is ACL-blocked (enumerates empty); the
-# publishing-tree asserts target GITHUB2/ instead (same intent).
+# The publishing-tree asserts target the sibling GITHUB2/ tree.
 GITHUB = WORKSPACE_ROOT / "GITHUB2"
 README = WORKSPACE_ROOT / "README.md"
 CONTRACT = WORKSPACE_ROOT / "docs" / "CORE3_CONTRACT.md"
 EVIDENCE = WORKSPACE_ROOT / "docs" / "WORK020_EVIDENCE.md"
+CLI_OUTPUT = WORKSPACE_ROOT / "docs" / "CLI_OUTPUT.md"
 
 # Default-mode (``number_mode="python"``) fixtures pinned before F-21 landed.
 # If any of these move, a registry snapshot hash moves with them.
@@ -148,7 +146,7 @@ class DefaultNumberModeTests(unittest.TestCase):
                 self.assertEqual(hash_obj(parsed), expected)
 
     def test_non_finite_rejected_in_default_mode(self) -> None:
-        for bad in (float("nan"), float("inf"), float("-inf")):
+        for bad in (math.nan, math.inf, -math.inf):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     canonical_json({"x": bad})
@@ -183,7 +181,7 @@ class JcsNumberModeTests(unittest.TestCase):
         self.assertEqual(canonical_json({"a": [1.0, 2.0]}, number_mode="jcs"), '{"a":[1,2]}')
 
     def test_non_finite_rejected_in_jcs_mode(self) -> None:
-        for bad in (float("nan"), float("inf"), float("-inf")):
+        for bad in (math.nan, math.inf, -math.inf):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValidationError):
                     canonical_json({"x": bad}, number_mode="jcs")
@@ -238,11 +236,12 @@ class JcsNumberModeTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# F-12: GITHUB2/ is the publishing tree -- verify, do not recreate
-# (GITHUB/ repoint per WORK033: the old tree is ACL-blocked).
+# F-12: the sibling GITHUB2/ tree is the publishing tree -- verify it,
+# do not recreate it.
 # --------------------------------------------------------------------------- #
 
 
+@requires_publish_tree
 class GithubPublishingTreeTests(unittest.TestCase):
     def test_workflow_files_exist(self) -> None:
         workflows = GITHUB / ".github" / "workflows"
@@ -286,6 +285,43 @@ class GithubPublishingTreeTests(unittest.TestCase):
         sweep_section = text.split("Unit tests (per-module sweep")[1].split("Virgin bootstrap smoke")[0]
         self.assertNotIn("slow_standalone", sweep_section)
 
+    def test_sweep_gate_is_shipped_and_single_sourced(self) -> None:
+        """The 5s sweep ships as tools/sweep_tests.py and CI calls it.
+
+        Regression guard for the 2026-12-16 defect: the sweep used to keep
+        a hand-maintained exception table that (a) silently ran only 2 of
+        ``test_conformance``'s 15 tests while CI ran all 15, (b) was itself
+        duplicated inline in ci.yml, and (c) capped each module at 20s, so a
+        6-second module printed ``OK`` and quietly broke the 5-second rule.
+        One shipped script, an enforced cap, no table.
+        """
+        script = GITHUB / "tools" / "sweep_tests.py"
+        self.assertTrue(script.is_file(), "tools/sweep_tests.py missing from the publish tree")
+        text = script.read_text(encoding="utf-8")
+        # The cap is enforced by the subprocess timeout, not just printed.
+        self.assertIn("timeout=args.timeout", text)
+        # Assert the observable label shape, not the printf template: the
+        # match must survive a formatting refactor (printf -> f-string) while
+        # still proving a timeout is reported as "TIMEOUT(>Ns)".
+        self.assertIn("TIMEOUT(>", text)
+        self.assertNotIn("SLOW_MODULE_TARGETS", text)
+        # A wall-clock verdict is environment-dependent, so a TIMEOUT is
+        # retried exactly once (and the retry is reported); a FAIL is never
+        # retried, and a real overrun times out twice and still fails.
+        self.assertIn("MAX_ATTEMPTS = 2", text)
+        self.assertIn("OK after retry", text)
+        self.assertIn("transient timeout(s) retried", text)
+        # CI invokes the shipped script rather than carrying its own table.
+        ci = _read(GITHUB / ".github" / "workflows" / "ci.yml")
+        sweep_section = ci.split("Unit tests (per-module sweep")[1].split("Virgin bootstrap smoke")[0]
+        self.assertIn("python tools/sweep_tests.py", sweep_section)
+        self.assertNotIn("tests.test_", sweep_section)
+        # Workspace twin is byte-identical: the sync proof, asserted.
+        self.assertEqual(
+            (WORKSPACE_ROOT / "tools" / "sweep_tests.py").read_bytes(),
+            script.read_bytes(),
+        )
+
     def test_publish_is_manual_and_keyless(self) -> None:
         text = _read(GITHUB / ".github" / "workflows" / "publish.yml")
         self.assertIn("workflow_dispatch", text)
@@ -327,6 +363,7 @@ class PythonFloorDocsTests(unittest.TestCase):
         self.assertIn('requires-python = ">=3.11"', text)
         self.assertNotIn("Python 3.12, **standard library only**", text)
 
+    @requires_publish_tree
     def test_floor_agrees_with_shipped_pyproject(self) -> None:
         pyproject = _read(GITHUB / "pyproject.toml")
         self.assertIn('requires-python = ">=3.11"', pyproject)
@@ -421,15 +458,118 @@ class CliDocsTests(unittest.TestCase):
         for sub in subparsers.choices.values():
             known.update(opt for action in sub._actions for opt in action.option_strings)  # noqa: SLF001
         text = _read(README) + _read(CONTRACT)
-        # ``--timeout`` is the timed-runner/sweep flag (AGENTS.md section
-        # 5), documented as part of the acceptance procedure -- not a
-        # core3 subcommand flag.  Everything else must exist.
-        runner_flags = {"--timeout"}
+        # ``--timeout`` and ``--only`` are sweep/runner flags (AGENTS.md
+        # section 5; ``tools/sweep_tests.py``, ``.scratch/run_timed.py``),
+        # documented as part of the acceptance procedure -- not core3
+        # subcommand flags.  Everything else in README/CONTRACT must exist
+        # on a subcommand.
+        runner_flags = {"--timeout", "--only"}
         for match in re.finditer(r"(?<![\w-])(--[a-z][a-z-]*)", text):
             flag = match.group(1)
             if flag in runner_flags:
                 continue
             self.assertIn(flag, known, f"{flag} mentioned in docs but no subcommand has it")
+
+    def test_cli_output_table_lists_every_parser_flag(self) -> None:
+        """CLI_OUTPUT's verb/flag table must match ``build_parser()`` exactly.
+
+        The reverse direction is guarded above (documented flags exist).  This
+        direction caught real drift in 2026-12-31: ``--scorer`` (get/context/
+        pointers), ``pointers --score-mode``, ``import --key-file`` and
+        ``preconstruct --min-text`` existed in the parser but not in the table
+        that claims to be generated from it.  ``--help`` is universal and is
+        documented once in prose, so it is excluded here.
+        """
+        parser = build_parser()
+        subparsers = [
+            action for action in parser._actions if action.dest == "command"  # noqa: SLF001
+        ][0]
+        live = {}
+        for verb, sub in subparsers.choices.items():  # noqa: SLF001
+            live[verb] = {
+                opt
+                for action in sub._actions  # noqa: SLF001
+                for opt in action.option_strings  # noqa: SLF001
+                if opt.startswith("--") and opt != "--help"
+            }
+        text = _read(CLI_OUTPUT)
+        section = text.split("## Verbs and flags", 1)[1].split(
+            "## JSON output shapes", 1
+        )[0]
+        documented = {}
+        for line in section.splitlines():
+            match = re.match(r"\|\s*`([a-z_]+)`\s*\|\s*(.*)\|", line)
+            if match:
+                documented[match.group(1)] = set(
+                    re.findall(r"`(--[a-z][a-z-]*)`", match.group(2))
+                )
+        self.assertEqual(
+            set(documented),
+            set(live),
+            "CLI_OUTPUT verb table drifted from the parser's verb set",
+        )
+        for verb in sorted(live):
+            self.assertEqual(
+                documented[verb],
+                live[verb],
+                f"CLI_OUTPUT row for {verb!r} drifted from the parser",
+            )
+
+    def test_cli_output_shapes_match_emitted_keys(self) -> None:
+        """The JSON-shape rows corrected in 2026-12-31 must keep matching.
+
+        Drives the real CLI against a hermetic scratch bootstrap and pins the
+        top-level keys the doc claims for predict/measure/verify/index/
+        doctor.  (Full per-verb shape coverage lives in the verb suites; this
+        guards the doc/code contract for the rows that had drifted.)
+        """
+        doc = _read(CLI_OUTPUT)
+        root = tmp_root("work020-shapes")
+        try:
+            bootstrap(root)
+
+            def run(*argv: str):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    try:
+                        code = cli_main(list(argv))
+                    except SystemExit as exc:  # pragma: no cover - argparse exits
+                        code = int(exc.code or 0)
+                self.assertEqual(code, 0, (argv, err.getvalue()))
+                return json.loads(out.getvalue())
+
+            predicted = run("predict", "1.2.1", "--root", str(root), "--json")
+            self.assertIn('"probabilities"', doc)
+            # Verified cold and trained: no `address` key is emitted.
+            self.assertNotIn('"address", "mode"', doc)
+            self.assertLessEqual(
+                {"mode", "confidence", "support", "predicted", "probabilities", "reason"},
+                set(predicted),
+            )
+
+            measured = run(
+                "measure", "--predicted", "1.1.1,1.2.1", "--consumed", "1.1.1", "--json"
+            )
+            for key in ("blocks", "d", "hit_rate", "precision", "recall", "f1", "brier",
+                        "missing", "predicted_total", "consumed_total", "cost"):
+                self.assertIn(key, measured, key)
+                self.assertIn(f'"{key}"', doc, key)
+
+            verified = run("verify", "--root", str(root), "--json")
+            self.assertEqual(set(verified["checks"]), {"chain", "snapshot", "entries", "signatures"})
+            self.assertNotIn('"knowledge", ...', doc)
+
+            indexed = run("index", "--root", str(root), "--json")
+            for key in ("ptr_md", "compact"):
+                self.assertIn(key, indexed, key)
+                self.assertIn(f'"{key}"', doc, key)
+
+            doctored = run("doctor", "--root", str(root), "--json")
+            for key in ("stale", "stats", "verify"):
+                self.assertIn(key, doctored, key)
+                self.assertIn(f'"{key}"', doc, key)
+        finally:
+            cleanup(root)
 
 
 class SignatureDocsTests(unittest.TestCase):
@@ -446,6 +586,7 @@ class SignatureDocsTests(unittest.TestCase):
         self.assertIn("not constant-time", text)
 
 
+@requires_publish_tree
 class EvidenceNoteTests(unittest.TestCase):
     """F-20/F-12 evidence is a real file with the claims, not prose-only PASS."""
 

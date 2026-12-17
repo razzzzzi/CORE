@@ -9,7 +9,7 @@ used by the reload rejects it; a monkeypatched bad-write simulation covers
 the reload branch itself.)
 
 CLI e2e cases run ``python -m core3 ... --root <scratch>`` subprocesses on
-plain .scratch roots (tempfile is broken in this sandbox).
+plain .scratch roots.
 """
 
 from __future__ import annotations
@@ -20,14 +20,11 @@ import subprocess
 import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
-from core3.canonical import canonical_bytes, strict_loads
+from core3.canonical import strict_loads
 from core3.errors import IntegrityError, ValidationError
 from core3.preconstruct import build_preconstruct, write_preconstruct
 from core3.registry import Registry
-from helpers import FIXED_KEY, WORKSPACE_ROOT, cleanup, make_entry, signed, tmp_root
+from tests.helpers import FIXED_KEY, WORKSPACE_ROOT, cleanup, make_entry, signed, tmp_root
 
 
 def _run_cli(*argv: str) -> subprocess.CompletedProcess:
@@ -112,6 +109,14 @@ class CliGetMinTextTests(unittest.TestCase):
             plain = _run_cli(
                 "get", "", "--root", str(root), "--address", "1.2.2",
                 "--k", "3", "--json",
+            )
+            self.assertEqual(plain.returncode, 0, plain.stderr)
+            # WORK035/U-05: the default text floor (0.05) now rejects the
+            # hint-only hit; --allow-hint-only restores the legacy hit.
+            self.assertEqual(json.loads(plain.stdout), [])
+            plain = _run_cli(
+                "get", "", "--root", str(root), "--address", "1.2.2",
+                "--k", "3", "--allow-hint-only", "--json",
             )
             self.assertEqual(plain.returncode, 0, plain.stderr)
             self.assertEqual([h["address"] for h in json.loads(plain.stdout)], ["1.2.2"])

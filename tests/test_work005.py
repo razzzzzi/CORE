@@ -14,26 +14,13 @@ the live root is never bootstrapped or indexed here.
 from __future__ import annotations
 
 import json
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.bootstrap import bootstrap, render_index_md
 from core3.canonical import hash_file
 from core3.models import KnowledgeRef
 from core3.registry import Registry
-from helpers import (
-    FIXED_KEY,
-    WORKSPACE_ROOT,
-    cleanup,
-    fixed_clock,
-    knowledge_ref,
-    make_entry,
-    tmp_root,
-)
+from tests.helpers import FIXED_KEY, WORKSPACE_ROOT, cleanup, fixed_clock, knowledge_ref, make_entry, tmp_root
 
 
 def _seed_dict(entries) -> dict:

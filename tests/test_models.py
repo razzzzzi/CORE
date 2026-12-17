@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.errors import ValidationError
 from core3.models import Entry
-from helpers import make_entry
+from tests.helpers import make_entry
 
 
 class EntryTests(unittest.TestCase):

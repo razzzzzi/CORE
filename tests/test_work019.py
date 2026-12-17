@@ -14,15 +14,12 @@ from __future__ import annotations
 import copy
 import json
 import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.bootstrap import load_seed
 from core3.canonical import canonical_bytes, hash_obj, sha256_hex, strict_loads
 from core3.cli import main as cli_main
+from core3.errors import IntegrityError, ValidationError
 from core3.migrate import (
     migrate_index,
     migrate_predictor,
@@ -31,7 +28,7 @@ from core3.migrate import (
 )
 from core3.predictor import NeedPredictor
 from core3.registry import Registry
-from core3.store import GENESIS_PREV, RegistryStore
+from core3.store import RegistryStore
 from core3.workpackage import (
     PACKAGE_TOP_KEYS,
     check_dependencies,
@@ -40,12 +37,13 @@ from core3.workpackage import (
     validate_package,
     validate_workflow,
 )
-from helpers import (
+from tests.helpers import (
     FIXED_KEY,
     WORKSPACE_ROOT,
     cleanup,
     fixed_clock,
     make_entry,
+    requires_canonical_seed,
     signed,
     tmp_root,
 )
@@ -93,6 +91,7 @@ def _scratch_registry(root: pathlib.Path) -> Registry:
     return reg
 
 
+@requires_canonical_seed
 class StrictPackageTests(unittest.TestCase):
     def test_unknown_top_key_rejected_by_name(self):
         pkg = _load("WORK001.json")
@@ -113,7 +112,7 @@ class StrictPackageTests(unittest.TestCase):
             pkg["bogus"] = 1
             path = root / "WORK001.json"
             path.write_text(json.dumps(pkg), encoding="utf-8")
-            with self.assertRaises(Exception) as caught:
+            with self.assertRaises(ValidationError) as caught:
                 load_package(path)
             self.assertIn("bogus", str(caught.exception))
         finally:
@@ -274,7 +273,7 @@ class MigrationTests(unittest.TestCase):
             snap.write_bytes(canonical_bytes({"schema": "core3.registry/99", "entries": []}))
             store.snapshot_hash_path.write_text(sha256_hex(snap.read_bytes()), encoding="ascii")
             before = snap.read_bytes()
-            with self.assertRaises(Exception):
+            with self.assertRaises(IntegrityError):
                 migrate_registry(root, dry_run=False)
             self.assertEqual(snap.read_bytes(), before)
         finally:
@@ -308,6 +307,7 @@ class MigrationTests(unittest.TestCase):
         finally:
             cleanup(root)
 
+    @requires_canonical_seed
     def test_seed_and_index_migration(self):
         root = tmp_root("work019-mig-seed")
         try:

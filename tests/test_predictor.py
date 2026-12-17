@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.metrics import d_score, full_cover, jit_retrievals_per_block, measure
 from core3.predictor import NeedPredictor
-from helpers import cleanup, tmp_root
+from tests.helpers import cleanup, tmp_root
 
 
 class PredictorTests(unittest.TestCase):

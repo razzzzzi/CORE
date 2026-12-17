@@ -9,22 +9,18 @@ exact beyond the retained-outcome cap.  ``measure`` gains additive
 v1 key keeps its meaning, and the JIT table gains a validated calibration
 hook with the v1 default preserved.  ``record_outcome`` is the U-20
 feedback convenience.  Scratch roots are plain ``.scratch/`` dirs via
-``helpers`` (tempfile is broken in this sandbox); no live state is written.
+``helpers`` (plain scratch dirs); no live state is written.
 """
 
 from __future__ import annotations
 
-import pathlib
-import sys
+import math
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.errors import ValidationError
 from core3.metrics import calibrate_jit_table, jit_retrievals_per_block, measure
 from core3.predictor import NeedPredictor
-from helpers import cleanup, tmp_root
+from tests.helpers import cleanup, tmp_root
 
 # Pinned from the pre-WORK017 predictor (v1 defaults):
 #   A: learn 1.2.1->[1.1.1,1.2.2], 1.2.1->[1.1.1], 1.2.2->[1.1.1]; predict 1.2.1
@@ -34,6 +30,9 @@ LEGACY_B_PROBS = {"1.1.1": 0.5, "1.2.2": 0.5}
 
 
 def _scenario_a(**kwargs) -> NeedPredictor:
+    # WORK046/U-11: fresh predictors now default alpha=1.0; these
+    # fixtures pin legacy (alpha=0) probabilities, so say so explicitly.
+    kwargs.setdefault("smoothing_alpha", 0.0)
     predictor = NeedPredictor(**kwargs)
     predictor.learn("1.2.1", ["1.1.1", "1.2.2"])
     predictor.learn("1.2.1", ["1.1.1"])
@@ -42,6 +41,7 @@ def _scenario_a(**kwargs) -> NeedPredictor:
 
 
 def _scenario_b(**kwargs) -> NeedPredictor:
+    kwargs.setdefault("smoothing_alpha", 0.0)  # WORK046: legacy pin (see _scenario_a)
     predictor = NeedPredictor(**kwargs)
     for _ in range(3):
         predictor.learn("1.2.1", ["1.1.1", "1.2.2"])
@@ -100,8 +100,8 @@ class ConfigValidationTests(unittest.TestCase):
         for bad in (
             {"address": 0.0},
             {"address": -1.0},
-            {"address": float("inf")},
-            {"address": float("nan")},
+            {"address": math.inf},
+            {"address": math.nan},
             {"address": True},
             {"tag": 0.4},  # unknown channel (typo guard)
             {"address": "1.0"},
@@ -123,12 +123,12 @@ class ConfigValidationTests(unittest.TestCase):
         for kwargs in (
             {"probability_floor": -0.1},
             {"probability_floor": 1.1},
-            {"probability_floor": float("nan")},
+            {"probability_floor": math.nan},
             {"smoothing_alpha": -0.1},
-            {"smoothing_alpha": float("inf")},
+            {"smoothing_alpha": math.inf},
             {"decay": 0.0},
             {"decay": 1.1},
-            {"decay": float("nan")},
+            {"decay": math.nan},
             {"outcome_cap": -1},
             {"outcome_cap": 1.5},
             {"outcome_cap": True},
@@ -227,6 +227,7 @@ class SmoothingTests(unittest.TestCase):
 
 class DecayTests(unittest.TestCase):
     def _history(self, **kwargs) -> NeedPredictor:
+        kwargs.setdefault("smoothing_alpha", 0.0)  # WORK046: pins legacy decay values
         predictor = NeedPredictor(**kwargs)
         for _ in range(5):
             predictor.learn("1.2.1", ["2.2.2"])  # old preference

@@ -8,20 +8,16 @@ predictions; sparse domains fall back to the pooled prior; the blend is
 monotone in the retrieval weight and preserves the low-support
 ``mode="search"`` fallback; feeding journal lines twice equals feeding
 them once.  Scratch state lives under plain ``.scratch/`` dirs via
-``helpers`` (tempfile is broken in this sandbox); no live
+``helpers`` (plain scratch dirs); no live
 ``predictor.json`` is ever written.
 """
 
 from __future__ import annotations
 
 import json
-import pathlib
-import sys
+import math
 import types
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.canonical import canonical_bytes
 from core3.errors import ValidationError
@@ -30,7 +26,7 @@ from core3.predictor import (
     NeedPredictor,
     blend_candidates,
 )
-from helpers import cleanup, tmp_root
+from tests.helpers import cleanup, tmp_root
 
 # Pinned from the WORK017/v1 predictor (defaults) -- see test_work017.py:
 #   A: learn 1.2.1->[1.1.1,1.2.2], 1.2.1->[1.1.1], 1.2.2->[1.1.1]; predict 1.2.1
@@ -51,6 +47,8 @@ DEFAULT_STATE_KEYS = {
 
 
 def _scenario_a(**kwargs) -> NeedPredictor:
+    # WORK046/U-11: fresh predictors default alpha=1.0; legacy pins explicit.
+    kwargs.setdefault("smoothing_alpha", 0.0)
     predictor = NeedPredictor(**kwargs)
     predictor.learn("1.2.1", ["1.1.1", "1.2.2"])
     predictor.learn("1.2.1", ["1.1.1"])
@@ -59,6 +57,7 @@ def _scenario_a(**kwargs) -> NeedPredictor:
 
 
 def _scenario_b(**kwargs) -> NeedPredictor:
+    kwargs.setdefault("smoothing_alpha", 0.0)  # WORK046: legacy pin (see _scenario_a)
     predictor = NeedPredictor(**kwargs)
     for _ in range(3):
         predictor.learn("1.2.1", ["1.1.1", "1.2.2"])
@@ -192,7 +191,7 @@ class PerDomainWeightTests(unittest.TestCase):
         bad_mappings = [
             {"domain:1": {"address": 0.0}},
             {"domain:1": {"address": -1.0}},
-            {"domain:1": {"address": float("inf")}},
+            {"domain:1": {"address": math.inf}},
             {"domain:1": {"address": True}},
             {"domain:1": {"tag": 0.4}},
             {"domain:": {"address": 1.0}},

@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-import pathlib
-import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-
 from core3.retrieval import NeedQuery, TfidfIndex, tokenize
-from helpers import make_entry, signed
+from tests.helpers import make_entry, signed
 
 
 def _router_entries():

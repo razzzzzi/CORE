@@ -19,25 +19,13 @@ from __future__ import annotations
 
 import json
 import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.canonical import sha256_hex
 from core3.errors import ConflictError, SignatureError, ValidationError
 from core3.registry import CategorizedError, Registry
 from core3.store import RegistryStore
-from helpers import (
-    FIXED_KEY,
-    cleanup,
-    fixed_clock,
-    knowledge_ref,
-    make_entry,
-    signed,
-    tmp_root,
-)
+from tests.helpers import FIXED_KEY, cleanup, fixed_clock, knowledge_ref, make_entry, signed, tmp_root
 
 
 def _registry(root: pathlib.Path) -> Registry:

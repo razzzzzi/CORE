@@ -6,21 +6,26 @@ Buckets: ``expired`` (TTL reached), ``pending`` (status != "signed"), and
 ``expired``.  ``now=None`` resolves through the injected clock (default
 ``utc_now``).  The report must never write: the snapshot hash is unchanged
 across calls.  Scratch roots live under ``.scratch/`` via ``helpers.tmp_root``
-(tempfile is broken in this sandbox).
+(plain scratch dirs).
 """
 
 from __future__ import annotations
 
 import pathlib
-import sys
 import unittest
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from core3.errors import ValidationError
 from core3.registry import Registry
-from helpers import FIXED_KEY, FIXED_TIME, cleanup, fixed_clock, make_entry, signed, tmp_root
+from tests.helpers import (
+    FIXED_KEY,
+    FIXED_TIME,
+    cleanup,
+    fixed_clock,
+    make_entry,
+    requires_live_registry,
+    signed,
+    tmp_root,
+)
 
 NOW = "2030-01-15T12:00:00Z"  # fixed sweep instant for deterministic buckets
 
@@ -151,6 +156,7 @@ class StaleReportTests(unittest.TestCase):
         finally:
             cleanup(root)
 
+    @requires_live_registry
     def test_live_registry_shape_only(self):
         # Count-independent smoke against the live registry: shape only,
         # never live counts (the registry grows).  Read-only open, no writes.

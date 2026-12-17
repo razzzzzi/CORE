@@ -1,17 +1,25 @@
 """Shared test helpers.
 
-Sandbox rule (contract section 16): ``tempfile`` roots are broken in this
-DSH Windows sandbox, so every writable root lives under a plain
-``.scratch/`` directory in the workspace, created with ``mkdir`` and removed
-best-effort.  Leftover directories are tolerated.
+Every writable test root lives under a plain ``.scratch/`` directory in the
+repository root, created with ``mkdir`` and removed best-effort.
+
+Leftover directories are NOT merely tolerated: measured in round 41, one
+full sweep leaked 67 fixture dirs, and by round 40 the backlog reached 4,870
+dirs / 7.3 GB, which inflated timing *variance* enough to flake the
+5-second sweep gate on correct modules.  So ``tmp_root`` now registers every
+directory it creates and removes the survivors at interpreter exit (or via
+``cleanup_all()``).  Set ``CORE3_KEEP_FIXTURES=1`` to keep them for
+debugging.
 """
 
 from __future__ import annotations
 
+import atexit
 import itertools
 import os
 import pathlib
 import shutil
+import unittest
 
 from core3.models import (
     Acceptance,
@@ -29,7 +37,71 @@ FIXED_TIME = "2026-01-15T12:00:00Z"
 FIXED_KEY = bytes(range(32))
 ALT_KEY = bytes(range(32, 64))
 
+# --------------------------------------------------------------------------
+# Live-workspace artifacts vs a published checkout (2026-12-20)
+#
+# A clean checkout deliberately lacks these: ``registry/`` and ``core3.key``
+# are gitignored (never published), ``data/seed/entries.json`` is the
+# workspace-layout canonical seed, ``WORK001.json`` and the other root
+# ``WORK*.json`` files are workspace evidence, and the sibling publish
+# tree cannot exist inside its own checkout.  Tests
+# that need them are meaningful only where they exist, so they skip cleanly
+# instead of failing -- otherwise the published CI (which runs this suite in
+# the publish tree) could never pass.  The guards are inert in the workspace.
+# --------------------------------------------------------------------------
+LIVE_REGISTRY = WORKSPACE_ROOT / "registry" / "registry.json"
+LIVE_KEY = WORKSPACE_ROOT / "core3.key"
+CANONICAL_SEED = WORKSPACE_ROOT / "data" / "seed" / "entries.json"
+PUBLISH_TREE = WORKSPACE_ROOT / "GITHUB2"
+WORK_EVIDENCE = WORKSPACE_ROOT / "WORK001.json"
+
+requires_live_registry = unittest.skipUnless(
+    LIVE_REGISTRY.exists(),
+    "needs the live workspace registry (registry/ is never published)",
+)
+requires_live_key = unittest.skipUnless(
+    LIVE_KEY.exists(),
+    "needs the workspace core3.key (never published)",
+)
+requires_canonical_seed = unittest.skipUnless(
+    CANONICAL_SEED.exists(),
+    "needs data/seed/entries.json (workspace layout)",
+)
+requires_publish_tree = unittest.skipUnless(
+    PUBLISH_TREE.exists(),
+    "needs the sibling GITHUB2 publish tree (absent from its own checkout)",
+)
+requires_work_evidence = unittest.skipUnless(
+    WORK_EVIDENCE.exists(),
+    "needs the workspace WORK*.json evidence files (workspace layout)",
+)
+
 _counter = itertools.count()
+
+#: Every fixture dir created by :func:`tmp_root` and not yet cleaned up.
+#: Removed at interpreter exit so a crashed or forgetful test cannot grow the
+#: ``.scratch`` backlog silently (round 41).
+_live_fixtures: list[pathlib.Path] = []
+_atexit_registered = False
+
+
+def _cleanup_all_at_exit() -> None:
+    """Remove any fixture dir still registered when the process exits."""
+    if os.environ.get("CORE3_KEEP_FIXTURES") == "1":
+        return
+    cleanup_all()
+
+
+def cleanup_all() -> int:
+    """Remove every still-registered fixture dir; return how many were removed."""
+    removed = 0
+    while _live_fixtures:
+        path = _live_fixtures.pop()
+        if path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            removed += 1
+    return removed
 
 
 def fixed_clock() -> str:
@@ -38,7 +110,14 @@ def fixed_clock() -> str:
 
 
 def tmp_root(label: str = "t") -> pathlib.Path:
-    """Create (or reuse the name of) a fresh plain directory under .scratch."""
+    """Create (or reuse the name of) a fresh plain directory under .scratch.
+
+    The directory is registered for removal at interpreter exit, so a test
+    that forgets ``cleanup()`` no longer grows the ``.scratch`` backlog
+    (round 41: 67 dirs leaked per sweep).  Call ``cleanup(root)`` for prompt
+    removal; the registration is then a no-op.
+    """
+    global _atexit_registered
     SCRATCH.mkdir(parents=True, exist_ok=True)
     pid = os.getpid()
     while True:
@@ -46,12 +125,18 @@ def tmp_root(label: str = "t") -> pathlib.Path:
         if not candidate.exists():
             break
     candidate.mkdir(parents=True, exist_ok=True)
+    _live_fixtures.append(candidate)
+    if not _atexit_registered:
+        atexit.register(_cleanup_all_at_exit)
+        _atexit_registered = True
     return candidate
 
 
 def cleanup(path: pathlib.Path) -> None:
-    """Best-effort removal; leftovers are harmless."""
+    """Best-effort removal, and deregister the path from the exit sweep."""
     shutil.rmtree(path, ignore_errors=True)
+    if path in _live_fixtures:
+        _live_fixtures.remove(path)
 
 
 def seed_path() -> pathlib.Path:
