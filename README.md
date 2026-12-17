@@ -18,7 +18,7 @@ or the production two-phase service. It is Python 3.11+ (developed and tested on
 
 ## Quickstart
 
-Run from the workspace root. Python 3.11+; no third-party packages.
+Run from the repository root. Python 3.11+; no third-party packages.
 
 ```powershell
 # 1. Init/seed only (not the regenerate verb): sign seed entries into
@@ -36,6 +36,7 @@ python -m core3 get "how does the next agent use the core3 index" --k 1 --json
 python -m core3 show 1.2.1 --json
 python -m core3 explain 1.2.1 --need "append-only registry version ttl human verify" --json
 python -m core3 context "append-only registry version ttl human verify" --budget 1500 --json
+python -m core3 pointers "append-only registry version ttl human verify" --k 5 --budget 1500 --json
 python -m core3 doctor --json
 python -m core3 release --json
 python -m core3 verify --json
@@ -43,8 +44,9 @@ python -m core3 stats --json
 
 # 4. Acceptance (per-module sweep under the 5-second rule -- never one
 #    uncapped discover; see AGENTS.md section 5)
-python .scratch/run_timed.py tests.test_audit_f01 tests.test_audit_f02 --timeout 5
-python .scratch/sweep_all.py
+python tools/sweep_tests.py                     # every tests/test_*.py module in its own
+                                                # process, hard <=5s cap, per-module seconds
+python tools/sweep_tests.py --only audit_f02    # targeted subset
 ```
 
 The first query is expected to return address `1.1.1`; the last, `7.1.1`. The
@@ -61,8 +63,8 @@ python -m core3 predict 1.2.1 --tags 1.3.2 --json
 python -m core3 train 1.2.1 1.1.1 --json
 python -m core3 measure --predicted 1.1.1,1.2.1 --consumed 1.1.1,1.2.1 --json
 python -m core3 measure --records records.json --json     # batch d/hit-rate over blocks
-python -m core3 sign new_entry.json --out signed.json     # default method: hmac-sha256
-python -m core3 sign new_entry.json --method ed25519 --out signed.json
+python -m core3 sign new_entry.json --out signed.json     # default method: ed25519 (extended payload, WORK055)
+python -m core3 sign new_entry.json --method hmac-sha256 --out signed.json  # explicit legacy narrow scope
 python -m core3 put signed.json
 python -m core3 index
 python -m core3 export --out backup.zip --json            # portable registry archive
@@ -122,8 +124,8 @@ count after recording is expected, not drift.
 | `core3/address.py` | `Address`, `parse_address`, `normalize_tags`, `DOMAINS`, `domain_name`, `section_key`, `address_sort_key`. |
 | `core3/models.py` | `Entry`, `ToolRef`, `KnowledgeRef`, `WorkflowStep`, `Acceptance`, `Confidence`, `VerifiedBy`, `GATE_KINDS`. |
 | `core3/store.py` | `RegistryStore`: append-only `events.jsonl`, hash chain, replay, canonical snapshot sorted by numeric address key plus `.sha256` sidecar. |
-| `core3/registry.py` | `Registry`: init/open/get/put/verify/stats, strict semver, TTL and signature write gates, HMAC signing helpers. |
-| `core3/signatures_ed25519.py` | Pure-Python RFC 8032 ed25519 `sign`/`verify`/`keypair_from_seed`; the asymmetric alternative to the default HMAC gate. |
+| `core3/registry.py` | `Registry`: init/open/get/put/verify/stats, strict semver, TTL and signature write gates, HMAC helpers (library default; the CLI defaults to ed25519). |
+| `core3/signatures_ed25519.py` | Pure-Python RFC 8032 ed25519 `sign`/`verify`/`keypair_from_seed`; the CLI's default signature method (extended payload, WORK055). |
 | `core3/retrieval.py` | `NeedQuery`, `Scored`, `TfidfIndex`, `tokenize`, `entry_document`, `build_vectors`; address/tag boosts. |
 | `core3/predictor.py` | `NeedPredictor`: learned `P(needs \| CORE3, history)`, `Prediction`, confidence gate, persistence. |
 | `core3/metrics.py` | `d_score`, `full_cover`, `measure`, `jit_retrievals_per_block`; per-block KPI and cost table. |
@@ -134,8 +136,8 @@ count after recording is expected, not drift.
 | `core3/pathpolicy.py` | One syntactic workspace-path policy shared by knowledge refs and workpackage paths (no absolute paths, no `..`, backslash counts as a separator). |
 | `core3/workpackage.py` | `WORKNNN.json` + `WORKFLOW.json` drop-protocol validation and the package-to-PRE_CONSTRUCT bridge. |
 | `core3/cli.py`, `core3/__main__.py` | `python -m core3 ...` operator surface, canonical JSON output, explicit exit codes. |
-| `data/seed/entries.json` | 17 provisional entries across all 7 domains; bootstrap fills timestamps, knowledge hashes and signatures. |
-| `tests/` | `unittest` acceptance suite; run from the workspace root. |
+| `examples/seed/entries.json` | 17 provisional entries across all 7 domains (`data/seed/entries.json` in the dev workspace); bootstrap fills timestamps, knowledge hashes and signatures. |
+| `tests/` | `unittest` acceptance suite; run from the repository root. |
 
 ## The address scheme: `x.y.z`
 
@@ -208,15 +210,16 @@ trained state. Prep is allowed to know **most** needs, never all of them.
 
 ## Files and links
 
-- [CORE3_INDEX.md](CORE3_INDEX.md) — generated handoff: thesis, loop, domain
-  tables, how/what, traps. Entry point with `AGENTS.md` (index wins for
-  content, AGENTS wins for procedure): read this first as the next agent.
+- `CORE3_INDEX.md` — generated handoff (`python -m core3 index`): thesis,
+  loop, domain tables, how/what, traps. Entry point with `AGENTS.md` (index
+  wins for content, AGENTS wins for procedure): read this first as the next
+  agent.
 - [AGENTS.md](AGENTS.md) — operating instructions for the next similar-work
   subagent: the loop, query patterns, reuse rules, gates, sign/put, escalation.
 - [docs/CORE3_CONTRACT.md](docs/CORE3_CONTRACT.md) — authoritative interfaces and
   acceptance.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — data flow and module invariants.
-- [data/seed/entries.json](data/seed/entries.json) — the 17 provisional entries.
+- `examples/seed/entries.json` (dev workspace: `data/seed/entries.json`) — the 17 provisional entries.
 
 Regenerate the index after any registry change:
 

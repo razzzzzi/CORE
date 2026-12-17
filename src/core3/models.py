@@ -34,10 +34,10 @@ import json
 import math
 import pathlib
 import re
-import sys
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from typing import Any, Iterable
+from typing import Any
 
 from .address import normalize_tags, parse_address
 from .canonical import format_iso, hash_obj, is_expired, parse_iso, strict_loads

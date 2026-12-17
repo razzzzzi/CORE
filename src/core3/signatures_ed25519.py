@@ -10,7 +10,7 @@ timings), which is acceptable at registry scale (tens of entries).
 WORK028 adds an *opt-in* native backend behind this same API: at import the
 module probes for libsodium via ``ctypes`` (``crypto_sign_detached`` /
 ``crypto_sign_seed_keypair`` / ``crypto_sign_verify_detached``; absence is
-cached and never raises, so sandboxes/CI without the library simply use the
+cached and never raises, so environments/CI without the library simply use the
 pure-Python path).  Backend selection is ``backend="auto|native|pure"`` per
 call, overridable with the ``CORE3_ED25519_BACKEND`` environment variable;
 ``auto`` (the default when neither is given) means native-if-present.  The
@@ -84,7 +84,6 @@ import hashlib
 import hmac as _hmac
 import os
 from dataclasses import dataclass
-from typing import Union
 
 from .errors import ValidationError
 
@@ -288,7 +287,7 @@ def _coerce_message(msg: object) -> bytes:
 # Optional native (libsodium) backend -- WORK028.
 #
 # At import we probe for libsodium via ctypes and cache the outcome.  The
-# probe NEVER raises: sandboxes/CI commonly have no libsodium installed, in
+# probe NEVER raises: environments/CI commonly have no libsodium installed, in
 # which case the pure-Python RFC 8032 path above below (which is entirely
 # unchanged) is used.  The native path is only taken when the library is
 # present AND the backend selection resolves to it (per-call ``backend=``,
@@ -374,7 +373,7 @@ def _get_native_lib():
     searched = []
     try:
         loader = ctypes.CDLL
-    except Exception:  # pragma: no cover - ctypes present by construction
+    except Exception:  # noqa: BLE001 - probe must never raise  # pragma: no cover - ctypes present by construction
         _native_reason = "ctypes loader unavailable"
         return None
     for name in _LIBNAMES:
@@ -442,7 +441,7 @@ def _requested_backend(backend) -> str:
     return "auto"
 
 
-def backend_info(backend=None) -> dict:
+def backend_info(backend: str | None = None) -> dict:
     """Describe the effective ed25519 backend.
 
     Returns ``{"backend": "libsodium"|"pure-python", "constant_time": bool,
@@ -579,7 +578,7 @@ class Ed25519KeyPair:
         return verify(self.public, msg, sig, backend=backend)
 
 
-def keypair_from_seed(seed: bytes | bytearray | memoryview, backend=None) -> Ed25519KeyPair:
+def keypair_from_seed(seed: bytes | bytearray | memoryview, backend: str | None = None) -> Ed25519KeyPair:
     """Derive the ``Ed25519KeyPair`` for a 32-byte seed (RFC 8032 5.1.5).
 
     ``backend`` selects the derivation path exactly like :func:`sign`
@@ -640,9 +639,9 @@ def public_to_hex(public: bytes | bytearray | memoryview | str | Ed25519KeyPair)
 
 
 def sign(
-    key: Union[Ed25519KeyPair, bytes, bytearray, memoryview, str],
+    key: Ed25519KeyPair | bytes | bytearray | memoryview | str,
     msg: bytes | bytearray | memoryview,
-    backend=None,
+    backend: str | None = None,
 ) -> bytes:
     """Return the 64-byte RFC 8032 signature of ``msg`` under ``key``.
 
@@ -680,10 +679,10 @@ def sign(
 
 
 def verify(
-    public: Union[bytes, bytearray, memoryview, str, Ed25519KeyPair],
+    public: bytes | bytearray | memoryview | str | Ed25519KeyPair,
     msg: bytes | bytearray | memoryview,
     sig: bytes | bytearray | memoryview | str,
-    backend=None,
+    backend: str | None = None,
 ) -> bool:
     """Return ``True`` iff ``sig`` is a valid signature of ``msg``.
 

@@ -38,7 +38,6 @@ Stdlib only; no validation is performed here.
 
 from __future__ import annotations
 
-import json
 import pathlib
 from typing import Any
 
@@ -415,6 +414,273 @@ def model_json_schemas() -> dict[str, Any]:
     }
 
 
+def _pointer_object(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
+    """Return a closed object schema for a pointer-index component."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": required,
+        "properties": properties,
+    }
+
+
+def _pointer_integer(description: str, *, minimum: int = 0) -> dict[str, Any]:
+    """Return an integer schema with a minimum (default zero)."""
+    return {"type": "integer", "minimum": minimum, "description": description}
+
+
+def _pointer_number(description: str, *, minimum: float | None = None,
+                    maximum: float | None = None) -> dict[str, Any]:
+    """Return a number schema with optional inclusive bounds."""
+    schema: dict[str, Any] = {"type": "number", "description": description}
+    if minimum is not None:
+        schema["minimum"] = minimum
+    if maximum is not None:
+        schema["maximum"] = maximum
+    return schema
+
+
+def _pointer_string(description: str, *, pattern: str | None = None,
+                    min_length: int | None = None,
+                    enum: list[str] | None = None) -> dict[str, Any]:
+    """Return a string schema with optional pattern/minLength/enum."""
+    schema: dict[str, Any] = {"type": "string", "description": description}
+    if pattern is not None:
+        schema["pattern"] = pattern
+    if min_length is not None:
+        schema["minLength"] = min_length
+    if enum is not None:
+        schema["enum"] = list(enum)
+    return schema
+
+
+def _pointer_score_schema() -> dict[str, Any]:
+    """Score components of a typed pointer (WORK041)."""
+    return _pointer_object(
+        {
+            "text": _pointer_number("Lexical TF-IDF/BM25 text component in [0, 1].", minimum=0.0, maximum=1.0),
+            "address": _pointer_number("Address-hint boost component.", minimum=0.0, maximum=1.0),
+            "tag": _pointer_number("Tag-hint boost component.", minimum=0.0, maximum=1.0),
+            "total": _pointer_number("Total retrieval score; text plus any boosts.", minimum=0.0),
+            "weight": _pointer_number("Learning weight adjustment; negative demotes, positive promotes."),
+        },
+        ["text", "address", "tag", "total"],
+    )
+
+
+def _pointer_evidence_schema() -> dict[str, Any]:
+    """Predictor evidence attached to a pointer (WORK041)."""
+    return _pointer_object(
+        {
+            "support": _pointer_integer("Predictor support count.", minimum=0),
+            "confidence": _pointer_number("Predictor confidence in [0, 1].", minimum=0.0, maximum=1.0),
+            "mode": _pointer_string("Predictor mode.", enum=["search", "predict"]),
+        },
+        ["support", "confidence", "mode"],
+    )
+
+
+def _pointer_freshness_schema(timestamp_pattern: str) -> dict[str, Any]:
+    """TTL/expiry/verification-status schema for a pointer target."""
+    return _pointer_object(
+        {
+            "ttl": {
+                "type": ["string", "null"],
+                "description": "Resolved expiry instant, or null for no expiry.",
+                "anyOf": [{"pattern": timestamp_pattern}, {"maxLength": 0}],
+            },
+            "expires_at": {
+                "type": ["string", "null"],
+                "description": "Resolved expiry instant, or null for no expiry.",
+                "anyOf": [{"pattern": timestamp_pattern}, {"maxLength": 0}],
+            },
+            "expired": {"type": "boolean", "description": "Whether the target is expired at build time."},
+            "status": _pointer_string(
+                "Verification status; one of models.VERIFY_STATUSES.",
+                enum=list(_models.VERIFY_STATUSES),
+            ),
+        },
+        ["ttl", "expires_at", "expired", "status"],
+    )
+
+
+def _pointer_provenance_schema(timestamp_pattern: str, hash_pattern: str) -> dict[str, Any]:
+    """Source/build-time provenance schema for a pointer."""
+    return _pointer_object(
+        {
+            "source": _pointer_string(
+                "Pointer source.",
+                enum=["registry", "index", "predictor"],
+            ),
+            "generated_at": _pointer_string(
+                "Pointer build timestamp.",
+                pattern=timestamp_pattern,
+            ),
+            "snapshot_sha256": _pointer_string(
+                "Registry snapshot SHA-256 at build time.",
+                pattern=hash_pattern,
+            ),
+        },
+        ["source", "generated_at", "snapshot_sha256"],
+    )
+
+
+def _pointer_cost_schema() -> dict[str, Any]:
+    """Dereference cost schema for a pointer."""
+    return _pointer_object(
+        {
+            "bytes": _pointer_integer("Estimated canonical bytes to materialize this pointer."),
+            "est_tokens": _pointer_integer("Estimated tokens at bytes/4."),
+        },
+        ["bytes", "est_tokens"],
+    )
+
+
+def _pointer_byte_span_schema() -> dict[str, Any]:
+    """Half-open canonical-entry byte span [start, end)."""
+    return {
+        "type": "array",
+        "description": "Half-open canonical-entry byte span [start, end).",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": {"type": "integer", "minimum": 0},
+    }
+
+
+def _pointer_pointer_schema(address_pattern: str, semver_pattern: str,
+                            hash_pattern: str, timestamp_pattern: str) -> dict[str, Any]:
+    """A single typed pointer to a hash-pinned entry slice (WORK041)."""
+    return _pointer_object(
+        {
+            "i": _pointer_integer("Need-node index."),
+            "address": _pointer_string("Target entry address.", pattern=address_pattern),
+            "version": _pointer_string("Target entry strict semver.", pattern=semver_pattern),
+            "content_hash": _pointer_string("Target stable-payload SHA-256.", pattern=hash_pattern),
+            "json_pointer": _pointer_string("RFC 6901 JSON Pointer; '/' addresses the whole entry."),
+            "byte_span": _pointer_byte_span_schema(),
+            "score": _pointer_score_schema(),
+            "evidence": _pointer_evidence_schema(),
+            "freshness": _pointer_freshness_schema(timestamp_pattern),
+            "provenance": _pointer_provenance_schema(timestamp_pattern, hash_pattern),
+            "cost": _pointer_cost_schema(),
+            "rank": _pointer_integer("Rank within the need.", minimum=1),
+        },
+        [
+            "i", "address", "version", "content_hash", "json_pointer",
+            "byte_span", "score", "evidence", "freshness", "provenance",
+            "cost", "rank",
+        ],
+    )
+
+
+def _pointer_need_schema(pointer_schema: dict[str, Any], hash_pattern: str) -> dict[str, Any]:
+    """A need group with its ranked pointers."""
+    return _pointer_object(
+        {
+            "i": _pointer_integer("Need-node index."),
+            "need": _pointer_string("Plain-language need text.", min_length=1),
+            "need_hash": _pointer_string("SHA-256 of the need text.", pattern=hash_pattern),
+            "pointers": {"type": "array", "description": "Ranked pointers for this need.", "items": pointer_schema},
+        },
+        ["i", "need", "need_hash", "pointers"],
+    )
+
+
+def _pointer_registry_schema(hash_pattern: str) -> dict[str, Any]:
+    """Registry snapshot header of a pointer index."""
+    return _pointer_object(
+        {
+            "path": _pointer_string("Registry snapshot path.", min_length=1),
+            "sha256": _pointer_string("Registry snapshot SHA-256.", pattern=hash_pattern),
+            "count": _pointer_integer("Entries in the registry snapshot."),
+        },
+        ["path", "sha256", "count"],
+    )
+
+
+def _pointer_stats_schema() -> dict[str, Any]:
+    """Aggregate statistics of a pointer index."""
+    return _pointer_object(
+        {
+            "needs": _pointer_integer("Need groups in the index."),
+            "pointers": _pointer_integer("Total pointers in the index."),
+            "unique_entries": _pointer_integer("Unique target entries referenced."),
+            "bytes": _pointer_integer("Canonical byte size of the whole pointer index."),
+            "est_tokens": _pointer_integer("Estimated tokens for the whole pointer index."),
+        },
+        ["needs", "pointers", "unique_entries", "bytes", "est_tokens"],
+    )
+
+
+def _pointer_budget_schema() -> dict[str, Any]:
+    """Build-time budget fields of a pointer index."""
+    return _pointer_object(
+        {
+            "max_tokens": _pointer_integer("Token budget used while building the index."),
+            "max_pointers_per_need": _pointer_integer("Maximum pointers retained per need.", minimum=1),
+            "reserved_for_projection": _pointer_integer("Tokens reserved for projected fragments."),
+        },
+        ["max_tokens", "max_pointers_per_need", "reserved_for_projection"],
+    )
+
+
+def _pointer_index_schema() -> dict[str, Any]:
+    """Return the WORK041/WORK042 pointer-index schema (v1).
+
+    The schema mirrors the additive ``core3.pointer-index/1`` document:
+    a snapshot-bound header, need groups sorted by need index, and
+    typed pointers carrying identity, score, evidence, freshness,
+    provenance, and dereference cost.  Pattern text is taken verbatim
+    from the address/model validators so schema and runtime validation
+    cannot drift.  Component construction lives in the ``_pointer_*``
+    helpers; this function only resolves patterns and assembles the
+    document envelope.
+    """
+    address_pattern = _pattern(ADDRESS_PATTERN)
+    semver_pattern = _pattern(_models.SEMVER_PATTERN)
+    hash_pattern = _pattern(_models.HASH_PATTERN)
+    timestamp_pattern = _pattern(_models.TIMESTAMP_PATTERN)
+    pointer_schema = _pointer_pointer_schema(
+        address_pattern, semver_pattern, hash_pattern, timestamp_pattern
+    )
+    return {
+        "$schema": SCHEMA_DIALECT,
+        "$id": "https://core3.local/schemas/PointerIndex",
+        "title": "PointerIndex",
+        "description": (
+            "Additive core3.pointer-index/1 document mapping need nodes to "
+            "hash-pinned entry slices. It is generated beside CORE3_INDEX.json "
+            "and never replaces the registry snapshot."
+        ),
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["schema", "generated_at", "registry", "needs", "stats", "budget"],
+        "properties": {
+            "schema": _pointer_string(
+                "Pointer-index document schema.",
+                enum=["core3.pointer-index/1"],
+            ),
+            "generated_at": _pointer_string(
+                "Build timestamp in canonical UTC form.",
+                pattern=timestamp_pattern,
+            ),
+            "registry": _pointer_registry_schema(hash_pattern),
+            "needs": {
+                "type": "array",
+                "description": "Need groups ordered by need index.",
+                "items": _pointer_need_schema(pointer_schema, hash_pattern),
+            },
+            "stats": _pointer_stats_schema(),
+            "budget": _pointer_budget_schema(),
+        },
+    }
+
+
+def pointer_index_json_schema() -> dict[str, Any]:
+    """Return a fresh ``core3.pointer-index/1`` JSON Schema (WORK041)."""
+    return _pointer_index_schema()
+
+
 def export_schemas() -> dict[str, Any]:
     """Return ``{entry, tool_ref?, knowledge_ref?, ...}`` schema bundle.
 
@@ -464,10 +730,18 @@ def write_schemas(path: pathlib.Path | str) -> pathlib.Path:
 
     Output is ``canonical_json(export_schemas())`` plus one trailing
     newline, UTF-8 encoded, so the file is byte-stable across runs.
+
+    The payload is written as *bytes* rather than through
+    :meth:`pathlib.Path.write_text`: text mode defaults to ``newline=None``,
+    which translates ``"\\n"`` to ``os.linesep`` and would emit ``\\r\\n`` on
+    Windows -- breaking the cross-platform byte-stability this function
+    promises.  Sibling writers (``bootstrap._write_bytes``,
+    ``registry``/``metrics`` journals) pin ``newline="\\n"`` for the same
+    reason.
     """
     target = pathlib.Path(path)
     text = canonical_json(export_schemas()) + "\n"
-    target.write_text(text, encoding="utf-8")
+    target.write_bytes(text.encode("utf-8"))
     return target
 
 
@@ -481,5 +755,6 @@ __all__ = [
     "entry_schema",
     "model_json_schemas",
     "export_schemas",
+    "pointer_index_json_schema",
     "write_schemas",
 ]

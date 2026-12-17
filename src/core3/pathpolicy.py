@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+from collections.abc import Iterable
 
 from .errors import ValidationError
 
@@ -31,14 +32,14 @@ _DRIVE_PATTERN = re.compile(r"^[A-Za-z]:")
 _SPLIT_PATTERN = re.compile(r"[/\\]+")
 
 
-def ref_parts(value) -> list:
+def ref_parts(value: str) -> list[str]:
     """Return the ``/``/``\\``-split segments of a path string (``..`` visible)."""
     if not isinstance(value, str):
         raise ValidationError(f"path: expected a string, got {type(value).__name__}")
     return _SPLIT_PATTERN.split(value)
 
 
-def check_syntactic_ref(value, where: str = "path") -> str:
+def check_syntactic_ref(value: str, where: str = "path") -> str:
     """Validate a workspace-relative ref syntactically; return it unchanged.
 
     Rejects non-strings/blank, absolute forms (POSIX, Windows drive, UNC,
@@ -91,12 +92,12 @@ def _mount_roots(allow_mounts, where: str) -> list[pathlib.Path]:
 
 
 def resolve_within_root(
-    root,
+    root: str | pathlib.Path,
     ref: str,
     where: str = "path",
     *,
-    allow_mounts=None,
-    allowed_roots=None,
+    allow_mounts: Iterable | None = None,
+    allowed_roots: Iterable | None = None,
 ) -> pathlib.Path:
     """Resolve ``root / ref`` and require containment under an allowed root.
 

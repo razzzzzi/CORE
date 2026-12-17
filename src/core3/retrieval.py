@@ -122,8 +122,9 @@ import math
 import re
 import unicodedata
 from collections import Counter, OrderedDict
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from .address import address_sort_key, normalize_tags, parse_address
 from .canonical import sha256_hex, utc_now
@@ -176,6 +177,15 @@ ADDRESS_BOOST_SECTION = 0.18
 ADDRESS_BOOST_EXACT = 0.35
 TAG_BOOST_EACH = 0.12
 TAG_BOOST_CAP = 0.36
+
+#: WORK051/U-06 score modes for combining text with address/tag boosts.
+#: ``additive`` is the historical formula (text + boosts, byte-identical).
+#: ``gated`` applies boosts only when the text component clears the
+#: search floor (default 0.05), so hints can never manufacture a hit.
+#: ``multiplicative`` scales text: ``text * (1 + address + tag)`` -- a
+#: zero-text hit stays zero under every hint.
+SCORE_MODES = ("additive", "gated", "multiplicative")
+SCORE_MODE_FLOOR = 0.05
 
 #: Char-n-gram fallback: a weak lexical query also scores on character shape.
 #: The gate is 0.15 rather than 0.20 because 0.20 touches a live score (the
@@ -320,10 +330,13 @@ __all__ = [
     "HASHING_NGRAM_SIZE",
     "HybridScorer",
     "HashingVectorScorer",
+    "LatentScorer",
     "IndexCache",
     "NeedQuery",
     "Scored",
     "Scorer",
+    "SCORE_MODES",
+    "SCORE_MODE_FLOOR",
     "TfidfIndex",
     "TfidfScorer",
     "build_vectors",
@@ -683,7 +696,7 @@ def _fingerprint_from_documents(documents: list[Entry], texts: list[str]) -> str
     instead of rendering every document a second time.
     """
     rows: list[str] = []
-    for entry, text in zip(documents, texts):
+    for entry, text in zip(documents, texts, strict=False):
         # An unsealed entry (scratch/test) has no content hash yet, so its
         # document text stands in -- still an exact identity for scoring.
         identity = entry.content_hash or sha256_hex(text)
@@ -760,12 +773,13 @@ def _corpus_from_entries(
     if default_path:
         # Historical path: texts are already the weighted documents, so
         # tokenize them directly (byte-identical scores).
-        tokenized = list(zip(addresses, [tokenize(text) for text in texts]))
+        tokenized = list(zip(addresses, [tokenize(text) for text in texts], strict=False))
     else:
         tokenized = list(
             zip(
                 addresses,
                 [_weighted_tokens(document, weights, stem) for document in documents],
+                strict=False,
             )
         )
     vocabulary, vectors, idf, document_frequency = _build_index_from_tokenized(tokenized)
@@ -1140,7 +1154,7 @@ def _hashing_vector(
 
 def _cosine_bounded(left: list[float], right: list[float]) -> float:
     """Cosine of two equal-length vectors, rescaled from [-1, 1] to [0, 1]."""
-    dot = sum(a * b for a, b in zip(left, right))
+    dot = sum(a * b for a, b in zip(left, right, strict=False))
     left_norm = math.sqrt(sum(a * a for a in left))
     right_norm = math.sqrt(sum(b * b for b in right))
     if left_norm <= 0.0 or right_norm <= 0.0:
@@ -1325,7 +1339,7 @@ class HybridScorer:
         lexical_scores = self.lexical_scorer().score(corpus, query_tokens)
         hashing_scores = self.hashing_scorer().score(corpus, query_tokens)
         blended: list[float] = []
-        for lexical_score, hashing_score in zip(lexical_scores, hashing_scores):
+        for lexical_score, hashing_score in zip(lexical_scores, hashing_scores, strict=False):
             blended.append(
                 min(
                     1.0,
@@ -1339,6 +1353,134 @@ class HybridScorer:
         return blended
 
 
+@dataclass
+class LatentScorer:
+    """Corpus-learned PMI-expansion scorer (WORK053b, ``"latent"``).
+
+    Stdlib-only semantic stand-in behind the :class:`Scorer` protocol,
+    built by the owner-go ruling for the optional embedding slot: no
+    model artifact, no network, no third-party dependency.  For each
+    query term, the corpus's own document co-occurrence supplies
+    positively-associated terms (PMI > 0, top ``top_k`` per term); the
+    query vector is expanded with those associates at
+    ``expansion_weight`` and scored by TF-IDF cosine against each
+    document.  Terms that never co-occur with query terms contribute
+    nothing, so paraphrases sharing *associated* vocabulary (learned
+    from the corpus itself) can match where exact TF-IDF cannot.
+
+    Opt-in only: the shipped default remains plain ``"tfidf"``
+    byte-identical.  Association tables are memoized per corpus
+    fingerprint on this instance.
+    """
+
+    name: str = "latent"
+    top_k: int = 8
+    expansion_weight: float = 0.5
+    _cache: dict[str, dict[str, dict[str, float]]] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.top_k, bool) or not isinstance(self.top_k, int) or self.top_k < 0:
+            raise ValidationError(
+                f"LatentScorer.top_k: expected a non-negative integer, got {self.top_k!r}"
+            )
+        if (
+            isinstance(self.expansion_weight, bool)
+            or not isinstance(self.expansion_weight, (int, float))
+            or not math.isfinite(float(self.expansion_weight))
+            or not 0.0 <= float(self.expansion_weight) <= 1.0
+        ):
+            raise ValidationError(
+                "LatentScorer.expansion_weight: expected a number in [0, 1]"
+            )
+        self.expansion_weight = float(self.expansion_weight)
+
+    def associations(self, corpus: Corpus) -> dict[str, dict[str, float]]:
+        """Return memoized term -> {associate: normalized PMI weight}."""
+        key = corpus.fingerprint
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        table = _association_table(corpus, self.top_k)
+        self._cache[key] = table
+        return table
+
+    def score(self, corpus: Corpus, query_tokens: list[str]) -> list[float]:
+        """TF-IDF cosine of the PMI-expanded query against each document."""
+        if corpus.total == 0:
+            return []
+        counts = Counter(token for token in query_tokens if token in corpus.idf)
+        weights: dict[str, float] = {}
+        for term, count in sorted(counts.items()):
+            term_idf = corpus.idf[term]
+            if term_idf > 0.0:
+                weights[term] = float(count) * term_idf
+        if self.expansion_weight > 0.0 and self.top_k > 0:
+            table = self.associations(corpus)
+            for term in list(counts):
+                for associate, assoc_weight in table.get(term, {}).items():
+                    assoc_idf = corpus.idf.get(associate, 0.0)
+                    if assoc_idf > 0.0:
+                        weights[associate] = weights.get(associate, 0.0) + (
+                            self.expansion_weight * assoc_weight * assoc_idf
+                        )
+        norm = math.sqrt(sum(w * w for w in weights.values()))
+        if norm <= 0.0:
+            return [0.0] * corpus.total
+        normalized = {term: w / norm for term, w in weights.items()}
+        scores: list[float] = []
+        for address in corpus.addresses:
+            vector = corpus.vectors.get(address, {})
+            total = sum(normalized[term] * vector.get(term, 0.0) for term in normalized)
+            scores.append(min(1.0, max(0.0, total)))
+        return scores
+
+
+def _association_table(corpus: Corpus, top_k: int) -> dict[str, dict[str, float]]:
+    co = _cooccurrence_counts(corpus)
+    table: dict[str, dict[str, float]] = {}
+    for term, row in co.items():
+        normalized = _association_row(corpus, term, row, top_k)
+        if normalized is not None:
+            table[term] = normalized
+    return table
+
+
+def _cooccurrence_counts(corpus: Corpus) -> dict[str, Counter[str]]:
+    co: dict[str, Counter[str]] = {}
+    for tokens in corpus.tokens:
+        unique = set(tokens)
+        for term in unique:
+            row = co.setdefault(term, Counter())
+            for other in unique:
+                if other != term:
+                    row[other] += 1
+    return co
+
+
+def _association_row(
+    corpus: Corpus, term: str, row: Counter[str], top_k: int
+) -> dict[str, float] | None:
+    total = max(1, corpus.total)
+    df = corpus.document_frequency
+    scored: list[tuple[float, str]] = []
+    p_term = df.get(term, 0) / total
+    if p_term <= 0:
+        return None
+    for other, both in row.items():
+        p_other = df.get(other, 0) / total
+        if p_other <= 0:
+            continue
+        pmi = math.log((both / total) / (p_term * p_other))
+        if pmi > 0.0:
+            scored.append((pmi, other))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    top = scored[:top_k]
+    if top:
+        peak = top[0][0] or 1.0
+        return {other: pmi / peak for pmi, other in top}
+    return None
+
+
 DEFAULT_SCORER = TfidfScorer()
 
 _SCORERS: dict[str, Callable[[], Scorer]] = {
@@ -1347,6 +1489,7 @@ _SCORERS: dict[str, Callable[[], Scorer]] = {
     "bm25": BM25Scorer,
     "hashing": HashingVectorScorer,
     "hybrid": HybridScorer,
+    "latent": LatentScorer,
 }
 
 
@@ -1391,6 +1534,7 @@ def _validate_search_args(query, k, min_text_score) -> float:
     return floor
 
 
+
 class TfidfIndex:
     """An in-memory lexical index over a fixed set of entries.
 
@@ -1415,10 +1559,16 @@ class TfidfIndex:
         sublinear: bool = False,
         field_weights: dict[str, float] | None = None,
         stem: bool = False,
+        score_mode: str = "additive",
     ) -> None:
         """Store the entries; corpora are cached by fingerprint."""
         _validate_bool(sublinear, "sublinear")
         _validate_bool(stem, "stem")
+        if score_mode not in SCORE_MODES:
+            raise ValidationError(
+                f"TfidfIndex.score_mode: expected one of {SCORE_MODES}, got {score_mode!r}"
+            )
+        self._score_mode = score_mode
         self._entries = _unique_entries(entries)
         self._addresses = {entry.address: parse_address(entry.address) for entry in self._entries}
         if scorer is None and sublinear:
@@ -1448,6 +1598,11 @@ class TfidfIndex:
     def scorer(self) -> Scorer:
         """Return the default scorer."""
         return self._scorer
+
+    @property
+    def score_mode(self) -> str:
+        """Return this index's default boost-combination mode (WORK051)."""
+        return self._score_mode
 
     @property
     def sublinear(self) -> bool:
@@ -1606,10 +1761,23 @@ class TfidfIndex:
             text_scores = self._ngram_scores(corpus, need_text, text_scores)
         return text_scores
 
-    def _score_hits(self, eligible, text_scores, *, query_address, query_tags, min_text_score) -> list[Scored]:
-        """Clamp text, apply boosts/floor, and assemble Scored hits."""
+    def _score_hits(self, eligible, text_scores, *, query_address, query_tags, min_text_score, score_mode: str = "additive") -> list[Scored]:
+        """Clamp text, apply boosts/floor, and assemble Scored hits.
+
+        WORK051 score modes: ``additive`` (historical ``text + boosts``);
+        ``gated`` (boosts count only when ``text >= max(min_text_score,
+        SCORE_MODE_FLOOR)``, and sub-floor hits are dropped); and
+        ``multiplicative`` (``text * (1 + address + tag)``, so a hint-only
+        hit stays at zero).  Components always record the raw boost
+        values so the arithmetic stays inspectable in every mode.
+        """
+        if score_mode not in SCORE_MODES:
+            raise ValidationError(
+                f"search: score_mode must be one of {SCORE_MODES}, got {score_mode!r}"
+            )
+        floor = max(float(min_text_score), SCORE_MODE_FLOOR) if score_mode == "gated" else float(min_text_score)
         scored: list[Scored] = []
-        for entry, text in zip(eligible, text_scores):
+        for entry, text in zip(eligible, text_scores, strict=False):
             text = min(1.0, max(0.0, text))
 
             address_boost = (
@@ -1620,14 +1788,26 @@ class TfidfIndex:
             shared_tags = len(query_tags.intersection(entry.tags))
             tag_boost = min(TAG_BOOST_EACH * shared_tags, TAG_BOOST_CAP)
 
-            if text <= 0.0 and address_boost <= 0.0 and tag_boost <= 0.0:
-                continue
-            if text < min_text_score:
-                continue
+            if score_mode == "multiplicative":
+                if text <= 0.0:
+                    continue
+                if text < min_text_score:
+                    continue
+                total = text * (1.0 + address_boost + tag_boost)
+            elif score_mode == "gated":
+                if text < floor:
+                    continue
+                total = text + address_boost + tag_boost
+            else:
+                if text <= 0.0 and address_boost <= 0.0 and tag_boost <= 0.0:
+                    continue
+                if text < min_text_score:
+                    continue
+                total = text + address_boost + tag_boost
             scored.append(
                 Scored(
                     entry=entry,
-                    score=text + address_boost + tag_boost,
+                    score=total,
                     components={"text": text, "address": address_boost, "tag": tag_boost},
                 )
             )
@@ -1643,6 +1823,7 @@ class TfidfIndex:
         min_text_score: float = 0.0,
         now: str | None = None,
         scorer: "Scorer | str | None" = None,
+        score_mode: str | None = None,
     ) -> list[Scored]:
         """Return the best ``k`` entries for ``query``, best first.
 
@@ -1692,6 +1873,7 @@ class TfidfIndex:
         scored = self._score_hits(
             eligible, text_scores, query_address=query_address,
             query_tags=query_tags, min_text_score=min_text_score,
+            score_mode=self._score_mode if score_mode is None else score_mode,
         )
 
         scored.sort(key=lambda hit: (-hit.score, address_sort_key(hit.entry.address)))
@@ -1718,7 +1900,7 @@ class TfidfIndex:
             return lexical
         query_vector = {gram: count / norm for gram, count in query_grams.items()}
         blended: list[float] = []
-        for lexical_score, document in zip(lexical, corpus.ngram_vectors()):
+        for lexical_score, document in zip(lexical, corpus.ngram_vectors(), strict=False):
             overlap = sum(
                 query_vector.get(gram, 0.0) * weight for gram, weight in document.items()
             )

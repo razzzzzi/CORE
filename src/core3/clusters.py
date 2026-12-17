@@ -35,8 +35,8 @@ from __future__ import annotations
 import hashlib
 import math
 import random
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Callable, Iterable
 
 from .address import address_sort_key, parse_address
 from .errors import ValidationError
@@ -307,48 +307,76 @@ def _compute_metrics(
     silhouette is computed over a deterministic evenly spaced subsample of the
     sorted points (capped/sampled, documented in the module docstring).
     """
-    inertia = 0.0
-    for address, vector in zip(addresses, docs):
-        inertia += _distance_sq(vector, centroids[assignments[address]])
-
+    inertia = _cluster_inertia(addresses, docs, assignments, centroids)
     if cluster_count < 2 or not assignments:
         return inertia, None
+    members, sampled = _silhouette_members_and_sample(addresses, assignments, cluster_count)
+    scores = [
+        score
+        for score in (
+            _silhouette_point_score(position, addresses, docs, assignments, members)
+            for position in sampled
+        )
+        if score is not None
+    ]
+    if not scores:
+        return inertia, None
+    return inertia, sum(scores) / len(scores)
 
+
+def _cluster_inertia(
+    addresses: list[str],
+    docs: list[dict[str, float]],
+    assignments: dict[str, int],
+    centroids: list[dict[str, float]],
+) -> float:
+    inertia = 0.0
+    for address, vector in zip(addresses, docs, strict=False):
+        inertia += _distance_sq(vector, centroids[assignments[address]])
+    return inertia
+
+
+def _silhouette_members_and_sample(
+    addresses: list[str], assignments: dict[str, int], cluster_count: int
+) -> tuple[dict[int, list[int]], list[int]]:
     members: dict[int, list[int]] = {cluster: [] for cluster in range(cluster_count)}
     for position, address in enumerate(addresses):
         members[assignments[address]].append(position)
-
     sampled = list(range(len(addresses)))
     if len(sampled) > SILHOUETTE_MAX_POINTS:
         step = len(sampled) / SILHOUETTE_MAX_POINTS
         sampled = [int(i * step) for i in range(SILHOUETTE_MAX_POINTS)]
+    return members, sampled
 
-    scores: list[float] = []
-    for position in sampled:
-        own = assignments[addresses[position]]
-        own_members = members[own]
-        if len(own_members) < 2:
+
+def _silhouette_point_score(
+    position: int,
+    addresses: list[str],
+    docs: list[dict[str, float]],
+    assignments: dict[str, int],
+    members: dict[int, list[int]],
+) -> float | None:
+    own = assignments[addresses[position]]
+    own_members = members[own]
+    if len(own_members) < 2:
+        return None
+    vector = docs[position]
+    a_value = sum(
+        _distance_sq(vector, docs[other]) for other in own_members if other != position
+    ) / (len(own_members) - 1)
+    b_value: float | None = None
+    for cluster, cluster_members in members.items():
+        if cluster == own or not cluster_members:
             continue
-        vector = docs[position]
-        a_value = sum(
-            _distance_sq(vector, docs[other]) for other in own_members if other != position
-        ) / (len(own_members) - 1)
-        b_value: float | None = None
-        for cluster, cluster_members in members.items():
-            if cluster == own or not cluster_members:
-                continue
-            mean_distance = sum(
-                _distance_sq(vector, docs[other]) for other in cluster_members
-            ) / len(cluster_members)
-            if b_value is None or mean_distance < b_value:
-                b_value = mean_distance
-        if b_value is None:
-            continue
-        denominator = max(a_value, b_value)
-        scores.append(0.0 if denominator <= 0.0 else (b_value - a_value) / denominator)
-    if not scores:
-        return inertia, None
-    return inertia, sum(scores) / len(scores)
+        mean_distance = sum(
+            _distance_sq(vector, docs[other]) for other in cluster_members
+        ) / len(cluster_members)
+        if b_value is None or mean_distance < b_value:
+            b_value = mean_distance
+    if b_value is None:
+        return None
+    denominator = max(a_value, b_value)
+    return 0.0 if denominator <= 0.0 else (b_value - a_value) / denominator
 
 
 def _validate_method(method: str) -> str:
@@ -509,7 +537,7 @@ def _cut_assignments(addresses, docs, clusters, member_key, cluster_count):
             assignments[addresses[position]] = cluster
     centroids = _mean_centroids(
         addresses,
-        {address: vector for address, vector in zip(addresses, docs)},
+        {address: vector for address, vector in zip(addresses, docs, strict=False)},
         assignments,
         cluster_count,
     )
@@ -802,6 +830,28 @@ def stability(
     draw different subsamples.  An empty baseline cluster scores ``1.0``.
     Returns ``{}`` for empty input.
     """
+    baseline, documents, run_count = _stability_inputs(entries, k=k, seed=seed, reps=reps, method=method)
+    if baseline is None:
+        return {}
+    total = len(documents)
+    sample_size = min(total, max(1, int(round(STABILITY_FRACTION * total))))
+    jaccard_sums: dict[int, float] = {cluster: 0.0 for cluster in range(run_count)}
+    for rep in range(reps):
+        _stability_rep_scores(
+            baseline, documents, seed=seed, rep=rep, sample_size=sample_size,
+            run_count=run_count, method=method, jaccard_sums=jaccard_sums,
+        )
+    return {cluster: total_score / reps for cluster, total_score in jaccard_sums.items()}
+
+
+def _stability_inputs(
+    entries: Iterable[Entry],
+    *,
+    k: int | None,
+    seed: int,
+    reps: int,
+    method: str,
+) -> tuple[Any, list, int]:
     method = _validate_method(method)
     seed = _validate_seed(seed)
     if isinstance(reps, bool) or not isinstance(reps, int) or reps < 1:
@@ -809,40 +859,51 @@ def stability(
     documents = _unique_sorted(entries)
     total = len(documents)
     if total == 0:
-        return {}
+        return None, documents, 0
     baseline = recluster(documents, k=k, seed=seed, method=method)
     run_count = baseline.k
     if run_count <= 0:
-        return {}
-    sample_size = min(total, max(1, int(round(STABILITY_FRACTION * total))))
-    jaccard_sums: dict[int, float] = {cluster: 0.0 for cluster in range(run_count)}
-    for rep in range(reps):
-        rng = _seeded_rng(seed, "stability", f"rep={rep}", f"n={total}")
-        sample = rng.sample(documents, sample_size)
-        rerun = recluster(sample, k=run_count, seed=seed, method=method)
-        sample_addresses = {entry.address for entry in sample}
-        rerun_groups: dict[int, set[str]] = {}
-        for address, cluster in rerun.assignments.items():
-            rerun_groups.setdefault(cluster, set()).add(address)
-        for cluster in range(run_count):
-            members = {
-                address
-                for address in baseline.labels.get(cluster, [])
-                if address in sample_addresses
-            }
-            if not members:
-                jaccard_sums[cluster] += 1.0
+        return None, documents, run_count
+    return baseline, documents, run_count
+
+
+def _stability_rep_scores(
+    baseline: Any,
+    documents: list,
+    *,
+    seed: int,
+    rep: int,
+    sample_size: int,
+    run_count: int,
+    method: str,
+    jaccard_sums: dict[int, float],
+) -> None:
+    total = len(documents)
+    rng = _seeded_rng(seed, "stability", f"rep={rep}", f"n={total}")
+    sample = rng.sample(documents, sample_size)
+    rerun = recluster(sample, k=run_count, seed=seed, method=method)
+    sample_addresses = {entry.address for entry in sample}
+    rerun_groups: dict[int, set[str]] = {}
+    for address, cluster in rerun.assignments.items():
+        rerun_groups.setdefault(cluster, set()).add(address)
+    for cluster in range(run_count):
+        members = {
+            address
+            for address in baseline.labels.get(cluster, [])
+            if address in sample_addresses
+        }
+        if not members:
+            jaccard_sums[cluster] += 1.0
+            continue
+        best = 0.0
+        for group in rerun_groups.values():
+            union = members | group
+            if not union:
                 continue
-            best = 0.0
-            for group in rerun_groups.values():
-                union = members | group
-                if not union:
-                    continue
-                score = len(members & group) / len(union)
-                if score > best:
-                    best = score
-            jaccard_sums[cluster] += best
-    return {cluster: total_score / reps for cluster, total_score in jaccard_sums.items()}
+            score = len(members & group) / len(union)
+            if score > best:
+                best = score
+        jaccard_sums[cluster] += best
 
 
 def _assign_added_to_nearest(model: ClusterModel, added: list[str], vectors: dict, assignments: dict[str, int]) -> None:

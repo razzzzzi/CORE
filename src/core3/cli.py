@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import cmd
+import contextvars
 import dataclasses
 import hashlib
 import io
@@ -42,17 +43,29 @@ import shlex
 import shutil
 import sys
 import zipfile
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
-from . import __version__
-from .bootstrap import INDEX_JSON_NAME, INDEX_MD_NAME, index_diff
-from .bootstrap import bootstrap as bootstrap_registry
-from .bootstrap import write_index
-from .canonical import canonical_bytes, canonical_json, sha256_hex, strict_loads, utc_now
+from ._version import __version__
+from .bootstrap import INDEX_JSON_NAME, INDEX_MD_NAME, bootstrap as bootstrap_registry, write_index
+from .canonical import canonical_bytes, canonical_json, estimate_tokens, sha256_hex, strict_loads, utc_now
 from .errors import Core3Error, IntegrityError, NotFoundError, ValidationError
-from .migrate import migrate_all, migrate_index, migrate_predictor, migrate_registry
 from .metrics import measure as measure_records
+from .migrate import migrate_all, migrate_index, migrate_predictor, migrate_registry
 from .models import Entry
+from .pointer import (
+    POINTER_INDEX_NAME,
+    PointerTo,
+    build_pointer_index,
+    deref_pointer,
+    diff_pointer_indexes,
+    explain_pointer,
+    gc_pointer_index,
+    load_pointer_index,
+    migrate_pointer_index,
+    verify_pointer,
+    write_pointer_index,
+)
 from .preconstruct import (
     DEFAULT_MIN_TEXT_SCORE,
     admit_scored_hits,
@@ -61,7 +74,7 @@ from .preconstruct import (
 )
 from .predictor import NeedPredictor
 from .registry import ED25519_METHOD, HMAC_METHOD, KEY_FILE, Registry, generate_key, load_key, sign_entry
-from .store import RegistryStore
+from .store import RegistryStore, atomic_write_bytes
 from .workflow import describe_workflow, induce_workflow
 
 JsonFlag = bool
@@ -168,9 +181,63 @@ def _load_key_if_present(root: pathlib.Path) -> bytes | None:
     return None
 
 
+#: Reuse holder installed by the REPL.  It is a one-key dict so that "caching
+#: is on" and "here is the cached registry" are a single atomic fact: a plain
+#: ``None`` default means every non-REPL path is untouched.
+_REPL_REGISTRY: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "core3_repl_registry", default=None
+)
+
+#: Files whose content decides whether a cached ``Registry`` is still valid.
+_REGISTRY_FILES = ("registry/registry.json", "registry/events.jsonl")
+
+
+def _registry_signature(root: pathlib.Path) -> tuple:
+    """Exact content fingerprint of the on-disk registry.
+
+    Hashing beats stat fingerprinting here.  A size+mtime key has a real blind
+    spot: measured 2026-12-28, **5 of 20** same-size rewrites inside one
+    timestamp tick left both numbers unchanged, so a cached ``Registry`` could
+    serve stale data.  Content hashing has no such window, and it is cheap
+    relative to what it saves: reading and blake2b-ing both files costs
+    ~16.7ms against the ~1,100ms event-log replay that ``Registry.open``
+    performs -- 1.5% overhead for exact invalidation.
+
+    The registry is small (a few MB) and read-only here, so a full read is
+    simpler and safer than any cleverness about which byte ranges changed.
+    """
+    digest = hashlib.blake2b(digest_size=16)
+    for name in _REGISTRY_FILES:
+        path = root / name
+        try:
+            digest.update(path.read_bytes())
+        except OSError:
+            digest.update(b"\x00missing\x00")
+        digest.update(b"\x00")
+    return digest.hexdigest()
+
+
 def _open_registry(root: pathlib.Path) -> Registry:
-    """Open an existing registry with its local key when present."""
-    return Registry.open(root, key=_load_key_if_present(root))
+    """Open an existing registry with its local key when present.
+
+    Inside the REPL the open registry is reused while its on-disk signature is
+    unchanged.  Measured 2026-12-28: ``Registry.open`` costs ~1.1-1.2s against
+    the live 2,078-event log (``registry.py:932 _load`` replays it), and the
+    REPL re-dispatched through the full parser on every line, so four read-only
+    commands cost ~4.6s of pure reload.  The cache is keyed on the signature,
+    so an external append still forces a fresh load; every non-REPL path leaves
+    the contextvar at ``None`` and behaves exactly as before.
+    """
+    signature = _registry_signature(root)
+    holder = _REPL_REGISTRY.get()
+    if holder is not None:
+        if holder.get("root") == root and holder.get("signature") == signature:
+            return holder["registry"]
+    registry = Registry.open(root, key=_load_key_if_present(root))
+    if holder is not None:
+        holder.clear()
+        holder.update(root=root, signature=signature, registry=registry)
+    return registry
 
 
 def _root_arg(value: str | None) -> pathlib.Path:
@@ -199,11 +266,15 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "init --force refuses to discard a non-empty registry; "
                 "remove the registry/ directory manually to start over"
             )
-    registry = Registry.init(root, key=_load_key_if_present(root))
+    registry = Registry.init(
+        root, key=_load_key_if_present(root),
+        blob_refs=bool(getattr(args, "blob_refs", False)),
+    )
     summary = {
         "root": str(root),
         "entries": len(registry.entries),
         "snapshot_hash": registry.snapshot_hash,
+        "blob_refs": bool(getattr(args, "blob_refs", False)),
     }
     if args.json:
         _print_json(summary)
@@ -212,10 +283,57 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _export_archive_bytes(
+    store: RegistryStore,
+    root: pathlib.Path,
+    key: Any,
+    snapshot_hash: str,
+) -> bytes:
+    """Build the export archive bytes under an already-held store lock."""
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name in _EXPORT_REGISTRY_FILES:
+            member = store.registry_dir / name
+            if member.exists():
+                zf.writestr(f"registry/{name}", member.read_bytes())
+        blobs_dir = store.registry_dir / "blobs"
+        if blobs_dir.is_dir():
+            for blob_path in sorted(blobs_dir.rglob("*")):
+                if blob_path.is_file():
+                    arcname = "registry/" + blob_path.relative_to(store.registry_dir).as_posix()
+                    zf.writestr(arcname, blob_path.read_bytes())
+        for name in _EXPORT_INDEX_FILES:
+            member = root / name
+            if member.exists():
+                zf.writestr(name, member.read_bytes())
+        manifest = {
+            "schema": _EXPORT_SCHEMA,
+            "exported_at": utc_now(),
+            "snapshot_hash": snapshot_hash,
+            "key_fingerprint": _key_fingerprint(key),
+            "has_key": key is not None,
+        }
+        zf.writestr("manifest.json", canonical_bytes(manifest))
+    return archive.getvalue()
+
+
+def _export_summary(out_path: pathlib.Path, snapshot_hash: str, key: Any, data: bytes) -> dict:
+    return {
+        "out": str(out_path),
+        "snapshot_hash": snapshot_hash,
+        "key_fingerprint": _key_fingerprint(key),
+        "has_key": key is not None,
+        "bytes": len(data),
+    }
+
+
 def cmd_bootstrap(args: argparse.Namespace) -> int:
     """Run the seed -> registry -> index pipeline under ``--root``."""
     seed = getattr(args, "seed", None)
-    result = bootstrap_registry(_root_arg(args.root), seed_file=seed)
+    result = bootstrap_registry(
+        _root_arg(args.root), seed_file=seed,
+        blob_refs=bool(getattr(args, "blob_refs", False)),
+    )
     if args.json:
         _print_json(result)
     else:
@@ -245,7 +363,11 @@ def _warn_hint_only_top(payload: list[dict]) -> None:
 
 
 def _project_get_payload(payload: list[dict], *, brief: bool, fields) -> list[dict]:
-    """Audit F-02 projections: brief rows or field-selected rows (default full)."""
+    """Audit F-02 projections: brief rows or field-selected rows.
+
+    Default is the brief projection (audit F-03/U-02a): full entries
+    only via ``--full`` or an explicit ``--fields`` selection.
+    """
     if brief:
         return [
             _brief_entry(item["address"], item["score"], item["components"], item["entry"])
@@ -279,6 +401,40 @@ def _project_get_payload(payload: list[dict], *, brief: bool, fields) -> list[di
     return projected
 
 
+def _effective_min_text(args: argparse.Namespace) -> float:
+    """Resolve the text-score floor for ``get``/``context`` (WORK035/U-05).
+
+    ``--allow-hint-only`` restores the legacy floor of 0.0.  An explicit
+    ``--min-text`` wins; otherwise the default is
+    ``DEFAULT_MIN_TEXT_SCORE`` (0.05), so a hit whose text component is
+    zero never survives on address/tag boosts alone.  A missing
+    attribute (direct-Namespace callers) keeps the legacy 0.0.
+    """
+    if getattr(args, "allow_hint_only", False):
+        return 0.0
+    if not hasattr(args, "min_text"):
+        return 0.0
+    value = getattr(args, "min_text")
+    return float(DEFAULT_MIN_TEXT_SCORE) if value is None else float(value)
+
+
+def _get_brief(args: argparse.Namespace, fields) -> bool:
+    """Resolve brief-vs-full for ``get`` (WORK036/U-02a).
+
+    Tri-state ``--brief``/``--full``: ``True`` (``--brief``) or the
+    argparse default ``None`` selects the brief projection;
+    ``False`` (``--full``) and a missing attribute (legacy
+    direct-Namespace callers) select full entries.  ``--fields``
+    governs unless ``--brief`` was explicitly requested.
+    """
+    brief = getattr(args, "brief", False)
+    if fields:
+        if brief is True:
+            raise ValidationError("--brief and --fields are mutually exclusive")
+        return False
+    return brief is None or bool(brief)
+
+
 def cmd_get(args: argparse.Namespace) -> int:
     """Semantic retrieval: ``registry.get(NEED, ...)``."""
     root = _root_arg(args.root)
@@ -290,12 +446,12 @@ def cmd_get(args: argparse.Namespace) -> int:
         tags=_parse_addresses(args.tags),
         include_pending=args.include_pending,
         include_expired=args.include_expired,
-        min_text_score=getattr(args, "min_text", 0.0) or 0.0,
+        min_text_score=_effective_min_text(args),
+        score_mode=getattr(args, "score_mode", "additive") or "additive",
+        scorer=getattr(args, "scorer", None) or None,
     )
-    brief = bool(getattr(args, "brief", False))
     fields = _parse_fields(getattr(args, "fields", None))
-    if brief and fields:
-        raise ValidationError("--brief and --fields are mutually exclusive")
+    brief = _get_brief(args, fields)
     payload = [
         {
             "address": hit.entry.address,
@@ -306,7 +462,7 @@ def cmd_get(args: argparse.Namespace) -> int:
         for hit in hits
     ]
     _warn_hint_only_top(payload)
-    # Audit F-02: opt-in compact projections. Default stays full entries.
+    # Audit F-02/F-03: brief projection by default; --full opts back in.
     payload = _project_get_payload(payload, brief=brief, fields=fields)
     if args.json:
         _print_json(payload)
@@ -324,45 +480,197 @@ def cmd_get(args: argparse.Namespace) -> int:
     return 0
 
 
-def _fit_context_pack(need: str, briefs: list[dict], *, budget_tokens: int) -> dict:
-    """Assemble the ``core3.context/1`` pack, dropping lowest-ranked to fit.
+def _knapsack_select(
+    values: list[float],
+    costs: list[int],
+    *,
+    capacity: int,
+    mandatory: set[int],
+) -> list[int]:
+    """Select indices maximizing value under ``capacity`` (0/1 knapsack).
 
-    Budget fitting measures the FINAL pack shape (with meta size fields
-    filled to a fixed point), never a bare underestimate.  The top hit
-    is always kept; ``over_budget`` reports honestly when even the
-    1-hit pack exceeds the budget.
+    Mandatory indices are always selected by the caller when they fit;
+    this helper returns them even if their summed cost exceeds the
+    capacity so the caller can report ``over_budget`` honestly.
+    Deterministic: items are considered in input order and a candidate
+    replaces the incumbent only on a strictly greater value.
+    """
+    mandatory = set(mandatory)
+    base_cost = sum(costs[i] for i in mandatory)
+    if base_cost > capacity:
+        return sorted(mandatory)
+    remaining = capacity - base_cost
+    # Items with non-positive cost and positive value are always worth it.
+    free = {
+        i
+        for i in range(len(values))
+        if i not in mandatory and costs[i] <= 0 and values[i] > 0
+    }
+    selected = set(mandatory) | free
+    best = [0.0] * (remaining + 1)
+    choice: list[tuple[int, ...]] = [()] * (remaining + 1)
+    for i in range(len(values)):
+        if i in selected:
+            continue
+        c = int(costs[i])
+        v = float(values[i])
+        if c <= 0 or v <= 0:
+            continue
+        for b in range(remaining, c - 1, -1):
+            candidate = best[b - c] + v
+            if candidate > best[b] + 1e-12:
+                best[b] = candidate
+                choice[b] = choice[b - c] + (i,)
+    selected.update(choice[remaining])
+    return sorted(selected)
+
+
+def _fit_context_pack(
+    need: str,
+    briefs: list[dict],
+    *,
+    budget_tokens: int,
+    calibrated_tokens: bool = False,
+) -> dict:
+    """Assemble the ``core3.context/1`` pack by DP knapsack selection.
+
+    Optional hits are chosen by a 0/1 knapsack (value = score, cost =
+    marginal canonical bytes) instead of greedy lowest-ranked dropping
+    (audit F-05/U-03).  Budget fitting still measures the FINAL pack
+    shape (with meta size fields filled to a fixed point), never a bare
+    underestimate.  The top hit is always kept; ``over_budget`` reports
+    honestly when even the 1-hit pack exceeds the budget.
+
+    The budget remains a canonical-byte budget translated at build
+    time (``budget_tokens * 4``), preserving historical context
+    selection.  ``calibrated_tokens`` only adds calibrated estimates
+    to meta; it never changes selection or the default estimate.
     """
     budget_bytes = budget_tokens * 4
+    if not briefs:
+        return _context_final_pack(
+            need, [], budget_tokens, budget_bytes, len(briefs), calibrated_tokens
+        )
+    kept = _context_select_kept(briefs, budget_tokens, budget_bytes, calibrated_tokens, need)
+    return _context_final_pack(
+        need, kept, budget_tokens, budget_bytes, len(briefs), calibrated_tokens
+    )
 
-    def _pack(items: list[dict]) -> dict:
-        return {
-            "schema": "core3.context/1",
-            "need": need,
-            "hits": items,
-            "meta": {
-                "budget_tokens": budget_tokens,
-                "budget_bytes": budget_bytes,
-                "returned": len(items),
-                "candidates": len(briefs),
-            },
-        }
 
-    def _final_pack(items: list[dict]) -> dict:
-        """Pack with self-consistent size accounting fields filled in."""
-        pack = _pack(items)
-        for _ in range(4):
-            size = len(canonical_bytes(pack))
-            pack["meta"]["bytes"] = size
-            pack["meta"]["est_tokens"] = -(-size // 4)  # ceil(bytes/4)
-            pack["meta"]["over_budget"] = size > budget_bytes
-            if len(canonical_bytes(pack)) == size:
-                break
-        return pack
+def _context_pack_base(
+    need: str,
+    items: list[dict],
+    budget_tokens: int,
+    budget_bytes: int,
+    candidates: int,
+    calibrated_tokens: bool,
+) -> dict:
+    return {
+        "schema": "core3.context/1",
+        "need": need,
+        "hits": items,
+        "meta": {
+            "budget_tokens": budget_tokens,
+            "budget_bytes": budget_bytes,
+            "returned": len(items),
+            "candidates": candidates,
+            "token_estimator": "calibrated" if calibrated_tokens else "bytes4",
+        },
+    }
 
-    kept = list(briefs)
-    while len(kept) > 1 and len(canonical_bytes(_final_pack(kept))) > budget_bytes:
-        kept.pop()  # drop lowest-ranked first
-    return _final_pack(kept)
+
+def _context_final_pack(
+    need: str,
+    items: list[dict],
+    budget_tokens: int,
+    budget_bytes: int,
+    candidates: int,
+    calibrated_tokens: bool,
+) -> dict:
+    """Pack with self-consistent size accounting fields filled in."""
+    pack = _context_pack_base(
+        need, items, budget_tokens, budget_bytes, candidates, calibrated_tokens
+    )
+    for _ in range(4):
+        size = len(canonical_bytes(pack))
+        pack["meta"]["bytes"] = size
+        # ``bytes`` is retained as the historical canonical-byte
+        # measurement; ``measured_bytes`` makes that contract explicit.
+        pack["meta"]["measured_bytes"] = size
+        pack["meta"]["est_tokens"] = estimate_tokens(
+            canonical_bytes(pack), calibrated=calibrated_tokens
+        )
+        pack["meta"]["over_budget"] = size > budget_bytes
+        if len(canonical_bytes(pack)) == size:
+            break
+    return pack
+
+
+def _context_probe_capacity(
+    need: str,
+    mandatory_items: list[dict],
+    briefs: list[dict],
+    budget_tokens: int,
+    budget_bytes: int,
+    calibrated_tokens: bool,
+) -> int:
+    # Conservative envelope allowance: the non-hits bytes of the final
+    # pack at maximum digit widths (budget-sized counters, all
+    # candidates returned, ``over_budget: false``).  Optional capacity
+    # is what remains after the envelope and the mandatory hits array.
+    probe = _context_pack_base(
+        need, mandatory_items, budget_tokens, budget_bytes, len(briefs), calibrated_tokens
+    )
+    probe["meta"]["bytes"] = budget_bytes
+    probe["meta"]["measured_bytes"] = budget_bytes
+    probe["meta"]["est_tokens"] = budget_tokens
+    probe["meta"]["over_budget"] = False
+    probe["meta"]["returned"] = len(briefs)
+    envelope_bytes = len(canonical_bytes(probe)) - len(canonical_bytes(mandatory_items))
+    return budget_bytes - envelope_bytes - len(canonical_bytes(mandatory_items))
+
+
+def _context_select_kept(
+    briefs: list[dict],
+    budget_tokens: int,
+    budget_bytes: int,
+    calibrated_tokens: bool,
+    need: str,
+) -> list[dict]:
+    def final(items: list[dict]) -> dict:
+        return _context_final_pack(
+            need, items, budget_tokens, budget_bytes, len(briefs), calibrated_tokens
+        )
+
+    mandatory_items = [briefs[0]]
+    optional_capacity = _context_probe_capacity(
+        need, mandatory_items, briefs, budget_tokens, budget_bytes, calibrated_tokens
+    )
+    values = [float(item.get("score") or 0.0) for item in briefs]
+    # Marginal cost of joining the hits array: one comma plus the
+    # item's canonical bytes (mandatory block already accounted).
+    costs = [1 + len(canonical_bytes(item)) for item in briefs]
+    selected = _knapsack_select(
+        values, costs, capacity=optional_capacity, mandatory={0}
+    )
+    kept = [briefs[i] for i in selected]
+    # Exact-shape guard: drop lowest-ranked optional hits until the
+    # measured final pack fits (top hit always kept).
+    while len(kept) > 1 and len(canonical_bytes(final(kept))) > budget_bytes:
+        kept.pop()
+    # Post-fill: add back any skipped hit, in rank order, that the
+    # exact final shape admits (recovers conservative-envelope slack).
+    kept_set = {id(item) for item in kept}
+    for item in briefs:
+        if id(item) in kept_set:
+            continue
+        trial = sorted(
+            kept + [item], key=lambda row: briefs.index(row)
+        )
+        if len(canonical_bytes(final(trial))) <= budget_bytes:
+            kept = trial
+            kept_set.add(id(item))
+    return kept
 
 
 def cmd_context(args: argparse.Namespace) -> int:
@@ -371,8 +679,8 @@ def cmd_context(args: argparse.Namespace) -> int:
     Runs the same retrieval as ``get`` but emits the compact ``--brief``
     projection inside a pack envelope whose canonical-JSON size is
     capped at ``--budget`` *tokens* (estimated as bytes/4, the audit
-    token proxy).  Hits are score-ordered; the lowest-ranked brief
-    entries are dropped first until the pack fits.  The top hit is
+    token proxy).  Hits are score-ordered; optional hits are selected
+    by knapsack value (audit F-05/U-03) until the pack fits.  The top hit is
     always kept when the budget admits at least one entry, so a thin
     retrieval degrades to a 1-hit pack instead of an empty one.
     ``over_budget`` in the meta reports whether even the 1-hit pack
@@ -391,13 +699,20 @@ def cmd_context(args: argparse.Namespace) -> int:
         tags=_parse_addresses(getattr(args, "tags", None)),
         include_pending=getattr(args, "include_pending", False),
         include_expired=getattr(args, "include_expired", False),
-        min_text_score=getattr(args, "min_text", 0.0) or 0.0,
+        min_text_score=_effective_min_text(args),
+        score_mode=getattr(args, "score_mode", "additive") or "additive",
+        scorer=getattr(args, "scorer", None) or None,
     )
     briefs = [
         _brief_entry(hit.entry.address, hit.score, dict(hit.components), hit.entry.to_dict())
         for hit in hits
     ]
-    pack = _fit_context_pack(args.need, briefs, budget_tokens=budget_tokens)
+    pack = _fit_context_pack(
+        args.need,
+        briefs,
+        budget_tokens=budget_tokens,
+        calibrated_tokens=bool(getattr(args, "calibrated_tokens", False)),
+    )
     size_bytes = len(canonical_bytes(pack))
     if args.json:
         _print_json(pack)
@@ -414,6 +729,219 @@ def cmd_context(args: argparse.Namespace) -> int:
             f"{' OVER BUDGET' if pack['meta']['over_budget'] else ''}\n"
         )
     return 0
+
+
+def _pointer_predictor_evidence(root: pathlib.Path, address: str, tags: list[str]) -> dict[str, Any]:
+    """Load predictor evidence for one pointer target (cold = honest search)."""
+    state_path = root / "predictor.json"
+    if not state_path.exists():
+        return {"support": 0, "confidence": 0.0, "mode": "search"}
+    try:
+        predictor = NeedPredictor.load(state_path)
+        prediction = predictor.predict(address, tags=tags, top_k=1)
+    except Exception:  # noqa: BLE001 - predictor is advisory evidence; never block pointers
+        return {"support": 0, "confidence": 0.0, "mode": "search"}
+    return {
+        "support": int(prediction.support),
+        "confidence": float(prediction.confidence),
+        "mode": str(prediction.mode),
+    }
+
+
+def _pointer_with_evidence(root: pathlib.Path, pointer: PointerTo) -> PointerTo:
+    evidence = _pointer_predictor_evidence(root, pointer.address, [])
+    return dataclasses.replace(pointer, evidence=evidence)
+
+
+def _find_pointer(index, address: str) -> PointerTo:
+    for pointer in index.pointers:
+        if pointer.address == address:
+            return pointer
+    raise NotFoundError(f"no pointer for address {address}")
+
+
+def _load_or_build_pointer_index(args: argparse.Namespace, registry: Registry, mode_hint: str) -> Any:
+    path = getattr(args, "index_file", None)
+    if path:
+        return load_pointer_index(pathlib.Path(path))
+    needs = list(getattr(args, "needs", []) or [])
+    if getattr(args, "need", None):
+        needs = [str(args.need)] + needs
+    if not needs:
+        needs = [mode_hint] if mode_hint else ["append-only registry version ttl human verify"]
+    address_hint = getattr(args, "address", None)
+    if getattr(args, "deref", False) and mode_hint:
+        address_hint = mode_hint
+    return build_pointer_index(
+        registry,
+        needs,
+        k=int(getattr(args, "k", 5) or 5),
+        budget_tokens=int(getattr(args, "budget", 1500) or 1500),
+        min_text_score=_effective_min_text(args),
+        score_mode=getattr(args, "score_mode", "additive") or "additive",
+        scorer=getattr(args, "scorer", None) or None,
+        address_hints={needs[0]: address_hint} if address_hint else None,
+        tag_hints={needs[0]: _parse_addresses(getattr(args, "tags", None))} if getattr(args, "tags", None) else None,
+        include_pending=bool(getattr(args, "include_pending", False)),
+        include_expired=bool(getattr(args, "include_expired", False)),
+        calibrated_tokens=bool(getattr(args, "calibrated_tokens", False)),
+    )
+
+
+def _pointer_gc_or_diff(args: argparse.Namespace, root: pathlib.Path, registry: Registry, mode_hint: str, emit: Callable[[Any], None]) -> int | None:
+    if getattr(args, "gc", False):
+        index = _load_or_build_pointer_index(args, registry, mode_hint)
+        report = gc_pointer_index(
+            index,
+            registry,
+            now=getattr(args, "now", None),
+            dry_run=not bool(getattr(args, "apply", False)),
+        )
+        emit(report.to_dict())
+        return 0
+    if getattr(args, "diff", False):
+        diff_args = list(getattr(args, "diff", []) or [])
+        if len(diff_args) != 2:
+            raise ValidationError("pointers --diff requires OLD and NEW pointer-index files")
+        old_index = load_pointer_index(pathlib.Path(diff_args[0]))
+        new_index = load_pointer_index(pathlib.Path(diff_args[1]))
+        emit(diff_pointer_indexes(old_index, new_index).to_dict())
+        return 0
+    return None
+
+
+def _pointer_explain_or_deref(args: argparse.Namespace, root: pathlib.Path, registry: Registry, mode_hint: str, emit: Callable[[Any], None]) -> int | None:
+    if getattr(args, "explain", False):
+        address = str(getattr(args, "explain"))
+        index = _load_or_build_pointer_index(args, registry, mode_hint)
+        pointer = _pointer_with_evidence(root, _find_pointer(index, address))
+        emit({
+            "explanation": explain_pointer(pointer, need=getattr(args, "need", None)),
+            "verdict": verify_pointer(pointer, registry, root=root, now=getattr(args, "now", None)),
+        })
+        return 0
+    if getattr(args, "deref", False):
+        address = mode_hint
+        if not address or address.startswith("--"):
+            raise ValidationError("pointers --deref requires an address")
+        index = _load_or_build_pointer_index(args, registry, mode_hint)
+        pointer = _find_pointer(index, address)
+        fields = None
+        if getattr(args, "fields", None):
+            fields = [part.strip() for part in str(args.fields).split(",") if part.strip()]
+        emit(deref_pointer(pointer, registry, root=root, fields=fields, allow_expired=bool(getattr(args, "allow_expired", False))))
+        return 0
+    return None
+
+
+def _pointer_pack_inputs(
+    args: argparse.Namespace, positional: list[str]
+) -> tuple[list[str], int]:
+    """Resolve default needs and validate the budget before any build work."""
+    needs = list(getattr(args, "needs", []) or [])
+    if getattr(args, "need", None):
+        needs = [str(args.need)] + needs
+    if not needs and positional:
+        needs = [str(positional[0])]
+    if not needs:
+        raise ValidationError("pointers: a need is required (positional NEED or --need)")
+    # Same explicit-None contract as ``context``: a supplied 0 must fail the
+    # gate instead of being silently replaced by the 1500 default.
+    raw_budget = getattr(args, "budget", 1500)
+    budget_tokens = 1500 if raw_budget is None else int(raw_budget)
+    if budget_tokens <= 0:
+        raise ValidationError("pointers: --budget must be a positive token count")
+    return needs, budget_tokens
+
+
+def _pointer_pack_index(
+    root: pathlib.Path,
+    registry: Registry,
+    args: argparse.Namespace,
+    needs: list[str],
+    budget_tokens: int,
+):
+    """Build the index and attach predictor evidence without changing hashes."""
+    index = build_pointer_index(
+        registry,
+        needs,
+        k=int(getattr(args, "k", 5) or 5),
+        budget_tokens=budget_tokens,
+        min_text_score=_effective_min_text(args),
+        score_mode=getattr(args, "score_mode", "additive") or "additive",
+        scorer=getattr(args, "scorer", None) or None,
+        address_hints={needs[0]: getattr(args, "address", None)} if getattr(args, "address", None) else None,
+        tag_hints={needs[0]: _parse_addresses(getattr(args, "tags", None))} if getattr(args, "tags", None) else None,
+        include_pending=bool(getattr(args, "include_pending", False)),
+        include_expired=bool(getattr(args, "include_expired", False)),
+        calibrated_tokens=bool(getattr(args, "calibrated_tokens", False)),
+    )
+    for row in index.needs:
+        row["pointers"] = [_pointer_with_evidence(root, p) for p in row["pointers"]]
+    return index
+
+
+def _pointer_pack_payload(
+    index,
+    needs: list[str],
+    budget_tokens: int,
+    *,
+    artifacts: dict | None = None,
+) -> dict:
+    """Assemble the emit payload; written packs carry artifact metadata."""
+    stats = artifacts["index"]["stats"] if artifacts else index.stats()
+    meta = {
+        "budget_tokens": budget_tokens,
+        "bytes": stats["bytes"],
+        "est_tokens": stats["est_tokens"],
+        "returned": len(index.pointers),
+        "candidates": len(index.pointers),
+        "over_budget": False,
+    }
+    if artifacts:
+        meta["index_json"] = artifacts["json"]
+        meta["index_sha256"] = artifacts["sha256"]
+    return {
+        "schema": "core3.pointer-pack/1",
+        "need": needs[0] if len(needs) == 1 else needs,
+        "pointers": [p.to_dict() for p in index.pointers],
+        "meta": meta,
+        "index": artifacts["index"] if artifacts else index.to_dict(),
+    }
+
+
+def _pointer_resolve_pack(args: argparse.Namespace, root: pathlib.Path, registry: Registry, positional: list[str], emit: Callable[[Any], None]) -> int:
+    """Validate inputs, build the pack, then emit written or in-memory output."""
+    needs, budget_tokens = _pointer_pack_inputs(args, positional)
+    index = _pointer_pack_index(root, registry, args, needs, budget_tokens)
+    if getattr(args, "write", False):
+        artifacts = write_pointer_index(index, root)
+        emit(_pointer_pack_payload(index, needs, budget_tokens, artifacts=artifacts))
+    else:
+        emit(_pointer_pack_payload(index, needs, budget_tokens))
+    return 0
+
+
+def cmd_pointers(args: argparse.Namespace) -> int:
+    """Typed pointer surface (WORK042/WORK043): resolve, deref, explain, gc, diff."""
+    root = _root_arg(getattr(args, "root", None))
+    registry = _open_registry(root)
+    positional = getattr(args, "positional", None) or []
+    mode_hint = str(positional[0]) if positional else ""
+
+    def emit(payload: Any) -> None:
+        if getattr(args, "json", False):
+            _print_json(payload)
+        else:
+            _human_lines(payload if isinstance(payload, dict) else {"result": payload})
+
+    result = _pointer_gc_or_diff(args, root, registry, mode_hint, emit)
+    if result is not None:
+        return result
+    result = _pointer_explain_or_deref(args, root, registry, mode_hint, emit)
+    if result is not None:
+        return result
+    return _pointer_resolve_pack(args, root, registry, positional, emit)
 
 
 def cmd_show(args: argparse.Namespace) -> int:
@@ -628,9 +1156,15 @@ def cmd_train(args: argparse.Namespace) -> int:
     """
     root = _root_arg(args.root)
     state_path = root / "predictor.json"
-    predictor = NeedPredictor.load(state_path) if state_path.exists() else NeedPredictor()
-    predictor.learn(args.address, list(args.needs), tags=_parse_addresses(args.tags))
-    predictor.save(state_path)
+    # Serialize load->learn->save under the store lock (round 58): unlocked,
+    # two concurrent trains each load the same state and the last save
+    # silently drops the other's observation (measured blocks=1 for 2 trains).
+    # The lock is the registry's existing single-writer lock, so trains also
+    # serialize against registry writers without a new locking scheme.
+    with RegistryStore(root).locked():
+        predictor = NeedPredictor.load(state_path) if state_path.exists() else NeedPredictor()
+        predictor.learn(args.address, list(args.needs), tags=_parse_addresses(args.tags))
+        predictor.save(state_path)
     summary = {
         "address": args.address,
         "blocks": predictor.to_dict()["blocks"],
@@ -758,6 +1292,7 @@ def cmd_index(args: argparse.Namespace) -> int:
     summary = {
         "json": artifacts["json"],
         "md": artifacts["md"],
+        "ptr_md": artifacts.get("ptr_md", ""),
         "sha256": artifacts["sha256"],
         "entries": artifacts["index"]["stats"]["entries"],
         "signed": artifacts["index"]["stats"]["signed"],
@@ -773,9 +1308,9 @@ def cmd_index(args: argparse.Namespace) -> int:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
-    """Print registry counts."""
+    """Print registry counts (``--cost``: journal telemetry, WORK047)."""
     registry = _open_registry(_root_arg(args.root))
-    result = registry.stats()
+    result = registry.cost_stats() if getattr(args, "cost", False) else registry.stats()
     if args.json:
         _print_json(result)
     else:
@@ -943,7 +1478,8 @@ _RELEASE_REQUIRED_FILES = (
     "pyproject.toml", "README.md", "CHANGELOG.md", "LICENSE",
     "AGENTS.md", ".gitignore",
     ".github/workflows/ci.yml", ".github/workflows/publish.yml",
-    "src/core3/__init__.py", "src/core3/cli.py", "src/core3/seed.json",
+    "src/core3/__init__.py", "src/core3/_version.py", "src/core3/cli.py",
+    "src/core3/seed.json",
     "tests/helpers.py", "docs/CORE3_CONTRACT.md",
 )
 
@@ -975,24 +1511,45 @@ def _release_missing_root(root: pathlib.Path, args: argparse.Namespace) -> int:
 
 def _release_version_and_seed(root: pathlib.Path, checks: dict, errors: list) -> str | None:
     """Version agreement + bundled-seed validity + changelog currency."""
+    pkg_version, pyproj_version = _release_versions(root)
+    _release_version_agreement(pkg_version, pyproj_version, checks, errors)
+    _release_seed_validity(root, checks, errors)
+    _release_changelog_currency(root, pkg_version, checks, errors)
+    return pkg_version
+
+
+def _release_versions(root: pathlib.Path) -> tuple[str | None, str | None]:
     import re as _re
 
     pkg_version = None
     pyproj_version = None
-    init_path = root / "src/core3/__init__.py"
+    # Version lives in its own module (2026-12-22); fall back to the old
+    # in-__init__ layout so already-published trees still verify.
+    version_path = root / "src/core3/_version.py"
+    if not version_path.is_file():
+        version_path = root / "src/core3/__init__.py"
     pyproj_path = root / "pyproject.toml"
-    if init_path.is_file():
-        m = _re.search(r'^__version__\s*=\s*"([^"]+)"', init_path.read_text(encoding="utf-8"), _re.M)
+    if version_path.is_file():
+        m = _re.search(
+            r'^__version__\s*=\s*"([^"]+)"',
+            version_path.read_text(encoding="utf-8"),
+            _re.M,
+        )
         pkg_version = m.group(1) if m else None
     if pyproj_path.is_file():
         m = _re.search(r'^version\s*=\s*"([^"]+)"', pyproj_path.read_text(encoding="utf-8"), _re.M)
         pyproj_version = m.group(1) if m else None
+    return pkg_version, pyproj_version
+
+
+def _release_version_agreement(pkg_version: str | None, pyproj_version: str | None, checks: dict, errors: list) -> None:
     version_ok = pkg_version is not None and pkg_version == pyproj_version
     checks["version_agrees"] = version_ok
     if not version_ok:
         errors.append(f"version mismatch: package={pkg_version} pyproject={pyproj_version}")
 
-    # --- bundled seed validity --------------------------------------
+
+def _release_seed_validity(root: pathlib.Path, checks: dict, errors: list) -> None:
     seed_ok = False
     seed_path = root / "src/core3/seed.json"
     if seed_path.is_file():
@@ -1005,7 +1562,8 @@ def _release_version_and_seed(root: pathlib.Path, checks: dict, errors: list) ->
     if not seed_ok:
         errors.append("bundled seed invalid (schema core3.seed/1 + 17 entries)")
 
-    # --- changelog documents current version -------------------------
+
+def _release_changelog_currency(root: pathlib.Path, pkg_version: str | None, checks: dict, errors: list) -> None:
     changelog_ok = False
     changelog_path = root / "CHANGELOG.md"
     if changelog_path.is_file() and pkg_version:
@@ -1013,7 +1571,6 @@ def _release_version_and_seed(root: pathlib.Path, checks: dict, errors: list) ->
     checks["changelog_current"] = changelog_ok
     if not changelog_ok:
         errors.append(f"CHANGELOG.md lacks a '## {pkg_version}' section")
-    return pkg_version
 
 
 def _release_workflow_shapes(root: pathlib.Path, checks: dict, errors: list) -> None:
@@ -1142,7 +1699,11 @@ def cmd_sign(args: argparse.Namespace) -> int:
             f"warning: creating new key at {key_path} (no existing key file found)\n"
         )
     key = generate_key(key_path)
-    method = getattr(args, "method", None) or HMAC_METHOD
+    # WORK055/F-11: new entries born via the CLI sign the extended
+    # payload (stable + confidence + provenance) by default.  The
+    # library sign_entry default stays hmac-sha256 for compatibility;
+    # --method hmac-sha256 remains the explicit legacy path.
+    method = getattr(args, "method", None) or ED25519_METHOD
     if method not in (HMAC_METHOD, ED25519_METHOD):
         raise ValidationError(
             f"sign: unknown --method {method!r}; expected 'hmac-sha256' or 'ed25519'"
@@ -1152,7 +1713,7 @@ def cmd_sign(args: argparse.Namespace) -> int:
     if args.out:
         target = pathlib.Path(args.out)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(payload)
+        atomic_write_bytes(target, payload)
     sys.stdout.write(payload.decode("utf-8") + "\n")
     return 0
 
@@ -1194,8 +1755,9 @@ _EXPORT_SCHEMA = "core3.export/1"
 _EXPORT_REGISTRY_FILES = ("registry.json", "registry.json.sha256", "events.jsonl")
 
 #: Import archive caps (audit F-12): a legitimate export is a few registry
-#: files; anything wildly larger is refused before decompression.
-_IMPORT_MAX_MEMBERS = 64
+#: files plus, for blob-mode registries (WORK060), one member per unique
+#: content-addressed blob; byte/ratio caps below still bound the total.
+_IMPORT_MAX_MEMBERS = 8192
 _IMPORT_MAX_MEMBER_BYTES = 64 * 1024 * 1024
 _IMPORT_MAX_TOTAL_BYTES = 256 * 1024 * 1024
 _IMPORT_MAX_RATIO = 100
@@ -1218,9 +1780,11 @@ def cmd_export(args: argparse.Namespace) -> int:
     """Archive the registry at ``--root`` to ``--out`` (a zip), without the key.
 
     The archive holds ``registry/registry.json`` (+ sidecar),
-    ``registry/events.jsonl``, the index files when present, and a
-    ``manifest.json`` (schema, snapshot hash, key *fingerprint* only).  The
-    private key is never exported.
+    ``registry/events.jsonl``, any ``registry/blobs/**`` content files
+    (WORK060: blob-reference events need their blobs or the archive
+    cannot replay), the index files when present, and a
+    ``manifest.json`` (schema, snapshot hash, key *fingerprint* only).
+    The private key is never exported.
     """
     root = _root_arg(args.root)
     store = RegistryStore(root)
@@ -1228,35 +1792,19 @@ def cmd_export(args: argparse.Namespace) -> int:
         raise Core3Error(f"export: no registry found under {store.registry_dir}")
     out_path = pathlib.Path(args.out)
     key = _load_key_if_present(root)
-    snapshot_hash = store.snapshot_hash()
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name in _EXPORT_REGISTRY_FILES:
-            member = store.registry_dir / name
-            if member.exists():
-                zf.writestr(f"registry/{name}", member.read_bytes())
-        for name in _EXPORT_INDEX_FILES:
-            member = root / name
-            if member.exists():
-                zf.writestr(name, member.read_bytes())
-        manifest = {
-            "schema": _EXPORT_SCHEMA,
-            "exported_at": utc_now(),
-            "snapshot_hash": snapshot_hash,
-            "key_fingerprint": _key_fingerprint(key),
-            "has_key": key is not None,
-        }
-        zf.writestr("manifest.json", canonical_bytes(manifest))
-    data = archive.getvalue()
+    # Snapshot the file set under the writer lock (round 58): snapshot_hash()
+    # flushes the deferred tail, but reading the checkpoint/log/blobs after
+    # releasing unlocked let a concurrent append or compaction tear the
+    # archive (manifest hash from one instant, checkpoint bytes from the
+    # next -- measured 1 torn archive in 8 under a writer+compactor storm).
+    # Holding the lock across hash + reads makes the archive one instant;
+    # the lock is reentrant, so snapshot_hash()'s own flush composes.
+    with store.locked():
+        snapshot_hash = store.snapshot_hash()
+        data = _export_archive_bytes(store, root, key, snapshot_hash)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(data)
-    summary = {
-        "out": str(out_path),
-        "snapshot_hash": snapshot_hash,
-        "key_fingerprint": _key_fingerprint(key),
-        "has_key": key is not None,
-        "bytes": len(data),
-    }
+    atomic_write_bytes(out_path, data)
+    summary = _export_summary(out_path, snapshot_hash, key, data)
     if args.json:
         _print_json(summary)
     else:
@@ -1268,8 +1816,8 @@ def _make_import_staging(root: pathlib.Path) -> pathlib.Path:
     """Unpredictable staging dir beside the target (same filesystem).
 
     Random-suffixed mkdir retry -- deliberately NOT tempfile.mkdtemp:
-    in some sandboxes mkdtemp-created dirs are unwritable/hang on later
-    writes (verified locally), while plain mkdir dirs work.  The random
+    mkdtemp-created dirs can be unwritable or hang on later writes in
+    some environments, while plain mkdir dirs work.  The random
     suffix keeps the name unguessable; retry keeps collisions benign.
     """
     import secrets as _secrets
@@ -1347,16 +1895,45 @@ def _stage_import_archive(source: pathlib.Path, staging: pathlib.Path):
                 target = staging / "registry" / file_name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(zf.read(member))
+        # WORK060: blob payloads (registry/blobs/<hh>/<digest>).
+        for member in names:
+            if member.startswith("registry/blobs/") and member.count("/") == 3:
+                target = staging / pathlib.PurePosixPath(member)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(zf.read(member))
         if "manifest.json" in names:
             return strict_loads(zf.read("manifest.json"))
     return None
 
 
 def _install_staged_import(staging: pathlib.Path, root: pathlib.Path) -> None:
-    """Move verified staged files over the target (archive already checked)."""
+    """Move verified staged files over the target (archive already checked).
+
+    Blobs install FIRST.  The event log/checkpoint files are the commit
+    point: once they land, every digest they name must already exist.
+    Installing core files first left a crash window in which the new log
+    referenced blobs that had not been installed, making the target
+    unopenable until a retry (round 52, measured).  A crash during the blob
+    phase now leaves only unreachable content-addressed files, which GC can
+    collect; the previous registry remains coherent throughout.  Within the
+    core files, ``events.jsonl`` installs before the checkpoint pair for the
+    same reason: a checkpoint-first pause leaves a cache ahead of its log,
+    whereas log-first leaves only a lagging derived cache, which
+    ``read_snapshot`` rebuilds from the verified log (round 51).
+    """
     target_registry = root / "registry"
     target_registry.mkdir(parents=True, exist_ok=True)
-    for file_name in _EXPORT_REGISTRY_FILES:
+    staged_blobs = staging / "registry" / "blobs"
+    if staged_blobs.is_dir():
+        for blob_path in sorted(staged_blobs.rglob("*")):
+            if blob_path.is_file():
+                dest = target_registry / "blobs" / blob_path.relative_to(staged_blobs)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                blob_path.replace(dest)
+    # Log first, then checkpoint, then sidecar: every prefix is either the
+    # complete previous registry or a registry the checkpoint rebuild can
+    # reconcile from the verified log.
+    for file_name in ("events.jsonl", "registry.json", "registry.json.sha256"):
         staged = staging / "registry" / file_name
         if staged.exists():
             staged.replace(target_registry / file_name)
@@ -1452,32 +2029,32 @@ def cmd_import(args: argparse.Namespace) -> int:
     staging = _make_import_staging(root)
     manifest: Any = None
     try:
-        manifest = _stage_import_archive(source, staging)
-    except zipfile.BadZipFile as exc:
-        _remove_tree(staging)
-        raise Core3Error(f"import: {source}: invalid archive: {exc}") from exc
-    except Core3Error:
-        _remove_tree(staging)
-        raise
-    except ValidationError as exc:
-        _remove_tree(staging)
-        raise Core3Error(f"import: {source}: invalid manifest: {exc}") from exc
-    except Exception as exc:  # zlib.error etc. from corrupt members
-        _remove_tree(staging)
-        raise Core3Error(f"import: {source}: invalid archive: {exc}") from exc
-    try:
+        try:
+            manifest = _stage_import_archive(source, staging)
+        except zipfile.BadZipFile as exc:
+            raise Core3Error(f"import: {source}: invalid archive: {exc}") from exc
+        except ValidationError as exc:
+            raise Core3Error(f"import: {source}: invalid manifest: {exc}") from exc
+        except Core3Error:
+            raise
+        except Exception as exc:  # noqa: BLE001 - zlib.error etc. from corrupt members
+            raise Core3Error(f"import: {source}: invalid archive: {exc}") from exc
         registry, expected_hash, missing_pins = _verify_staged_import(
             args, root, staging, manifest
         )
-    except Core3Error:
+        # Verified: install staged files over the target.  Capture the hash
+        # before the install loop moves the staged snapshot out of staging
+        # (``Registry.snapshot_hash`` re-reads the store from disk).
+        verified_hash = registry.snapshot_hash or expected_hash
+        _install_staged_import(staging, root)
+    finally:
+        # Single cleanup point for EVERY exit path.  This used to be five
+        # copy-pasted `_remove_tree` calls on the except branches, which left
+        # the staging dir behind whenever the install itself failed (disk
+        # full, permission denied, a reader holding a file) -- round 40 found
+        # five undeletable `.<root>.import-<hex>` dirs and could not explain
+        # them; round 45 reproduced the leak and this finally closes it.
         _remove_tree(staging)
-        raise
-    # Verified: install staged files over the target.  Capture the hash
-    # before the install loop moves the staged snapshot out of staging
-    # (``Registry.snapshot_hash`` re-reads the store from disk).
-    verified_hash = registry.snapshot_hash or expected_hash
-    _install_staged_import(staging, root)
-    _remove_tree(staging)
     summary = _import_summary(root, registry, manifest, verified_hash, missing_pins)
     if args.json:
         _print_json(summary)
@@ -1577,6 +2154,14 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         if not index_path.exists():
             raise Core3Error(f"migrate: no index at {index_path}")
         report = migrate_index(index_path, dry_run=dry_run, to_version=to_version)
+    elif target == "pointer-index":
+        pointer_path = root / POINTER_INDEX_NAME
+        if not pointer_path.exists():
+            raise Core3Error(f"migrate: no pointer index at {pointer_path}")
+        report = migrate_pointer_index(
+            pointer_path, dry_run=dry_run,
+            to_version=to_version or "core3.pointer-index/1",
+        )
     else:  # pragma: no cover - argparse choices guard this
         raise Core3Error(f"migrate: unknown --target {target!r}")
     if args.json:
@@ -1619,6 +2204,11 @@ class _Core3Repl(cmd.Cmd):
         super().__init__()
         self._root = root
         self._json_mode = json_mode
+        # Persistent across lines: the read-only verbs each call
+        # ``_open_registry``, which replays the whole event log (~1.1s at
+        # 2,078 events).  Keyed on a stat signature, so an external append
+        # still forces a reload.
+        self._registry_holder: dict = {}
 
     # -- plumbing ---------------------------------------------------------- #
     def _run(self, argv: list[str]) -> int:
@@ -1636,7 +2226,12 @@ class _Core3Repl(cmd.Cmd):
             self.stdout.write(f"error: unknown command: {line[0] if line else ''}\n")
             return 2
         try:
-            return int(handler(namespace))
+            # Hand this command the session-wide reuse holder.
+            token = _REPL_REGISTRY.set(self._registry_holder)
+            try:
+                return int(handler(namespace))
+            finally:
+                _REPL_REGISTRY.reset(token)
         except Core3Error as exc:
             self.stdout.write(f"error: {exc}\n")
             return 1
@@ -1727,7 +2322,7 @@ def _stdin_is_interactive_terminal() -> bool:
     try:
         if not sys.stdin.isatty():
             return False
-    except Exception:
+    except Exception:  # noqa: BLE001 - fail-closed TTY probe
         return False
     try:
         import os
@@ -1737,7 +2332,7 @@ def _stdin_is_interactive_terminal() -> bool:
 
         if _stat.S_ISREG(fd.st_mode) or _stat.S_ISFIFO(fd.st_mode):
             return False
-    except Exception:
+    except Exception:  # noqa: BLE001 - fail-closed TTY probe
         return False
     if sys.platform.startswith("win"):
         try:
@@ -1748,7 +2343,7 @@ def _stdin_is_interactive_terminal() -> bool:
             # AND a GetFileType of a console; the null device also reports
             # CHAR, so additionally require the console screen-buffer
             # probe to succeed via ctypes-free path: msvcrt consoles
-            # support _isatty through the C runtime the shim lies about,
+            # support _isatty through the C runtime in some environments,
             # so fall back to checking the handle is not the null device
             # by attempting GetConsoleMode through kernel32.
             import ctypes
@@ -1757,7 +2352,7 @@ def _stdin_is_interactive_terminal() -> bool:
             mode = ctypes.c_ulong(0)
             ok = kernel32.GetConsoleMode(handle, ctypes.byref(mode))
             return bool(ok)
-        except Exception:
+        except Exception:  # noqa: BLE001 - fail-closed TTY probe
             return False
     return True
 
@@ -1867,6 +2462,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "show": cmd_show,
     "explain": cmd_explain,
     "context": cmd_context,
+    "pointers": cmd_pointers,
     "predict": cmd_predict,
     "train": cmd_train,
     "measure": cmd_measure,
@@ -1898,7 +2494,8 @@ def _add_registry_verbs(sub) -> None:
     init_p = sub.add_parser("init", help="initialize an empty registry")
     _add_root(init_p)
     init_p.add_argument("--force", action="store_true", help="allow re-init of an empty registry")
-    init_p.add_argument("--json", action="store_true")
+    init_p.add_argument("--blob-refs", action="store_true", help="write new events as content-addressed blob references (WORK050)")
+    init_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     boot_p = sub.add_parser(
         "bootstrap",
@@ -1916,7 +2513,8 @@ def _add_registry_verbs(sub) -> None:
         help="seed file (default: package data/seed/entries.json, "
         "then cwd examples/seed/entries.json)",
     )
-    boot_p.add_argument("--json", action="store_true")
+    boot_p.add_argument("--blob-refs", action="store_true", help="seed events as content-addressed blob references (WORK050)")
+    boot_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     get_p = sub.add_parser(
         "get",
@@ -1928,20 +2526,24 @@ def _add_registry_verbs(sub) -> None:
     )
     get_p.add_argument("need", help="plain-language need")
     _add_root(get_p)
-    get_p.add_argument("--k", type=int, default=5)
-    get_p.add_argument("--address", default=None)
+    get_p.add_argument("--k", type=int, default=5, help="number of hits to return (default 5)")
+    get_p.add_argument("--address", default=None, help="boost hits from this address (exact match scores highest)")
     get_p.add_argument("--tags", default=None, help="comma list of tag addresses")
-    get_p.add_argument("--include-pending", action="store_true")
-    get_p.add_argument("--include-expired", action="store_true")
-    get_p.add_argument("--min-text", type=float, default=0.0, dest="min_text", help="floor on text score component")
-    get_p.add_argument("--json", action="store_true")
-    get_p.add_argument("--brief", action="store_true", help="compact projection: address,title,version,score,components,tags,workflow_ops,acceptance,verified_status (audit F-02)")
+    get_p.add_argument("--include-pending", action="store_true", help="include entries still pending verification")
+    get_p.add_argument("--include-expired", action="store_true", help="include entries past their ttl")
+    get_p.add_argument("--min-text", type=float, default=None, dest="min_text", help="floor on text score component (default 0.05; audit F-01/U-05)")
+    get_p.add_argument("--allow-hint-only", action="store_true", help="legacy behaviour: floor 0.0, address/tag boosts alone may return a hit (audit F-01)")
+    get_p.add_argument("--score-mode", default="additive", choices=["additive", "gated", "multiplicative"], help="how boosts combine with text (WORK051; additive is historical)")
+    get_p.add_argument("--scorer", default=None, choices=["tfidf", "bm25", "hashing", "hybrid", "latent"], help="text scorer backend (default tfidf; latent = stdlib PMI expansion, WORK053b)")
+    get_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
+    get_p.add_argument("--brief", dest="brief", action="store_true", default=None, help="compact projection: address,title,version,score,components,tags,workflow_ops,acceptance,verified_status (default; audit F-02/F-03)")
+    get_p.add_argument("--full", dest="brief", action="store_false", help="full entries instead of the brief projection (audit F-03/U-02a)")
     get_p.add_argument("--fields", default=None, help="comma list of fields to project (entry fields or brief fields; exclusive with --brief)")
 
     show_p = sub.add_parser("show", help="show one entry")
-    show_p.add_argument("address")
+    show_p.add_argument("address", help="entry address to display")
     _add_root(show_p)
-    show_p.add_argument("--json", action="store_true")
+    show_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
     show_p.add_argument("--brief", action="store_true", help="compact projection (audit F-02)")
     show_p.add_argument("--fields", default=None, help="comma list of entry fields to project (exclusive with --brief)")
 
@@ -1955,11 +2557,11 @@ def _add_retrieval_verbs(sub) -> None:
         "  python -m core3 explain 1.2.1 --json\n"
         "  python -m core3 explain 1.2.1 --need \"hash pinned snapshot\" --json",
     )
-    ex_p.add_argument("address")
+    ex_p.add_argument("address", help="entry address to explain")
     _add_root(ex_p)
     ex_p.add_argument("--need", default=None, help="plain-language need to explain retrieval for")
     ex_p.add_argument("--now", default=None, help="ISO timestamp for the expiry check (default: clock)")
-    ex_p.add_argument("--json", action="store_true")
+    ex_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     ctx_p = sub.add_parser(
         "context",
@@ -1970,21 +2572,25 @@ def _add_retrieval_verbs(sub) -> None:
     )
     ctx_p.add_argument("need", help="plain-language need")
     _add_root(ctx_p)
-    ctx_p.add_argument("--k", type=int, default=5)
-    ctx_p.add_argument("--budget", type=int, default=1500, help="token budget (est. tokens = bytes/4); lowest-ranked brief hits dropped first")
-    ctx_p.add_argument("--address", default=None)
+    ctx_p.add_argument("--k", type=int, default=5, help="number of hits to return (default 5)")
+    ctx_p.add_argument("--budget", type=int, default=1500, help="token budget (est. tokens = bytes/4); hits selected by knapsack value (audit F-05/U-03)")
+    ctx_p.add_argument("--calibrated-tokens", action="store_true", help="report calibrated token estimates (CJK=1 token/char, hex runs compressed); selection budget unchanged (audit F-04/U-04)")
+    ctx_p.add_argument("--address", default=None, help="boost hits from this address (exact match scores highest)")
     ctx_p.add_argument("--tags", default=None, help="comma list of tag addresses")
-    ctx_p.add_argument("--include-pending", action="store_true")
-    ctx_p.add_argument("--include-expired", action="store_true")
-    ctx_p.add_argument("--min-text", type=float, default=0.0, dest="min_text", help="floor on text score component")
-    ctx_p.add_argument("--json", action="store_true")
+    ctx_p.add_argument("--include-pending", action="store_true", help="include entries still pending verification")
+    ctx_p.add_argument("--include-expired", action="store_true", help="include entries past their ttl")
+    ctx_p.add_argument("--min-text", type=float, default=None, dest="min_text", help="floor on text score component (default 0.05; audit F-01/U-05)")
+    ctx_p.add_argument("--allow-hint-only", action="store_true", help="legacy behaviour: floor 0.0, address/tag boosts alone may return a hit (audit F-01)")
+    ctx_p.add_argument("--score-mode", default="additive", choices=["additive", "gated", "multiplicative"], help="how boosts combine with text (WORK051)")
+    ctx_p.add_argument("--scorer", default=None, choices=["tfidf", "bm25", "hashing", "hybrid", "latent"], help="text scorer backend (default tfidf; latent = stdlib PMI expansion)")
+    ctx_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     pred_p = sub.add_parser("predict", help="predict needs for an address")
-    pred_p.add_argument("address")
+    pred_p.add_argument("address", help="address to predict neighbours for")
     _add_root(pred_p)
-    pred_p.add_argument("--tags", default=None)
-    pred_p.add_argument("--top-k", type=int, default=8)
-    pred_p.add_argument("--json", action="store_true")
+    pred_p.add_argument("--tags", default=None, help="comma list of tag addresses to boost")
+    pred_p.add_argument("--top-k", type=int, default=8, help="number of predictions to return (default 8)")
+    pred_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     train_p = sub.add_parser(
         "train", help="learn one observed block and save <root>/predictor.json"
@@ -1995,7 +2601,7 @@ def _add_retrieval_verbs(sub) -> None:
     )
     _add_root(train_p)
     train_p.add_argument("--tags", default=None, help="comma list of tag addresses")
-    train_p.add_argument("--json", action="store_true")
+    train_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     meas_p = sub.add_parser("measure", help="measure predicted vs consumed (d KPI)")
     meas_p.add_argument("--predicted", default=None, help="comma list of addresses")
@@ -2006,7 +2612,46 @@ def _add_retrieval_verbs(sub) -> None:
         help="records JSON file (list of {predicted, consumed}); overrides "
         "--predicted/--consumed",
     )
-    meas_p.add_argument("--json", action="store_true")
+    meas_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
+def _add_pointer_verbs(sub) -> None:
+    ptr_p = sub.add_parser(
+        "pointers",
+        help="typed PointerTo index: resolve, deref, explain, diff, gc (WORK042/WORK043)",
+        epilog="examples:\n"
+        "  python -m core3 pointers 'append-only registry version ttl human verify' --k 5 --budget 1500 --json\n"
+        "  python -m core3 pointers 1.2.1 --deref --fields title,workflow,acceptance --json\n"
+        "  python -m core3 pointers --diff CORE3_PTR.old.json CORE3_PTR.json --json\n"
+        "  python -m core3 pointers --gc --dry-run --json\n"
+        "  python -m core3 pointers --explain 1.2.1 --need 'hash pinned snapshot' --json",
+    )
+    ptr_p.add_argument("positional", nargs="*", metavar="ARGS", help="need text, or address with --deref")
+    _add_root(ptr_p)
+    ptr_p.add_argument("--need", default=None, help="plain-language need (alternative to positional)")
+    ptr_p.add_argument("--k", type=int, default=5, help="number of hits to return (default 5)")
+    ptr_p.add_argument("--budget", type=int, default=1500, help="token budget recorded in the pack/index")
+    ptr_p.add_argument("--address", default=None, help="address hint for the first need")
+    ptr_p.add_argument("--tags", default=None, help="comma list of tag addresses for the first need")
+    ptr_p.add_argument("--include-pending", action="store_true", help="include entries still pending verification")
+    ptr_p.add_argument("--include-expired", action="store_true", help="include entries past their ttl")
+    ptr_p.add_argument("--min-text", type=float, default=None, dest="min_text", help="floor on text score component (default 0.05)")
+    ptr_p.add_argument("--allow-hint-only", action="store_true", help="legacy floor 0.0 for pointer resolution")
+    ptr_p.add_argument("--score-mode", default="additive", choices=["additive", "gated", "multiplicative"], help="how boosts combine with text (WORK051)")
+    ptr_p.add_argument("--scorer", default=None, choices=["tfidf", "bm25", "hashing", "hybrid", "latent"], help="text scorer backend (default tfidf; latent = stdlib PMI expansion)")
+    ptr_p.add_argument("--calibrated-tokens", action="store_true", help="calibrated token estimates in pointer costs")
+    ptr_p.add_argument("--fields", default=None, help="comma list of entry fields to dereference")
+    ptr_p.add_argument("--deref", action="store_true", help="materialize the pointer for the positional address")
+    ptr_p.add_argument("--explain", default=None, metavar="ADDRESS", help="explain one pointer by address")
+    ptr_p.add_argument("--diff", nargs=2, default=None, metavar=("OLD", "NEW"), help="diff two pointer-index files")
+    ptr_p.add_argument("--gc", action="store_true", help="report expired/orphaned/superseded pointers")
+    ptr_p.add_argument("--dry-run", action="store_true", help="with --gc: report only (default behaviour)")
+    ptr_p.add_argument("--apply", action="store_true", help="with --gc: mark the report as an apply run (never mutates registry)")
+    ptr_p.add_argument("--now", default=None, help="ISO timestamp for freshness/GC checks")
+    ptr_p.add_argument("--index-file", default=None, help="existing CORE3_PTR.json to load for deref/explain/gc")
+    ptr_p.add_argument("--write", action="store_true", help="also write CORE3_PTR.json beside the registry")
+    ptr_p.add_argument("--allow-expired", action="store_true", help="allow dereferencing an expired pointer")
+    ptr_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
+
+
 def _add_ops_verbs(sub) -> None:
     """Integrity/ops verbs."""
     ver_p = sub.add_parser(
@@ -2017,7 +2662,7 @@ def _add_ops_verbs(sub) -> None:
         "  python -m core3 verify --root . --json   # exit 0 iff ok:true",
     )
     _add_root(ver_p)
-    ver_p.add_argument("--json", action="store_true")
+    ver_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     idx_p = sub.add_parser(
         "index",
@@ -2039,11 +2684,12 @@ def _add_ops_verbs(sub) -> None:
         action="store_true",
         help="write the full-entry index (default is the compact slim handoff index, audit F-08)",
     )
-    idx_p.add_argument("--json", action="store_true")
+    idx_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     stats_p = sub.add_parser("stats", help="registry counts")
     _add_root(stats_p)
-    stats_p.add_argument("--json", action="store_true")
+    stats_p.add_argument("--cost", action="store_true", help="journal telemetry aggregates (mean/p95) instead of counts (WORK047)")
+    stats_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     doc_p = sub.add_parser(
         "doctor",
@@ -2055,13 +2701,13 @@ def _add_ops_verbs(sub) -> None:
     _add_root(doc_p)
     doc_p.add_argument("--now", default=None, help="ISO timestamp anchoring the stale sweep (default: clock)")
     doc_p.add_argument("--within-days", type=int, default=30, help="expiring window in days")
-    doc_p.add_argument("--json", action="store_true")
+    doc_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     stale_p = sub.add_parser("stale", help="read-only stale sweep (expired/pending/expiring)")
     _add_root(stale_p)
     stale_p.add_argument("--now", default=None, help="ISO timestamp anchoring the sweep (default: clock)")
     stale_p.add_argument("--within-days", type=int, default=30, help="expiring window in days")
-    stale_p.add_argument("--json", action="store_true")
+    stale_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     rel_p = sub.add_parser(
         "release",
@@ -2071,7 +2717,7 @@ def _add_ops_verbs(sub) -> None:
         "  python -m core3 release --path GITHUB2 --json   # exit 0 iff tree is complete",
     )
     rel_p.add_argument("--path", default=None, help="publish tree root (default: <cwd>/GITHUB2)")
-    rel_p.add_argument("--json", action="store_true")
+    rel_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
 def _add_entry_verbs(sub) -> None:
     """Entry write/read verbs (sign/put/export/import/workflow)."""
@@ -2083,17 +2729,17 @@ def _add_entry_verbs(sub) -> None:
         "  python -m core3 sign new_entry.json --method ed25519 --out signed.json\n"
         "  python -m core3 sign new_entry.json --root . --by local_head --json",
     )
-    sign_p.add_argument("file")
-    sign_p.add_argument("--key-file", default=None)
+    sign_p.add_argument("file", help="entry JSON file to sign")
+    sign_p.add_argument("--key-file", default=None, help="local key file (default: <root>/core3.key)")
     _add_root(sign_p)
     sign_p.add_argument(
         "--method",
-        default=HMAC_METHOD,
+        default=ED25519_METHOD,
         choices=[HMAC_METHOD, ED25519_METHOD],
-        help="signature method (default: hmac-sha256 legacy; ed25519 signs the extended payload)",
+        help="signature method (default: ed25519 extended payload, WORK055/F-11; hmac-sha256 is the legacy narrow scope)",
     )
-    sign_p.add_argument("--by", default=None)
-    sign_p.add_argument("--out", default=None)
+    sign_p.add_argument("--by", default=None, help="signer identity recorded in verified_by.by")
+    sign_p.add_argument("--out", default=None, help="output file path")
     sign_p.add_argument("--json", action="store_true", help="accepted; sign always prints JSON")
 
     put_p = sub.add_parser(
@@ -2104,9 +2750,9 @@ def _add_entry_verbs(sub) -> None:
         "  python -m core3 put signed.json --root . --json\n"
         "  python -m core3 index   # refresh CORE3_INDEX after a put (or --incremental)",
     )
-    put_p.add_argument("file")
+    put_p.add_argument("file", help="signed entry JSON file to record")
     _add_root(put_p)
-    put_p.add_argument("--allow-unsigned", action="store_true")
+    put_p.add_argument("--allow-unsigned", action="store_true", help="accept a pending/unsigned entry (local dry runs only)")
     put_p.add_argument(
         "--json",
         action="store_true",
@@ -2118,31 +2764,31 @@ def _add_entry_verbs(sub) -> None:
     )
     _add_root(export_p)
     export_p.add_argument("--out", required=True, help="archive path (zip)")
-    export_p.add_argument("--json", action="store_true")
+    export_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     import_p = sub.add_parser(
         "import", help="verify an export archive, then install it under --root"
     )
-    import_p.add_argument("file")
+    import_p.add_argument("file", help="archive (zip) to import")
     _add_root(import_p)
     import_p.add_argument(
         "--key-file",
         default=None,
         help="key file for signature verification (default: <root>/core3.key; exports never carry the key, audit F-11)",
     )
-    import_p.add_argument("--json", action="store_true")
+    import_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     wf_p = sub.add_parser("workflow", help="induce a workflow from a trajectory JSON file")
-    wf_p.add_argument("file")
-    wf_p.add_argument("--json", action="store_true")
+    wf_p.add_argument("file", help="workflow event JSON file")
+    wf_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 def _add_workflow_verbs(sub) -> None:
     """Workflow/preconstruct/migration verbs."""
     pc_p = sub.add_parser("preconstruct", help="build a PRE_CONSTRUCT")
-    pc_p.add_argument("--result", required=True)
-    pc_p.add_argument("--address", required=True)
-    pc_p.add_argument("--tags", default=None)
-    pc_p.add_argument("--out", default=None)
-    pc_p.add_argument("--json", action="store_true")
+    pc_p.add_argument("--result", required=True, help="retrieval result JSON to preconstruct from")
+    pc_p.add_argument("--address", required=True, help="address to preconstruct a workflow for")
+    pc_p.add_argument("--tags", default=None, help="comma list of tag addresses to boost")
+    pc_p.add_argument("--out", default=None, help="output file path")
+    pc_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
     pc_p.add_argument(
         "--min-text",
         type=float,
@@ -2160,14 +2806,14 @@ def _add_workflow_verbs(sub) -> None:
     mig_p.add_argument(
         "--target",
         default="all",
-        choices=["all", "registry", "predictor", "index"],
+        choices=["all", "registry", "predictor", "index", "pointer-index"],
         help="component to migrate (default: all present under --root)",
     )
     mig_mode = mig_p.add_mutually_exclusive_group()
     mig_mode.add_argument("--dry-run", action="store_true", help="report only, write nothing (default)")
     mig_mode.add_argument("--apply", action="store_true", help="perform the verified migration")
     mig_p.add_argument("--to-version", default=None, help="schema stamp to move to (default: ladder head)")
-    mig_p.add_argument("--json", action="store_true")
+    mig_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
     repl_p = sub.add_parser(
         "repl",
@@ -2195,17 +2841,29 @@ def _add_meta_verbs(sub) -> None:
         "  python -m core3 completion zsh > /usr/local/share/zsh/site-functions/_core3\n"
         "  python -m core3 completion powershell >> $PROFILE",
     )
-    comp_p.add_argument("shell", choices=["bash", "zsh", "powershell"], nargs="?", default="bash")
+    comp_p.add_argument(
+        "shell",
+        choices=["bash", "zsh", "powershell"],
+        nargs="?",
+        default="bash",
+        help="target shell for the completion script (default: bash)",
+    )
     comp_p.add_argument("--json", action="store_true", help="accepted; completion always prints the script")
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``python -m core3`` argument parser."""
     parser = argparse.ArgumentParser(prog="core3", description="CORE3 registry/router CLI")
-    parser.add_argument("--version", action="version", version=f"core3 {__version__}")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"core3 {__version__}",
+        help="show the core3 version and exit",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     _add_registry_verbs(sub)
     _add_retrieval_verbs(sub)
+    _add_pointer_verbs(sub)
     _add_ops_verbs(sub)
     _add_entry_verbs(sub)
     _add_workflow_verbs(sub)

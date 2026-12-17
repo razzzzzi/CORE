@@ -8,8 +8,8 @@ which are themselves addresses in canonical ``x.y.z`` form.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Iterable, Iterator
 
 from .errors import ValidationError
 
@@ -138,11 +138,11 @@ def _coerce_advisory_address(value) -> str | None:
     """
     try:
         return str(Address.parse(value))
-    except Exception:
+    except Exception:  # noqa: BLE001 - advisory coercion; caller warns on None
         return None
 
 
-def parent_consistency(addresses) -> list[str]:
+def parent_consistency(addresses: Iterable) -> list[str]:
     """Return advisory warnings for parent gaps in a set of addresses.
 
     WORK029: ``addresses`` is any iterable of entry-ish addresses
@@ -173,6 +173,14 @@ def parent_consistency(addresses) -> list[str]:
         items = list(addresses)
     except TypeError:
         return [f"parent_consistency: addresses is not iterable: {addresses!r}"]
+    warnings, parsed, section_markers = _classify_advisory_items(items)
+    if not parsed:
+        return sorted(set(warnings)) if warnings else ["parent_consistency: empty address set"]
+    warnings.extend(_lone_section_warnings(parsed, section_markers))
+    return sorted(set(warnings))
+
+
+def _classify_advisory_items(items: list) -> tuple[list[str], dict[str, Address], set[str]]:
     warnings: list[str] = []
     parsed: dict[str, Address] = {}
     # Parent markers: an ``"x.y"`` item names a section parent and an
@@ -195,8 +203,11 @@ def parent_consistency(addresses) -> list[str]:
             warnings.append(f"unparseable address (advisory): {item!r}")
         else:
             parsed[canonical] = Address.parse(canonical)
-    if not parsed:
-        return sorted(set(warnings)) if warnings else ["parent_consistency: empty address set"]
+    return warnings, parsed, section_markers
+
+
+def _lone_section_warnings(parsed: dict[str, Address], section_markers: set[str]) -> list[str]:
+    warnings: list[str] = []
     sections: dict[str, list[str]] = {}
     for canonical, address in parsed.items():
         sections.setdefault(address.section_key, []).append(canonical)
@@ -208,7 +219,7 @@ def parent_consistency(addresses) -> list[str]:
                 f"{canonical}: lone section {address.section_key} "
                 f"(domain {address.x} '{address.domain}') -- no sibling addresses in set"
             )
-    return sorted(set(warnings))
+    return warnings
 
 
 #: R-text spelling of the advisory parent check.

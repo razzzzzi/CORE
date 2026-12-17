@@ -96,8 +96,8 @@ import hashlib
 import math
 import pathlib
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Iterable
 
 from .address import address_sort_key, normalize_tags, parse_address
 from .canonical import canonical_bytes, strict_loads
@@ -147,7 +147,13 @@ DEFAULT_WEIGHTS = {
     "global": GLOBAL_WEIGHT,
 }
 DEFAULT_PROBABILITY_FLOOR = PROBABILITY_FLOOR
+#: WORK046/U-11 (audit F-10): fresh predictor state defaults to Laplace
+#: smoothing alpha=1.0 so a single observation can no longer yield
+#: confidence 1.0.  Loading an existing v1 state keeps alpha=0.0
+#: semantics (``load`` passes its explicit default), so pinned files
+#: and probabilities are byte-identical to before.
 DEFAULT_SMOOTHING_ALPHA = 0.0
+DEFAULT_SMOOTHING_ALPHA_NEW = 1.0
 DEFAULT_DECAY = 1.0
 DEFAULT_OUTCOME_CAP = OUTCOME_CAP
 
@@ -178,6 +184,8 @@ _STATE_KEYS = (
     "weights",
     "domain_weights",
     "domain_prior_min",
+    # WORK046 persisted smoothing (additive; written only when != 0.0).
+    "smoothing_alpha",
 )
 
 __all__ = [
@@ -194,6 +202,7 @@ __all__ = [
     "DEFAULT_DOMAIN_PRIOR_MIN",
     "DEFAULT_PROBABILITY_FLOOR",
     "DEFAULT_SMOOTHING_ALPHA",
+    "DEFAULT_SMOOTHING_ALPHA_NEW",
     "DEFAULT_DECAY",
     "DEFAULT_OUTCOME_CAP",
     "JOURNAL_SCHEMA",
@@ -591,7 +600,9 @@ def _normalized_side(side: dict[str, float]) -> dict[str, float]:
     return {need: value / total for need, value in side.items()}
 
 
-def blend_candidates(predicted_probs, retrieval_results, alpha) -> dict[str, float]:
+def blend_candidates(
+    predicted_probs: dict, retrieval_results: Iterable, alpha: float
+) -> dict[str, float]:
     """Blend predictor probabilities with retrieval scores (WORK025).
 
     Pure and deterministic: no predictor state is read or mutated.  Let
@@ -852,13 +863,24 @@ class NeedPredictor:
         threshold: float = 0.5,
         weights: dict | None = None,
         probability_floor: float = DEFAULT_PROBABILITY_FLOOR,
-        smoothing_alpha: float = DEFAULT_SMOOTHING_ALPHA,
+        smoothing_alpha: float | None = None,
         decay: float = DEFAULT_DECAY,
         outcome_cap: int = DEFAULT_OUTCOME_CAP,
         domain_prior_min: int = DEFAULT_DOMAIN_PRIOR_MIN,
         blend_alpha: float = DEFAULT_BLEND_ALPHA,
     ) -> None:
-        """Create a predictor, optionally restoring a serialized state mapping."""
+        """Create a predictor, optionally restoring a serialized state mapping.
+
+        ``smoothing_alpha=None`` (WORK046) means "sensible default":
+        1.0 for a fresh predictor, 0.0 when restoring existing state
+        (v1 files keep their exact probabilities).  Pass an explicit
+        value to override.
+        """
+        self._constructor_smoothing_given = smoothing_alpha is not None
+        if smoothing_alpha is None:
+            smoothing_alpha = (
+                DEFAULT_SMOOTHING_ALPHA if state is not None else DEFAULT_SMOOTHING_ALPHA_NEW
+            )
         if isinstance(min_support, bool) or not isinstance(min_support, int) or min_support < 0:
             raise ValidationError(
                 f"NeedPredictor.min_support: expected a non-negative integer, got {min_support!r}"
@@ -934,6 +956,14 @@ class NeedPredictor:
             persisted_prior = _validate_domain_prior_min(data["domain_prior_min"])
             if not self._constructor_domain_prior_given:
                 self.domain_prior_min = persisted_prior
+        if "smoothing_alpha" in data:
+            # WORK046: a state written by a fresh (alpha=1.0) predictor
+            # round-trips its smoothing; legacy files without the key
+            # keep alpha=0.0 semantics exactly.
+            if not getattr(self, "_constructor_smoothing_given", False):
+                self.smoothing_alpha = _validate_non_negative_finite(
+                    data["smoothing_alpha"], "NeedPredictor.smoothing_alpha"
+                )
 
     def _load_state(self, data: dict) -> None:
         """Validate and install a serialized state mapping."""
@@ -1701,6 +1731,8 @@ class NeedPredictor:
                 }
         if self.domain_prior_min != DEFAULT_DOMAIN_PRIOR_MIN:
             state["domain_prior_min"] = self.domain_prior_min
+        if self.smoothing_alpha != DEFAULT_SMOOTHING_ALPHA:
+            state["smoothing_alpha"] = self.smoothing_alpha
         return state
 
     @classmethod
@@ -1712,7 +1744,7 @@ class NeedPredictor:
         threshold: float = 0.5,
         weights: dict | None = None,
         probability_floor: float = DEFAULT_PROBABILITY_FLOOR,
-        smoothing_alpha: float = DEFAULT_SMOOTHING_ALPHA,
+        smoothing_alpha: float | None = None,
         decay: float = DEFAULT_DECAY,
         outcome_cap: int = DEFAULT_OUTCOME_CAP,
         domain_prior_min: int = DEFAULT_DOMAIN_PRIOR_MIN,
@@ -1763,7 +1795,7 @@ class NeedPredictor:
         threshold: float = 0.5,
         weights: dict | None = None,
         probability_floor: float = DEFAULT_PROBABILITY_FLOOR,
-        smoothing_alpha: float = DEFAULT_SMOOTHING_ALPHA,
+        smoothing_alpha: float | None = None,
         decay: float = DEFAULT_DECAY,
         outcome_cap: int = DEFAULT_OUTCOME_CAP,
         domain_prior_min: int = DEFAULT_DOMAIN_PRIOR_MIN,
@@ -1771,8 +1803,10 @@ class NeedPredictor:
     ) -> "NeedPredictor":
         """Read a predictor state from a canonical JSON file.
 
-        Config kwargs mirror :meth:`__init__` (defaults = v1 behaviour);
-        the CLI ``predict``/``train`` paths use the defaults unchanged.
+        Config kwargs mirror :meth:`__init__`; ``smoothing_alpha=None``
+        restores the persisted value (or 0.0 for legacy files without
+        one).  The CLI ``predict``/``train`` paths use defaults
+        unchanged apart from the WORK046 fresh-state smoothing.
         """
         target = pathlib.Path(path)
         try:

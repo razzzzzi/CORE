@@ -34,9 +34,10 @@ in ``tests/test_work026.py``).
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Any, Iterable, Iterator, Union
+from typing import Any, Union
 
 from .errors import ValidationError
 from .models import WorkflowStep
@@ -510,9 +511,9 @@ def _support_context(flat, counts):
     """Per-trajectory signature sets + largest raw repeat counts (loop bounds)."""
     support_sets = [{_sig(step) for step in steps} for steps in flat]
     repeat_by_sig: list[dict[str, int]] = []
-    for steps, raw_counts in zip(flat, counts):
+    for steps, raw_counts in zip(flat, counts, strict=False):
         mapping: dict[str, int] = {}
-        for step, raw in zip(steps, raw_counts):
+        for step, raw in zip(steps, raw_counts, strict=False):
             signature = _sig(step)
             if raw > mapping.get(signature, 0):
                 mapping[signature] = raw
@@ -610,7 +611,7 @@ def _assemble_branch_routine(
         return True
 
     if len(distinct) <= 1:
-        for step, raw_count in zip(canonical, canonical_counts):
+        for step, raw_count in zip(canonical, canonical_counts, strict=False):
             if not _append(canonical_item(step, raw_count)):
                 break
         return items

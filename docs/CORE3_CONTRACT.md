@@ -31,15 +31,15 @@ Do NOT build the H200 burst, GPU economics, networking, web servers, or any exte
 - Timestamps: UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`.
 - Addresses: `^[1-9][0-9]*\.[1-9][0-9]*\.[1-9][0-9]*$`. Semver: strict `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$` — ASCII digits only, no leading zeros (`1.02.0` is rejected), matched with `\Z` so a trailing newline is not tolerated (`core3/models.py:SEMVER_PATTERN`, `core3/registry.py:_SEMVER_PATTERN`).
 - Every registry write is versioned (strictly increasing semver), TTL-aware, hash-pinned, and signature-gated (see §7).
-- Tests: `unittest` only. Acceptance command: `python -m unittest discover -s tests -v` run from the workspace root.
-- Source files UTF-8, LF line endings, no tabs (4 spaces), module docstrings, public functions typed and documented.
-- `core3/` is a package; tests import `core3...` directly from the workspace root.
+- Tests: `unittest` only, swept one module per subprocess under the 5-second rule (AGENTS.md section 5): `python tools/sweep_tests.py` from the repository root. A single uncapped `unittest discover` is never the gate.
+- Source files UTF-8, no tabs (4 spaces), module docstrings, public functions typed and documented. Line endings are **not** pinned by the sources themselves: this Windows workspace checks out CRLF, the publish tree is byte-identical, and there is no `.gitattributes` — so the enforceable rules are UTF-8/no-tabs/documentation, while LF-vs-CRLF normalization belongs to git configuration on the owner's machine, not to hand-edited sources.
+- `core3/` is a package; tests import `core3...` and `tests.helpers` directly from the repository root, with **no `sys.path` manipulation** (2026-12-22: the per-module preambles were removed so the score of module-level imports is clean under ruff E402).
 - No destructive operations (`wipe`, `rm -rf`) and no background servers.
 
 ## 3. Root layout and ownership
 
 ```
-C:\Users\Rex\AppData\prospero\core3\
+<repo-root>/
   docs\CORE3_CONTRACT.md         routed by lead (this file)
   ORCHESTRATION.md               routed by lead
   core3\errors.py                registry-core
@@ -243,7 +243,7 @@ Write gates on `put`:
 4. Seal content hash; if `signer`/key present, signature must verify against the sealed hash.
 5. Append event, update memory, rewrite snapshot.
 
-Signatures: two methods are supported. `hmac-sha256` (the **default**, legacy) is a **local shared-secret stand-in** for a production ed25519 human/owner signature — it authenticates writes inside this workspace only. `ed25519` is a real asymmetric scheme: pure-Python RFC 8032 (`core3/signatures_ed25519.py`), signature stored as `ed25519:<key_id>:<sighex>`, expressed payload = stable payload plus `{confidence, verified_by{by, method, at}}`, verifiable by a third party from the public key alone. Honest limit: Python big integers are **not constant-time**, so secret-scalar operations are not side-channel hardened; treat it as a local trust anchor, not a production identity system. State the chosen method whenever a signed entry is discussed. Integrity on read still fully checks content hashes and the event chain even when no key is available.
+Signatures: two methods are supported. The **CLI** defaults to `ed25519` (extended payload, WORK055) via `sign`; the **library** `sign_entry` default remains `hmac-sha256` for compatibility. `hmac-sha256` is a **local shared-secret stand-in** for a production ed25519 human/owner signature — it authenticates writes inside this workspace only and covers the content hash only. `ed25519` is a real asymmetric scheme: pure-Python RFC 8032 (`core3/signatures_ed25519.py`), signature stored as `ed25519:<key_id>:<sighex>`, expressed payload = stable payload plus `{confidence, verified_by{by, method, at}}`, verifiable by a third party from the public key alone. Honest limit: Python big integers are **not constant-time**, so secret-scalar operations are not side-channel hardened; treat it as a local trust anchor, not a production identity system. Neither method is production identity. State the chosen method whenever a signed entry is discussed. Integrity on read still fully checks content hashes and the event chain even when no key is available.
 
 ## 8. Router (`core3/retrieval.py`)
 
@@ -393,7 +393,7 @@ Index JSON shape (exact keys):
   "how": ["ordered implementation steps for a similar next block"],
   "what": [{"component":"...","path":"...","api":"...","why":"..."}],
   "handoff": {"to":"next-similar-work","read_first":["AGENTS.md","CORE3_INDEX.md","README.md"],
-              "acceptance":"python -m unittest discover -s tests -v",
+              "acceptance":"python tools/sweep_tests.py",
               "traps":["numeric adjacency is not semantic similarity","predictor overconfidence hardens wrong needs","stale TTL entries","unsigned writes are rejected"]},
   "stats": {"entries":15,"signed":15,"domains":7,"expired":0}
 }
@@ -428,12 +428,13 @@ Seed entries are **provisional**: omit `created_at`, `updated_at`, `content_hash
 ## 15. CLI (`core3/cli.py`, `core3/__main__.py`, owned by integrator)
 
 ```
-python -m core3 init [--root PATH] [--force] [--json]
-python -m core3 bootstrap [--root PATH] [--seed PATH] [--json]
-python -m core3 get NEED [--root PATH] [--k N] [--address A] [--tags A,B] [--include-pending] [--include-expired] [--min-text F] [--json]
+python -m core3 init [--root PATH] [--force] [--blob-refs] [--json]
+python -m core3 bootstrap [--root PATH] [--seed PATH] [--blob-refs] [--json]
+python -m core3 get NEED [--root PATH] [--k N] [--address A] [--tags A,B] [--include-pending] [--include-expired] [--min-text F] [--allow-hint-only] [--score-mode {additive,gated,multiplicative}] [--brief|--full] [--fields F] [--json]
 python -m core3 show ADDRESS [--root PATH] [--json]
 python -m core3 explain ADDRESS [--root PATH] [--need TEXT] [--now ISO] [--json]
-python -m core3 context NEED [--root PATH] [--k N] [--budget TOKENS] [--address A] [--tags A,B] [--min-text F] [--json]
+python -m core3 context NEED [--root PATH] [--k N] [--budget TOKENS] [--calibrated-tokens] [--address A] [--tags A,B] [--min-text F] [--allow-hint-only] [--score-mode {additive,gated,multiplicative}] [--json]
+python -m core3 pointers [NEED|--deref ADDRESS|--explain ADDRESS|--gc|--diff OLD NEW] [--root PATH] [--k N] [--budget TOKENS] [--address A] [--tags A,B] [--fields F] [--json]
 python -m core3 predict ADDRESS [--root PATH] [--tags A,B] [--top-k N] [--json]
 python -m core3 doctor [--root PATH] [--now ISO] [--within-days N] [--json]
 python -m core3 release [--path DIR] [--json]
@@ -453,7 +454,7 @@ python -m core3 import FILE [--root PATH] [--json]
 python -m core3 workflow FILE [--json]
 python -m core3 preconstruct --result TEXT --address A [--tags A,B] [--out PATH] [--root PATH] [--json]
 ```
-Exit 0 success, 1 handled error (message to stderr as `error: ...`), argparse usage errors exit 2. Default `--root` is the current working directory. `verify` loads `core3.key` when present. `index` must also rewrite `CORE3_INDEX.md`. JSON output uses canonical JSON + newline. Reconfigure stdout/stderr to UTF-8 in `main`. `bootstrap --seed PATH` overrides seed resolution (explicit arg > package `data/seed/entries.json` > cwd `examples/seed/entries.json`). `sign` mints `<root>/core3.key` when `--key-file` is absent and always prints the signed entry JSON; `--method ed25519` signs with an ed25519 seed/keypair and never silently downgrades to HMAC. `export` writes a zip that never contains the private key; `import` re-verifies the archive before installing under `--root`.
+Exit 0 success, 1 handled error (message to stderr as `error: ...`), argparse usage errors exit 2. Default `--root` is the current working directory. `verify` loads `core3.key` when present. `index` must also rewrite `CORE3_INDEX.md`. JSON output uses canonical JSON + newline. Reconfigure stdout/stderr to UTF-8 in `main`. `bootstrap --seed PATH` overrides seed resolution (explicit arg > package `data/seed/entries.json` > cwd `examples/seed/entries.json`). `sign` mints `<root>/core3.key` when `--key-file` is absent and always prints the signed entry JSON; the CLI default method is `ed25519` (extended payload: stable payload plus confidence/provenance, WORK055) and `--method hmac-sha256` remains the explicit legacy narrow scope -- ed25519 never silently downgrades. `export` writes a zip that never contains the private key; `import` re-verifies the archive before installing under `--root`.
 
 ## 16. Tests and acceptance
 
@@ -461,7 +462,7 @@ Integrator writes substantive tests under `tests/` (min 30 test methods) coverin
 address validation; canonical hash reproducibility; entry validation/roundtrip/seal; strict semver & unknown keys; store event chain + snapshot reproduce/replay, tamper detection; registry init/put/open, version conflict, TTL filtering, include_pending, signature required/verify, integrity report; retrieval ranking, address/tag boosts, numeric-adjacency counterexample; predictor learn/predict/confidence gate/persistence, d and hit-rate metrics; clusters deterministic + separation; workflow induction; PRE_CONSTRUCT hash stability and AGENTS.md contents; bootstrap idempotency with pinned key+clock, index shape, seed validity, knowledge sha filling; CLI e2e on temp roots (subprocess `python -m core3`).
 
 Global acceptance (verifier re-runs independently):
-1. Per-module sweep under the 5-second rule (`python .scratch/sweep_all.py`, AGENTS.md section 5) → all pass. Never one uncapped `discover`.
+1. Per-module sweep under the 5-second rule (`python tools/sweep_tests.py`, AGENTS.md section 5) → all pass. The shipped sweep enforces its own cap (default 5s, `--timeout`) and has no exception table: a module over the cap is a failure, not a tolerated batch. Never one uncapped `discover`.
 2. `python -m core3 verify --json` in workspace root → `ok: true`; chain, snapshot, entries, signatures checked.
 3. `python -m core3 get "canonical JSON sorted keys sha256 pinning" --json --k 1` → address `1.1.1`.
 4. `python -m core3 get "numeric adjacency is not semantic similarity" --json --k 3` → does not return 1.13.7483 merely because it is adjacent; semantic match expected.
@@ -470,7 +471,7 @@ Global acceptance (verifier re-runs independently):
 7. A second bootstrap with the same key+clock adds no events and produces the same registry sha.
 8. No non-stdlib imports anywhere in `core3/` or `tests/`; no network calls.
 
-Sandbox note (pinned by Round 1): `tempfile.mkdtemp()` / `TemporaryDirectory()` roots are unusable in this DSH Windows sandbox (protected DACL -> `PermissionError`). Tests must create plain directories under a workspace `.scratch/` directory (e.g. `Path.cwd()/".scratch"/f"r{n}"`), use best-effort `shutil.rmtree(..., ignore_errors=True)`, and tolerate leftover empty directories. Do not treat this as a product bug.
+Test fixtures: writable test roots live under a plain `.scratch/` directory at the repository root (e.g. `Path.cwd()/".scratch"/f"r{n}"`), created with `mkdir` and removed best-effort (`shutil.rmtree(..., ignore_errors=True)`); leftover empty directories are tolerated. `helpers.tmp_root` registers every directory it creates so survivors are removed at interpreter exit.
 
 ## 16.5 Supported surfaces (audit F-15 ruling)
 
@@ -480,7 +481,11 @@ Sandbox note (pinned by Round 1): `tempfile.mkdtemp()` / `TemporaryDirectory()` 
 | `core3.store_sqlite.SqliteEventStore` | **Experimental** | Standalone adapter, deliberately NOT re-exported from `core3/__init__`. Mirrors the store surface with identical chain semantics and JSONL interop, but no registry code path uses it. May change without semver-major protection until wired in. |
 | Schema migration ladders incl. v3 (`core3/migrate.py`) | **Supported (dry-run default)** | `migrate` is dry-run by default; v3 is the ladder head scaffold. Auto-migrate-on-open is opt-in only. |
 | ed25519 native (libsodium) backend | **Supported with probe gate** | Enabled only when the RFC 8032 self-test passes (F-01 fix); pure-Python fallback otherwise. |
-| HMAC-SHA256 signatures | **Legacy supported** | Default for new entries remains HMAC unless `--method ed25519`; both verify forever. |
+| HMAC-SHA256 signatures | **Legacy supported** | CLI-born entries default to ed25519 extended payload (WORK055); library `sign_entry` default remains HMAC for compatibility; both verify forever. |
+| Blob-reference events (`--blob-refs`, WORK050) | **Supported, opt-in** | New registries may store entries as content-addressed blobs; readers resolve embedded and blob forms transparently (mixed logs replay byte-identically). |
+| Pointer layer (`core3.pointer`, `pointers` verb) | **Supported** | Typed `PointerTo` index + pack surface; additive generated artifacts, never mutates signed payloads. |
+| `LatentScorer` (`"latent"`, WORK053b) | **Supported, opt-in** | Stdlib PMI-expansion scorer behind the Scorer protocol; TF-IDF remains the default scorer. |
+| Score modes (`--score-mode`, WORK051) | **Supported** | `additive` (default, historical) / `gated` / `multiplicative`; components always record raw boosts. |
 
 ## 17. Reporting protocol for subagents
 

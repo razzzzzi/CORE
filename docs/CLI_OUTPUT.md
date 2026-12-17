@@ -21,25 +21,30 @@ refuses non-TTY stdin without `--allow-scripted` with exit 1
 
 | Verb | Arguments / flags |
 | --- | --- |
-| `init` | `--root`, `--force`, `--json` |
-| `bootstrap` | `--root`, `--seed`, `--json` |
-| `get` | `need`, `--root`, `--k`, `--address`, `--tags`, `--include-pending`, `--include-expired`, `--min-text`, `--json` |
-| `show` | `address`, `--root`, `--json` |
+| `init` | `--root`, `--force`, `--blob-refs`, `--json` |
+| `bootstrap` | `--root`, `--seed`, `--blob-refs`, `--json` |
+| `get` | `need`, `--root`, `--k`, `--address`, `--tags`, `--include-pending`, `--include-expired`, `--min-text`, `--allow-hint-only`, `--score-mode`, `--scorer`, `--brief`, `--full`, `--fields`, `--json` |
+| `show` | `address`, `--root`, `--brief`, `--fields`, `--json` |
+| `explain` | `address`, `--root`, `--need`, `--now`, `--json` |
+| `context` | `need`, `--root`, `--k`, `--budget`, `--calibrated-tokens`, `--address`, `--tags`, `--include-pending`, `--include-expired`, `--min-text`, `--allow-hint-only`, `--score-mode`, `--scorer`, `--json` |
 | `predict` | `address`, `--root`, `--tags`, `--top-k`, `--json` |
 | `train` | `address`, `NEED`, `--root`, `--tags`, `--json` |
 | `measure` | `--predicted`, `--consumed`, `--records`, `--json` |
 | `verify` | `--root`, `--json` |
-| `index` | `--root`, `--out`, `--incremental`, `--json` |
-| `stats` | `--root`, `--json` |
+| `index` | `--root`, `--out`, `--incremental`, `--full`, `--json` |
+| `stats` | `--root`, `--cost`, `--json` |
+| `doctor` | `--root`, `--now`, `--within-days`, `--json` |
+| `release` | `--path`, `--json` |
 | `stale` | `--root`, `--now`, `--within-days`, `--json` |
 | `sign` | `file`, `--key-file`, `--root`, `--method`, `--by`, `--out`, `--json` |
 | `put` | `file`, `--root`, `--allow-unsigned`, `--json` |
 | `export` | `--root`, `--out`, `--json` |
-| `import` | `file`, `--root`, `--json` |
+| `import` | `file`, `--root`, `--key-file`, `--json` |
 | `workflow` | `file`, `--json` |
-| `preconstruct` | `--result`, `--address`, `--tags`, `--out`, `--json`, `--root` |
+| `preconstruct` | `--result`, `--address`, `--tags`, `--out`, `--min-text`, `--json`, `--root` |
 | `migrate` | `--root`, `--target`, `--dry-run`, `--apply`, `--to-version`, `--json` |
 | `repl` | `--root`, `--allow-scripted`, `--json` |
+| `pointers` | `ARGS`, `--root`, `--need`, `--k`, `--budget`, `--address`, `--tags`, `--include-pending`, `--include-expired`, `--min-text`, `--allow-hint-only`, `--score-mode`, `--scorer`, `--calibrated-tokens`, `--fields`, `--deref`, `--explain`, `--diff`, `--gc`, `--dry-run`, `--apply`, `--now`, `--index-file`, `--write`, `--allow-expired`, `--json` |
 | `completion` | `shell`, `--json` |
 
 ## JSON output shapes (per verb, `--json`)
@@ -51,16 +56,20 @@ entries).
 
 | Verb | JSON shape |
 | --- | --- |
-| `init` | `{"root", "entries", "snapshot_hash"}` |
+| `init` | `{"root", "entries", "snapshot_hash", "blob_refs"}` |
 | `bootstrap` | `{"root", "seed_file", "entries", "skipped", "written", "knowledge_warnings", "registry_sha256", "index": {"json", "md", "sha256"}, "index_json", "index_md"}` |
-| `get` | `[ {"address", "score", "components": {"text", "address", "tag"}, "entry"} ]` |
-| `show` | the stored entry document (`Entry.to_dict()`) |
-| `predict` | `{"address", "mode": "search"\|"predict", "confidence", "support", "predicted": [...], "reason"}` |
+| `get` | brief rows by default: `[ {"address", "title", "version", "score", "components": {"text", "address", "tag"}, "tags", "workflow_ops", "acceptance", "verified_status"} ]`; `--full` restores `{"address", "score", "components", "entry"}` |
+| `show` | the stored entry document (`Entry.to_dict()`), or `--brief`/`--fields` projection |
+| `explain` | `{"address", "title", "version", "provenance", "content_hash", "content_ok", "tags", "ttl", "expired", "knowledge", "knowledge_unresolved", "workflow_ops", "acceptance", "retrieval"?}` |
+| `context` | `core3.context/1`: `{"schema", "need", "hits": [brief rows], "meta": {"budget_tokens", "budget_bytes", "bytes", "measured_bytes", "est_tokens", "returned", "candidates", "token_estimator", "over_budget"}}` |
+| `predict` | `{"mode": "search"\|"predict", "confidence", "support", "predicted": [...], "probabilities", "reason"}` (no `address` key is emitted, cold or trained) |
 | `train` | `{"address", "blocks", "mean_d", "hit_rate", "predictor_path"}` |
-| `measure` | `{"blocks", "d", "hit_rate", "precision", "recall", "cost"}` (WORK032 adds `cost`; v1/WORK017 keys unchanged) |
-| `verify` | `{"ok", "checks": {"chain", "snapshot", "entries", "signatures", "knowledge", ...}, "errors": [...], "pending", "pending_addresses"}` -- exit 0 iff `ok:true` |
-| `index` | `{"json", "md", "sha256", "entries", "signed", "incremental", "unchanged"}` -- `incremental`/`unchanged` are WORK033 additive keys (see below) |
-| `stats` | registry counts mapping from `Registry.stats()` (`{"entries", "signed", "pending", "expired", ...}`) |
+| `measure` | `{"blocks", "d", "hit_rate", "precision", "recall", "f1", "brier", "missing", "predicted_total", "consumed_total", "per_address", "by_domain", "by_gate", "cost"}` (WORK032 adds `cost`/`brier` and the breakdowns; v1/WORK017 headline keys unchanged in meaning) |
+| `verify` | `{"ok", "checks": {"chain", "snapshot", "entries", "signatures"}, "errors": [...], "pending", "pending_addresses", "categories": {chain/snapshot/entries/signatures/knowledge: {"ok", "count" (errors), "checked", "ok_count", "errors"}}}` -- exit 0 iff `ok:true` (`knowledge` is a category, not a `checks` boolean) |
+| `index` | `{"json", "md", "ptr_md", "sha256", "entries", "signed", "compact", "incremental", "unchanged"}` -- `incremental`/`unchanged` are WORK033 additive keys (see below); `compact` reports the slim/full index shape |
+| `stats` | registry counts mapping from `Registry.stats()` (`{"entries", "signed", "pending", "expired", ...}`); `--cost` instead reports journal telemetry (`{"records", "skipped", "entries_scanned"/"latency_ms"/"cost_tokens": {"count", "missing", "total", "mean", "p95"}}`, absent data `None`) |
+| `doctor` | `{"root", "checks", "backend", "key", "seed_refs", "index", "stale", "stats", "verify", "warnings", "ok"}` -- exit 0 iff `ok:true` |
+| `release` | `core3.release/1`: `{"schema", "root", "version", "ok", "errors", "warnings", "checks"}` -- exit 0 iff the publish tree is complete |
 | `stale` | `{"now", "expired": [...], "pending": [...], "expiring": [{"address", "ttl", "days_left"}], "counts"}` |
 | `sign` | always the signed entry JSON (its payload), with or without `--json` |
 | `put` | the full stored entry document when `--json`; human summary otherwise |
@@ -70,6 +79,7 @@ entries).
 | `preconstruct` | the `PRE_CONSTRUCT` document (`PreConstruct.to_dict()`) |
 | `migrate` | `core3.migrate-report/1`: `{"schema", "component", "from_version", "to_version", "dry_run", "steps", "changed"}` (`all` adds nested `components` + `skipped`) |
 | `repl` | per-line delegated replies: canonical JSON when `--json` (read-only verbs only: `get`/`show`/`verify`/`stats`, plus `help`/`exit`) |
+| `pointers` | default: `core3.pointer-pack/1` `{"schema", "need", "pointers": [PointerTo], "meta", "index"}` (WORK042/WORK043); `--deref`: verified entry slice/projection; `--explain`: `{"explanation", "verdict"}`; `--diff`: `{"added", "removed", "changed", "moved", "unchanged", "bytes_delta"}`; `--gc`: `{"expired", "orphaned", "superseded", "freed_bytes", "kept", "dry_run"}` |
 | `completion` | the static shell script itself (not JSON), generated deterministically from the parser |
 
 ## WORK033 additions
@@ -126,6 +136,16 @@ unknown syntax.
 
 Static, deterministic script generated from `build_parser()` (declared
 verb order); re-running always emits identical bytes.
+
+Scope: **verb names only.** The generated scripts complete the 25 top-level
+verbs and nothing else — no per-verb flag completion (`--root`, `--json`, …)
+and no position-aware completion after a verb. That is a deliberate limit of
+the WORK033 generator, not an omission in a particular shell: all three
+scripts come from the same verb list, so `bash`, `zsh` and `powershell` stay
+in lockstep. Flag completion would need the script to also carry every
+subparser's option strings and to inspect `COMP_CWORD`/the previous word;
+`tests/test_work033.py` pins the current scope (`--help` epilogs and the verb
+set) rather than an unstated flag guarantee.
 
 ## Schema ladders (WORK031 seams, landed by WORK033)
 

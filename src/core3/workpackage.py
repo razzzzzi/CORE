@@ -35,19 +35,15 @@ import collections
 import json
 import pathlib
 import re
+from collections.abc import Iterable
 from dataclasses import replace
-from typing import Any, Iterable
+from typing import Any
 
 from .address import ADDRESS_PATTERN
 from .errors import ValidationError
 from .models import GATE_KINDS, Acceptance, Entry
 from .pathpolicy import check_syntactic_ref
-from .preconstruct import (
-    BUDGET_DEFAULTS,
-    PreConstruct,
-    build_preconstruct,
-    render_agents_md,
-)
+from .preconstruct import PreConstruct, build_preconstruct, render_agents_md
 
 try:  # WORK001 landed the strict loader; prefer it, fall back only if missing.
     from .canonical import strict_loads as _strict_loads

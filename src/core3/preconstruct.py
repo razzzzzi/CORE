@@ -30,10 +30,12 @@ render and hash stay byte-identical to the pre-WORK027 shapes:
 
 from __future__ import annotations
 
+import math
 import pathlib
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any, Iterable
+from typing import Any
 
 from .address import address_sort_key, normalize_tags, parse_address
 from .canonical import canonical_bytes, canonical_json, hash_obj, sha256_hex, strict_loads
@@ -285,7 +287,7 @@ def _validate_min_text_score(value: Any) -> float:
             f"got {type(value).__name__}"
         )
     floor = float(value)
-    if floor != floor or floor in (float("inf"), float("-inf")):
+    if floor != floor or floor in (math.inf, -math.inf):
         raise ValidationError("min_text_score: must be finite")
     if floor < 0.0 or floor > 1.0:
         raise ValidationError(

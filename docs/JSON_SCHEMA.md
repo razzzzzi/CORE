@@ -17,7 +17,16 @@ cannot silently drift. `models.py` is untouched by this block.
 | `entry_json_schema()` (alias `entry_schema()`) | Entry schema dict; components under `$defs` |
 | `model_json_schemas()` | Bundle: Entry under `properties.entry`, components under `$defs` |
 | `export_schemas()` | `{entry, tool_ref, knowledge_ref, workflow_step, acceptance, confidence, verified_by, $defs}` |
-| `write_schemas(path)` | Writes `export_schemas()` as canonical JSON (+ one trailing newline); returns the `Path` |
+| `pointer_index_json_schema()` | Fresh `core3.pointer-index/1` schema for the WORK041 pointer index |
+| `write_schemas(path)` | Writes `export_schemas()` as canonical JSON, LF-terminated; returns the `Path` |
+
+`write_schemas` emits **bytes**, not text: the payload is
+`canonical_json(export_schemas())` + one `"\n"`, UTF-8 encoded. It must not
+use `Path.write_text`, whose `newline=None` default translates `"\n"` to
+`os.linesep` and would produce CRLF on Windows — breaking the documented
+cross-platform byte-stability. The sibling writers (`bootstrap._write_bytes`,
+the `registry`/`metrics` journals) pin `newline="\n"` for the same reason, and
+`test_work029` asserts the raw bytes contain no `\r`.
 
 Schema names (`$id`): `https://core3.local/schemas/Entry`, `.../ToolRef`,
 `.../KnowledgeRef`, `.../WorkflowStep`, `.../Acceptance`, `.../Confidence`,

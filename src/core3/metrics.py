@@ -36,11 +36,12 @@ import json
 import math
 import os
 import pathlib
-from typing import Iterable
+from collections.abc import Iterable
 
 from .address import address_sort_key, parse_address
 from .canonical import canonical_json
 from .errors import ValidationError
+from .store import repair_jsonl_tail
 
 JIT_TABLE: tuple[tuple[float, float], ...] = (
     (0.50, 5.0),
@@ -355,10 +356,43 @@ def _accumulate_measure_breakdowns(
     _accumulate_cost(cost, record, position, default_baseline)
 
 
+def _record_brier(record: dict, consumed_set: set[str], position: int) -> float | None:
+    """Per-record Brier score from optional ``probabilities``, or None.
+
+    ``probabilities`` maps address -> p in [0, 1].  The candidate set is
+    the union of probability keys and the consumed set (missing p = 0).
+    Invalid probabilities raise :class:`ValidationError` (same policy
+    as cost fields: present-but-invalid is an error, absent is ``None``).
+    """
+    raw = record.get("probabilities")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValidationError(
+            f"measure: record {position} 'probabilities' must be an object"
+        )
+    probs: dict[str, float] = {}
+    for address, value in raw.items():
+        canonical = str(parse_address(address))
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or not 0.0 <= float(value) <= 1.0:
+            raise ValidationError(
+                f"measure: record {position} probability for {address!r} must be a number in [0, 1]"
+            )
+        probs[canonical] = float(value)
+    candidates = set(probs) | set(consumed_set)
+    if not candidates:
+        return None
+    total = 0.0
+    for address in candidates:
+        outcome = 1.0 if address in consumed_set else 0.0
+        total += (probs.get(address, 0.0) - outcome) ** 2
+    return total / len(candidates)
+
+
 def _measure_kpis(
     *,
     blocks, d_sum, hits, predicted_total, consumed_total, hits_precision,
-    missing, by_domain, by_gate, per_address, cost,
+    missing, by_domain, by_gate, per_address, cost, brier=None,
 ) -> dict:
     """Final KPI assembly for :func:`measure` (precision/recall/F1 + groups)."""
     precision = (hits_precision / predicted_total) if predicted_total else 0.0
@@ -382,6 +416,9 @@ def _measure_kpis(
             for address in sorted(per_address, key=address_sort_key)
         },
         "cost": _finalize_cost(cost),
+        # WORK046/U-11: calibration (Brier) over records carrying
+        # probabilities; None when none do (never fabricated).
+        "brier": brier,
     }
 
 
@@ -496,6 +533,8 @@ def measure(records: Iterable[dict], *, default_baseline: float | None = None) -
     by_gate: dict[str, dict] = {}
     per_address: dict[str, dict] = {}
     cost = _empty_cost()
+    brier_sum = 0.0
+    brier_blocks = 0
 
     for position, record in enumerate(records):
         predicted, consumed, predicted_set, consumed_set, intersection, block_d, covered = (
@@ -514,6 +553,10 @@ def measure(records: Iterable[dict], *, default_baseline: float | None = None) -
                 default_baseline=default_baseline,
             )
         )
+        record_brier = _record_brier(record, consumed_set, position)
+        if record_brier is not None:
+            brier_sum += record_brier
+            brier_blocks += 1
 
     return _measure_kpis(
         blocks=blocks, d_sum=d_sum, hits=hits,
@@ -521,6 +564,7 @@ def measure(records: Iterable[dict], *, default_baseline: float | None = None) -
         hits_precision=hits_precision, missing=missing,
         by_domain=by_domain, by_gate=by_gate,
         per_address=per_address, cost=cost,
+        brier=(brier_sum / brier_blocks) if brier_blocks else None,
     )
 
 
@@ -564,7 +608,7 @@ def _validate_jit_table(table, where: str = "jit_table") -> tuple[tuple[float, f
     return tuple(cleaned)
 
 
-def jit_retrievals_per_block(d: float, jit_table=None) -> float:
+def jit_retrievals_per_block(d: float, jit_table: Iterable | None = None) -> float:
     """Interpolate the d-to-JIT-retrievals table.
 
     ``d <=`` first table point maps to that point's retrieval cap and
@@ -587,7 +631,7 @@ def jit_retrievals_per_block(d: float, jit_table=None) -> float:
         return table[0][1]
     if value >= table[-1][0]:
         return table[-1][1]
-    for (left_d, left_jit), (right_d, right_jit) in zip(table, table[1:]):
+    for (left_d, left_jit), (right_d, right_jit) in zip(table, table[1:], strict=False):
         if left_d <= value <= right_d:
             # Audit F-05: exact breakpoint hits return the table value
             # verbatim (no interpolation drift like 1.9999999999999996).
@@ -780,7 +824,7 @@ def sign_test_p(improved: int, worsened: int) -> float | None:
     return min(1.0, 2.0 * tail / (2 ** effective))
 
 
-def d_ci(records) -> dict:
+def d_ci(records: Iterable) -> dict:
     """95% CI for the mean per-block ``d`` over ``records``.
 
     Records use the same shape as :func:`significance` (computed from
@@ -800,7 +844,7 @@ def _paired_diffs(before, after):
     improved = worsened = ties = 0
     d_before_sum = d_after_sum = 0.0
     hits_before = hits_after = 0
-    for (d_before, hit_before), (d_after, hit_after) in zip(before, after):
+    for (d_before, hit_before), (d_after, hit_after) in zip(before, after, strict=False):
         diff = d_after - d_before
         diffs.append(diff)
         hit_diffs.append((1.0 if hit_after else 0.0) - (1.0 if hit_before else 0.0))
@@ -862,7 +906,7 @@ def _significance_report(
     }
 
 
-def significance(records_before, records_after) -> dict:
+def significance(records_before: Iterable, records_after: Iterable) -> dict:
     """Paired before/after significance summary over per-block records.
 
     Both iterables must have the same length and pair up positionally
@@ -939,6 +983,10 @@ class HistoryLog:
                 f"HistoryLog.append: entry is not canonical-JSON serializable: {exc}"
             ) from exc
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # A crash mid-append can leave a partial final line; repair before
+        # appending or the new record glues onto it and both are lost to
+        # load() (round 57, same splice as the event log/journal).
+        repair_jsonl_tail(self.path)
         with self.path.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(line)
             handle.flush()
@@ -977,12 +1025,12 @@ class HistoryLog:
         return entries
 
 
-def append_history(path, entry: dict) -> dict:
+def append_history(path: str | pathlib.Path, entry: dict) -> dict:
     """Append one entry to the history JSONL at ``path`` (see HistoryLog)."""
     return HistoryLog(path).append(entry)
 
 
-def load_history(path) -> list[dict]:
+def load_history(path: str | pathlib.Path) -> list[dict]:
     """Load all well-formed history entries at ``path``.
 
     Thin wrapper over :meth:`HistoryLog.load`; use ``HistoryLog``
@@ -1017,7 +1065,7 @@ def _trend_slope(values: list[float | None]) -> float:
     return (n * sum_xy - sum_x * sum_y) / denominator
 
 
-def dashboard_data(history, window: int = 20) -> dict:
+def dashboard_data(history: Iterable, window: int = 20) -> dict:
     """Build renderer-ready series from longitudinal history entries.
 
     Pure function (no I/O, no plotting): takes history entry dicts --

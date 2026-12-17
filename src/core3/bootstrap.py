@@ -41,14 +41,23 @@ from __future__ import annotations
 
 import os
 import pathlib
+from collections.abc import Callable
 from dataclasses import replace
-from typing import Any, Callable
+from typing import Any
 
 from .address import DOMAINS, address_sort_key
 from .canonical import canonical_bytes, hash_file, sha256_hex, strict_loads, utc_now
-from .errors import ValidationError
+from .errors import ConflictError, ValidationError
 from .models import Entry, KnowledgeRef
-from .registry import KEY_FILE, Registry, generate_key, load_key, sign_entry, verify_signature
+from .registry import (
+    KEY_FILE,
+    Registry,
+    _install_key_create_only,
+    generate_key,
+    load_key,
+    sign_entry,
+    verify_signature,
+)
 
 Clock = Callable[[], str]
 
@@ -158,7 +167,7 @@ SEED_ENTRY_OPTIONAL_KEYS = ("changelog", "supersedes")
 # "Generated-artifact pin convention").  The index embeds the registry
 # snapshot hash and ``generated_at``, so any pin on these files is stale on
 # the next regeneration by construction.
-_GENERATED_ARTIFACT_NAMES: frozenset[str] = frozenset({INDEX_JSON_NAME, INDEX_MD_NAME})
+_GENERATED_ARTIFACT_NAMES: frozenset[str] = frozenset({INDEX_JSON_NAME, INDEX_MD_NAME, "CORE3_PTR.md"})
 
 LOOP_STEPS: tuple[str, ...] = (
     "RESULT",
@@ -608,7 +617,7 @@ def _load_merge_source(merge: pathlib.Path | str | dict[str, Any]) -> dict[str, 
         # Reuse the full loader on an in-memory copy by materializing the
         # mapping next to the merge target is racy; instead validate the
         # mapping with the same helpers load_seed uses, via a temp file in
-        # a plain scratch dir (tempfile is broken in this sandbox).
+        # a plain scratch directory.
         scratch = pathlib.Path.cwd() / ".scratch" / "work033-merge"
         scratch.mkdir(parents=True, exist_ok=True)
         probe = scratch / "merge-source.json"
@@ -916,12 +925,20 @@ def _resolve_key(key: bytes | str | None, key_path: pathlib.Path) -> bytes:
                 handle.flush()
                 if os.name == "posix":
                     os.fsync(handle.fileno())
-            os.replace(tmp_path, key_path)
-        except BaseException:
+            _install_key_create_only(tmp_path, key_path)
+        except BaseException:  # noqa: BLE001 - cleanup temp file, then reraise
             tmp_path.unlink(missing_ok=True)
             raise
     except OSError as exc:
         raise ValidationError(f"bootstrap: cannot write {key_path}: {exc}") from exc
+    # A racing creator may have won: adopt its key only if it matches ours,
+    # otherwise refuse exactly as the existing-different-key path does.
+    if key_path.exists():
+        existing = load_key(key_path)
+        if existing != resolved:
+            raise ValidationError(
+                f"bootstrap: {key_path} holds a different key; refusing to mix signatures"
+            )
     return resolved
 
 
@@ -953,7 +970,22 @@ def _bootstrap_fill_entries(
             entry, root=target_root, stamp=stamp, cache=cache, warnings=knowledge_warnings
         )
         signed = sign_entry(prepared, key_bytes, by="local_head", at=clock())
-        registry.put(signed, actor="local_head")
+        try:
+            registry.put(signed, actor="local_head")
+        except ConflictError:
+            # A concurrent bootstrap landed this address between our
+            # in-memory check and put (round 55, measured).  Reload and
+            # skip only when their version now satisfies the seed;
+            # anything else is a genuine conflict and must surface.
+            registry.reload()
+            existing = registry.get_by_address(entry.address)
+            if (
+                existing is not None
+                and _version_key(existing.version) >= _version_key(entry.version)
+            ):
+                skipped += 1
+                continue
+            raise
         written += 1
     return skipped, written
 
@@ -993,6 +1025,7 @@ def bootstrap(
     seed_file: pathlib.Path | str | None = None,
     key: bytes | str | None = None,
     clock: Clock = utc_now,
+    blob_refs: bool = False,
 ) -> dict[str, Any]:
     """Fill, sign, and store the seed, then write the CORE3 index.
 
@@ -1017,7 +1050,7 @@ def bootstrap(
 
     target_root.mkdir(parents=True, exist_ok=True)
     key_bytes = _resolve_key(key, target_root / KEY_FILE)
-    registry = Registry.init(target_root, clock=clock, key=key_bytes, require_verified=True)
+    registry = Registry.init(target_root, clock=clock, key=key_bytes, require_verified=True, blob_refs=blob_refs)
 
     knowledge_warnings: list[str] = []
     skipped, written = _bootstrap_fill_entries(
@@ -1180,7 +1213,7 @@ def _registry_head_and_seq(registry: Registry) -> tuple[str, int | None]:
     if store is not None:
         try:
             events = store.read_events()
-        except Exception:
+        except Exception:  # noqa: BLE001 - sidecar seq is best-effort provenance
             events = None  # sidecar seq is best-effort provenance
         if events is not None:
             seq = len(events)
@@ -1206,6 +1239,9 @@ def _index_entry_projection(entries, *, compact: bool) -> tuple[list[dict[str, A
         number = address_sort_key(entry.address)[0]
         represented_domains.add(number)
         if compact:
+            # WORK044/U-07 (audit F-07): carry ``gate`` and ``tags`` in the
+            # slim row so the compact Markdown table can render them
+            # without a second dereference.  The full row is unchanged.
             index_entries.append(
                 {
                     "address": entry.address,
@@ -1213,6 +1249,8 @@ def _index_entry_projection(entries, *, compact: bool) -> tuple[list[dict[str, A
                     "version": entry.version,
                     "content_hash": entry.content_hash,
                     "status": entry.verified_by.status,
+                    "gate": entry.acceptance.gate,
+                    "tags": list(entry.tags),
                     "domain": DOMAINS.get(number, f"domain-{number}"),
                 }
             )
@@ -1544,9 +1582,11 @@ def _render_index_entries(add, entries, domains) -> None:
         for entry in sorted(grouped[number], key=lambda item: address_sort_key(str(item.get("address")))):
             address = _cell(entry.get("address", ""))
             title = _cell(entry.get("title", ""))
-            gate = _cell((entry.get("acceptance") or {}).get("gate", ""))
+            gate = _cell(entry.get("gate") or (entry.get("acceptance") or {}).get("gate", ""))
             version = _cell(entry.get("version", ""))
-            verified = _cell((entry.get("verified_by") or {}).get("status", ""))
+            verified = _cell(
+                entry.get("status") or (entry.get("verified_by") or {}).get("status", "")
+            )
             tags = ", ".join(f"`{_cell(tag)}`" for tag in (entry.get("tags") or []))
             add(
                 f"| `{address}` | {title} | {gate} | {version} | {verified} "
@@ -1600,27 +1640,130 @@ def render_index_md(index: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
+PTR_MD_NAME = "CORE3_PTR.md"
+
+
+def render_pointer_md(index: dict[str, Any], *, title_limit: int = 40) -> str:
+    """Render the one-page pointer summary (WORK045/U-08, audit F-08).
+
+    ``CORE3_PTR.md`` is the cheap read-first surface: thesis, registry
+    pin, the loop, traps, pointer commands, and a compact
+    address/gate/status/title table.  The full ``CORE3_INDEX.md``
+    (how/what/domain tables) stays available on demand; nothing is
+    deleted, it is moved behind the summary.  Deterministic in
+    ``index`` only, like :func:`render_index_md`.
+    """
+    if not isinstance(index, dict):
+        raise ValidationError(
+            f"render_pointer_md: expected an index mapping, got {type(index).__name__}"
+        )
+    lines: list[str] = []
+
+    def add(text: str = "") -> None:
+        lines.append(text)
+
+    _render_pointer_head(index, add)
+    _render_pointer_loop_traps(index, add)
+    _render_pointer_domains(index, title_limit, add)
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _render_pointer_head(index: dict[str, Any], add: Callable[[str], None]) -> None:
+    registry = index.get("registry") or {}
+    stats = index.get("stats") or {}
+    entries = list(index.get("entries") or [])
+    thesis = str(index.get("thesis") or "").strip()
+    add("# CORE3 Pointer Summary")
+    add("")
+    add(
+        f"Snapshot `{str(registry.get('sha256', ''))[:16]}…` · "
+        f"{_cell(stats.get('entries', len(entries)))} entries · "
+        f"{_cell(stats.get('signed', ''))} signed · read this first, "
+        "then `CORE3_INDEX.md` / `python -m core3 show` on demand."
+    )
+    add("")
+    add("Regenerate: `python -m core3 index` (writes this file too).")
+    add("")
+    if thesis:
+        short = thesis if len(thesis) <= 300 else thesis[:297].rstrip() + "…"
+        add(short)
+        add("")
+
+
+def _render_pointer_loop_traps(index: dict[str, Any], add: Callable[[str], None]) -> None:
+    handoff = index.get("handoff") or {}
+    add("## Loop")
+    add("")
+    for number, step in enumerate(index.get("loop") or LOOP_STEPS, start=1):
+        name = str(step)
+        add(f"{number}. **{_cell(name)}** — {_cell(_LOOP_HINTS.get(name, ''))}")
+    add("")
+    traps = [str(item) for item in (handoff.get("traps") or [])]
+    if traps:
+        add("## Traps")
+        add("")
+        for trap in traps:
+            add(f"- {trap}")
+        add("")
+    add("## Pointers")
+    add("")
+    add("```powershell")
+    add('python -m core3 pointers "the need in plain language" --k 5 --budget 1500 --json')
+    add("python -m core3 pointers 1.2.1 --deref --fields title,workflow,acceptance --json")
+    add('python -m core3 get "the need" --k 5 --json        # brief rows by default')
+    add("python -m core3 show 1.2.1 --json                   # one full entry")
+    add("```")
+    add("")
+
+
+def _render_pointer_domains(index: dict[str, Any], title_limit: int, add: Callable[[str], None]) -> None:
+    entries = list(index.get("entries") or [])
+    domains = index.get("domains") or {}
+    grouped: dict[int, list[dict]] = {}
+    for entry in entries:
+        grouped.setdefault(_domain_of(entry), []).append(entry)
+    domain_names: dict[int, str] = {}
+    for key, value in domains.items():
+        try:
+            domain_names[int(key)] = str(value)
+        except (TypeError, ValueError):
+            continue
+    for number in sorted(grouped):
+        name = domain_names.get(number) or DOMAINS.get(number, "unclassified")
+        rows = sorted(grouped[number], key=lambda item: address_sort_key(str(item.get("address"))))
+        add(f"### {name} ({len(rows)})")
+        add("")
+        add("| Address | Gate | Status | Title |")
+        add("| --- | --- | --- | --- |")
+        for entry in rows:
+            gate = _cell(entry.get("gate") or (entry.get("acceptance") or {}).get("gate", ""))
+            status = _cell(entry.get("status") or (entry.get("verified_by") or {}).get("status", ""))
+            title = _cell(entry.get("title", ""))
+            if len(title) > title_limit:
+                title = title[: title_limit - 1].rstrip() + "…"
+            add(f"| `{_cell(entry.get('address', ''))}` | {gate} | {status} | {title} |")
+        add("")
+
+
 # --------------------------------------------------------------------------- #
 # Index files
 # --------------------------------------------------------------------------- #
 
 
 def _write_bytes(path: pathlib.Path, data: bytes) -> None:
-    """Atomically write ``data`` to ``path`` without the tempfile module."""
-    directory = path.parent
-    temporary = directory / f".{path.name}.tmp"
+    """Atomically write ``data`` to ``path``.
+
+    Delegates to :func:`core3.store.atomic_write_bytes`, whose temp names
+    are unique per writer (``mkstemp``).  The previous fixed
+    ``.{name}.tmp`` name made two concurrent index writers collide on the
+    same temp file under concurrency -- one writer's temp
+    was the other's target moment.
+    """
+    from .store import atomic_write_bytes
+
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-        with temporary.open("wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except OSError as exc:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+        atomic_write_bytes(path, data)
+    except Exception as exc:  # noqa: BLE001 - preserve ValidationError surface
         raise ValidationError(f"write_index: cannot write {path}: {exc}") from exc
 
 
@@ -1658,13 +1801,34 @@ def write_index(
     target = pathlib.Path(out_dir) if out_dir is not None else pathlib.Path(root)
     json_path = target / INDEX_JSON_NAME
     md_path = target / INDEX_MD_NAME
+    ptr_path = target / PTR_MD_NAME
     state_path = target / INDEX_STATE_NAME
 
+    # Serialize the whole artifact sequence under the store lock (round 59):
+    # the fast-path check, generation, and the four artifact writes are one
+    # consistency unit.  Unlocked, two index writers interleaved their
+    # JSON/MD/PTR/state sets (and collided on temp names before that fix).
+    store = getattr(registry, "_store", None)
+    if store is None:
+        return _write_index_locked(
+            registry, json_path, md_path, ptr_path, state_path,
+            seed_file=seed_file, compact=compact, incremental=incremental,
+            root=root, out_dir=out_dir,
+        )
+    with store.locked():
+        return _write_index_locked(
+            registry, json_path, md_path, ptr_path, state_path,
+            seed_file=seed_file, compact=compact, incremental=incremental,
+            root=root, out_dir=out_dir,
+        )
+
+
+def _write_index_locked(registry, json_path, md_path, ptr_path, state_path, *, seed_file, compact, incremental, root, out_dir) -> dict[str, Any]:
+    """Fast-path + generate + write artifacts (caller holds the store lock)."""
     if incremental:
         fast = _index_fast_path(registry, json_path, md_path, state_path)
         if fast is not None:
             return fast
-
     index = generate_index(
         registry,
         seed_file=seed_file,
@@ -1673,11 +1837,12 @@ def write_index(
         root=root,
         out_dir=out_dir,
     )
-    json_bytes = _write_index_artifacts(registry, index, json_path, md_path, state_path)
+    json_bytes = _write_index_artifacts(registry, index, json_path, md_path, ptr_path, state_path)
 
     return {
         "json": str(json_path),
         "md": str(md_path),
+        "ptr_md": str(ptr_path),
         "sha256": sha256_hex(json_bytes),
         "index": index,
         "unchanged": False,
@@ -1703,6 +1868,7 @@ def _index_fast_path(registry: Registry, json_path: pathlib.Path, md_path: pathl
     return {
         "json": str(json_path),
         "md": str(md_path),
+        "ptr_md": str(json_path.parent / PTR_MD_NAME),
         "sha256": prior_registry.get("sha256"),
         "index": prior,
         "unchanged": True,
@@ -1710,11 +1876,12 @@ def _index_fast_path(registry: Registry, json_path: pathlib.Path, md_path: pathl
     }
 
 
-def _write_index_artifacts(registry: Registry, index: dict[str, Any], json_path: pathlib.Path, md_path: pathlib.Path, state_path: pathlib.Path) -> bytes:
+def _write_index_artifacts(registry: Registry, index: dict[str, Any], json_path: pathlib.Path, md_path: pathlib.Path, ptr_path: pathlib.Path, state_path: pathlib.Path) -> bytes:
     """Write JSON + MD artifacts and refresh the index-state sidecar."""
     json_bytes = canonical_bytes(index)
     _write_bytes(json_path, json_bytes)
     _write_bytes(md_path, render_index_md(index).encode("utf-8"))
+    _write_bytes(ptr_path, render_pointer_md(index).encode("utf-8"))
     _write_index_state(state_path, _index_state_for(registry, index))
     return json_bytes
 
@@ -1734,6 +1901,7 @@ __all__ = [
     "LOOP_STEPS",
     "MIGRATE_REPORT_SCHEMA",
     "PACKAGE_SEED_PATH",
+    "PTR_MD_NAME",
     "SEED_ENTRY_OPTIONAL_KEYS",
     "SEED_OPTIONAL_KEYS",
     "SEED_SCHEMA",
@@ -1748,6 +1916,7 @@ __all__ = [
     "load_seed",
     "merge_seeds",
     "render_index_md",
+    "render_pointer_md",
     "verify_seed_signature",
     "write_index",
 ]

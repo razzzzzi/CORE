@@ -65,7 +65,8 @@ import pathlib
 import tempfile
 import threading
 import time
-from typing import Any, Iterator
+from collections.abc import Iterator
+from typing import Any
 
 from .address import address_sort_key, parse_address
 from .canonical import canonical_bytes, hash_obj, sha256_hex, strict_loads
@@ -219,10 +220,115 @@ def atomic_write_bytes(path: pathlib.Path | str, data: bytes) -> None:
     except OSError as exc:
         temp_path.unlink(missing_ok=True)
         raise IntegrityError(f"{target}: cannot write file atomically: {exc}") from exc
-    except BaseException:
+    except BaseException:  # noqa: BLE001 - cleanup temp file, then reraise
         temp_path.unlink(missing_ok=True)
         raise
     _fsync_dir(directory)
+
+
+def repair_jsonl_tail(path: pathlib.Path | str, *, fd: int | None = None) -> None:
+    """Make a JSONL file end on a complete line before appending to it.
+
+    Shared by every append-only JSONL writer (event log, journal, metrics
+    history, migration audit log).  Writers always emit one
+    newline-terminated line per record, so a final chunk without ``"\\n"`` is
+    either a complete record that lost only its terminator (keep it and
+    terminate it) or a partial append from a crash (truncate it: it was
+    never acknowledged).  Appending onto either shape without repair glues
+    the new record to the partial bytes and destroys both records -- the
+    round-48 splice, found again in the journal (round 56) and in the
+    metrics/migration logs (round 57).
+
+    Healthy-path cost is one tail-byte check via seek; the file is read only
+    when the tail is actually unterminated.  Caller must hold whatever lock
+    serializes appends to ``path``.  When ``fd`` is given (an append-mode
+    descriptor whose byte lock excludes even this process on Windows), the
+    repair operates through that descriptor instead of a fresh open.
+    Raises :class:`IntegrityError` on OSError other than a vanished file
+    mid-check.
+    """
+    if fd is not None:
+        _repair_jsonl_tail_fd(pathlib.Path(path), fd)
+        return
+    target = pathlib.Path(path)
+    if not target.exists():
+        return
+    if _jsonl_tail_terminated(target):
+        return
+    data = target.read_bytes()
+    start, keep = _jsonl_tail_verdict(data)
+    try:
+        if keep:
+            with target.open("ab") as handle:
+                handle.write(b"\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        else:
+            with target.open("r+b") as handle:
+                handle.truncate(start)
+                handle.flush()
+                os.fsync(handle.fileno())
+    except OSError as exc:
+        raise IntegrityError(f"{target}: cannot repair JSONL tail: {exc}") from exc
+
+
+def _jsonl_tail_terminated(target: pathlib.Path) -> bool:
+    """Healthy-path probe: empty file or last byte is a newline (or unreadable)."""
+    try:
+        with target.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            if size == 0:
+                return True
+            handle.seek(size - 1)
+            return handle.read(1) == b"\n"
+    except OSError:
+        return True
+
+
+def _jsonl_tail_verdict(data: bytes) -> tuple[int, bool]:
+    """Return ``(tail_start, keep)`` for unterminated content ``data``."""
+    start = data.rfind(b"\n") + 1
+    tail = data[start:]
+    keep = False
+    if tail.strip():
+        try:
+            parsed = strict_loads(tail.decode("utf-8").strip())
+            keep = isinstance(parsed, dict)
+        except Exception:  # noqa: BLE001 - unparseable tail is a partial write
+            keep = False
+    return start, keep
+
+
+def _repair_jsonl_tail_fd(target: pathlib.Path, fd: int) -> None:
+    """Descriptor form of :func:`repair_jsonl_tail` (locked append fd)."""
+    try:
+        size = os.fstat(fd).st_size
+        if size == 0:
+            return
+        last = os.pread(fd, 1, size - 1) if hasattr(os, "pread") else None
+        if last is None:
+            os.lseek(fd, size - 1, os.SEEK_SET)
+            last = os.read(fd, 1)
+        if last == b"\n":
+            return
+        if hasattr(os, "pread"):
+            data = os.pread(fd, size, 0)
+        else:
+            os.lseek(fd, 0, os.SEEK_SET)
+            data = os.read(fd, size)
+    except OSError as exc:
+        raise IntegrityError(f"{target}: cannot inspect JSONL tail: {exc}") from exc
+    start, keep = _jsonl_tail_verdict(data)
+    try:
+        if keep:
+            os.lseek(fd, 0, os.SEEK_END)
+            os.write(fd, b"\n")
+        else:
+            os.ftruncate(fd, start)
+        os.fsync(fd)
+    except OSError as exc:
+        raise IntegrityError(f"{target}: cannot repair JSONL tail: {exc}") from exc
 
 
 def _validate_append_args(*, op, address, version, entry, actor, at, compacted_head) -> str:
@@ -256,8 +362,13 @@ def _validate_append_args(*, op, address, version, entry, actor, at, compacted_h
     return canonical_address
 
 
-def _build_append_event(*, seq, op, at, actor, canonical_address, version, entry, previous, compacted_head) -> dict:
-    """Assemble + hash one append event (pure; no I/O)."""
+def _build_append_event(*, seq, op, at, actor, canonical_address, version, entry, previous, compacted_head, entry_blob: str | None = None) -> dict:
+    """Assemble + hash one append event (pure; no I/O).
+
+    WORK050: with ``entry_blob`` set the stored body carries
+    ``entry=None`` plus the content-addressed reference, so the log
+    line is ~250 bytes instead of entry-sized.
+    """
     event: dict[str, Any] = {
         "seq": seq,
         "op": op,
@@ -265,9 +376,11 @@ def _build_append_event(*, seq, op, at, actor, canonical_address, version, entry
         "actor": actor,
         "address": canonical_address,
         "version": version,
-        "entry": entry,
+        "entry": None if entry_blob else entry,
         "prev": previous,
     }
+    if entry_blob:
+        event["entry_blob"] = entry_blob
     if compacted_head is not None:
         event["compacted_head"] = compacted_head
     event["hash"] = hash_obj(event)
@@ -276,12 +389,24 @@ def _build_append_event(*, seq, op, at, actor, canonical_address, version, entry
 
 def _gc_manifest_record(removed: list[dict], total: int) -> dict:
     """Build the additive manifest ``gc`` record for a collection."""
+    collected: list[dict[str, Any]] = []
+    for item in removed:
+        entry: dict[str, Any] = {
+            "bytes": int(item["bytes"]),
+            "path": str(item["path"]),
+        }
+        if "index" in item:
+            entry["kind"] = "archive"
+            entry["index"] = int(item["index"])
+        elif "digest" in item:
+            entry["kind"] = "blob"
+            entry["digest"] = str(item["digest"])
+        else:
+            entry["kind"] = "blob"
+        collected.append(entry)
     return {
         "schema": LOG_MANIFEST_SCHEMA,
-        "collected": [
-            {"index": int(item["index"]), "bytes": int(item["bytes"]), "path": str(item["path"])}
-            for item in removed
-        ],
+        "collected": collected,
         "bytes": total,
         "dry_run": False,
     }
@@ -294,9 +419,17 @@ class RegistryStore:
     entry content belongs to :mod:`core3.models` and :mod:`core3.registry`.
     """
 
-    def __init__(self, root: pathlib.Path | str) -> None:
-        """Bind the store to ``root`` (the registry directory is ``root/registry``)."""
+    def __init__(self, root: pathlib.Path | str, *, blob_refs: bool = False) -> None:
+        """Bind the store to ``root`` (the registry directory is ``root/registry``).
+
+        ``blob_refs=True`` (WORK050/U-09, audit F-13) writes new put/sign
+        events as content-addressed blob references instead of embedded
+        entries; readers resolve both forms transparently, so a mixed
+        log replays byte-identically.  Default ``False`` keeps the
+        historical embedded-entry bytes exactly.
+        """
         self._root = pathlib.Path(root)
+        self._blob_refs = bool(blob_refs)
         self._lock_key = _lock_key(self.registry_dir)
         self._process_lock = _process_lock_for(self._lock_key)
         # WORK016/U-14: incremental tail state kept across appends on this
@@ -348,6 +481,59 @@ class RegistryStore:
         """Return the versioned segment-manifest path (``log-manifest.json``)."""
         return self.registry_dir / "log-manifest.json"
 
+    @property
+    def blobs_dir(self) -> pathlib.Path:
+        """Return the content-addressed blob directory (WORK050)."""
+        return self.registry_dir / "blobs"
+
+    @property
+    def blob_refs(self) -> bool:
+        """Whether new events are written as blob references."""
+        return self._blob_refs
+
+    def _blob_path(self, digest: str) -> pathlib.Path:
+        return self.blobs_dir / digest[:2] / digest
+
+    def _write_blob(self, entry: dict) -> str:
+        """Persist canonical entry bytes content-addressed; return digest."""
+        raw = canonical_bytes(entry)
+        digest = sha256_hex(raw)
+        path = self._blob_path(digest)
+        if not path.exists():
+            atomic_write_bytes(path, raw)
+        return digest
+
+    def _read_blob_entry(self, digest: str) -> dict:
+        """Read + hash-verify one blob; return the parsed entry mapping."""
+        path = self._blob_path(digest)
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise IntegrityError(f"{path}: blob missing/unreadable: {exc}") from exc
+        if sha256_hex(raw) != digest:
+            raise IntegrityError(f"{path}: blob hash mismatch (tampered blob)")
+        try:
+            entry = strict_loads(raw)
+        except ValidationError as exc:
+            raise IntegrityError(f"{path}: blob is not valid JSON: {exc}") from exc
+        if not isinstance(entry, dict):
+            raise IntegrityError(f"{path}: blob is not an entry object")
+        return entry
+
+    def _resolve_event_blobs(self, events: list[dict]) -> list[dict]:
+        """Materialize ``entry`` for blob-reference events (post-parse).
+
+        The stored body keeps ``entry=None`` + ``entry_blob``; the
+        returned events carry the resolved entry dict alongside, so
+        replay/seed consumers are unchanged.  ``_verify_events``
+        reconstructs the stored body before hashing.
+        """
+        for event in events:
+            digest = event.get("entry_blob")
+            if digest:
+                event["entry"] = self._read_blob_entry(str(digest))
+        return events
+
     def _fingerprint(self) -> tuple[int, int, int, str]:
         """Return ``(seq, size, mtime_ns, head)`` for the current log file.
 
@@ -397,7 +583,13 @@ class RegistryStore:
         return (seq, size, mtime_ns, head)
 
     def _seed_tail(self, events: list[dict]) -> None:
-        """Seed the cached tail from a verified event list (no re-read)."""
+        """Seed the cached tail from a verified event list (no re-read).
+
+        Blob-reference events are resolved first (WORK061) so callers
+        holding stored-form events (e.g. the compaction candidate)
+        seed correctly; resolution is a no-op for embedded events.
+        """
+        events = self._resolve_event_blobs([dict(event) for event in events])
         entries: dict[str, dict] = {}
         for event in events:
             address = str(event.get("address", ""))
@@ -435,13 +627,15 @@ class RegistryStore:
         seq = data.get("seq")
         return int(seq) if isinstance(seq, int) and not isinstance(seq, bool) else None
 
-    def _snapshot_bytes(self, entries: list[dict], seq: int | None) -> tuple[bytes, str]:
+    def _snapshot_bytes(
+        self, entries: list[dict], seq: int | None, *, schema: str = SCHEMA
+    ) -> tuple[bytes, str]:
         """Return ``(raw, digest)`` for a snapshot payload at ``seq``.
 
         ``seq=None`` writes the legacy (pre-WORK016) form with no ``seq``
         key -- byte-identical to the historical snapshot bytes.
         """
-        payload: dict[str, Any] = {"schema": SCHEMA, "entries": entries}
+        payload: dict[str, Any] = {"schema": schema, "entries": entries}
         if seq is not None:
             payload["seq"] = seq
         raw = canonical_bytes(payload)
@@ -584,6 +778,107 @@ class RegistryStore:
             return None
         return manifest
 
+    # -- immutable sealed segments + mmap readers (WORK052/U-17) ----------- #
+
+    @property
+    def segments_dir(self) -> pathlib.Path:
+        """Return the sealed-segment directory (``registry/segments/``)."""
+        return self.registry_dir / "segments"
+
+    def _segment_seal_path(self, descriptor: dict) -> pathlib.Path:
+        return self.segments_dir / f"seg-{int(descriptor['index']):04d}-{str(descriptor['head'])[:16]}.jsonl"
+
+    def seal_segments(self, events: list[dict] | None = None) -> list[dict]:
+        """Write immutable sealed copies of closed segments (WORK052).
+
+        Each *closed* segment (ending in a checkpoint) is written once
+        to ``registry/segments/seg-<idx>-<head16>.jsonl`` containing its
+        canonical event lines exactly as stored in the log body form.
+        Re-sealing with identical bytes is a no-op; divergent bytes for
+        an existing seal raise :class:`IntegrityError` (a sealed segment
+        is never modified after publish).  Sealed files are marked
+        read-only on a best-effort basis.  Returns the descriptors sealed
+        (plus already-sealed) in this call.  The live log remains the
+        authority; seals are verifiable mirrors proven by the manifest
+        merkle roots.
+        """
+        if events is None:
+            events = self.read_events()
+        # Stored-body lines: reconstruct each event's on-disk form.
+        stored_lines: list[bytes] = []
+        for event in events:
+            body = {k: v for k, v in event.items() if k != "hash"}
+            if body.get("entry_blob"):
+                body["entry"] = None
+            stored = dict(body)
+            stored["hash"] = event["hash"]
+            stored_lines.append(canonical_bytes(stored))
+        sealed: list[dict] = []
+        with self.locked():
+            self.segments_dir.mkdir(parents=True, exist_ok=True)
+            for descriptor in self.segments(events):
+                if not descriptor.get("checkpoint_hash"):
+                    continue  # open tail segment: not yet immutable
+                lo = int(descriptor["first_seq"]) - 1
+                hi = int(descriptor["last_seq"])
+                payload = b"\n".join(stored_lines[lo:hi]) + b"\n"
+                path = self._segment_seal_path(descriptor)
+                if path.exists():
+                    if path.read_bytes() != payload:
+                        raise IntegrityError(
+                            f"{path}: sealed segment diverges from the log; "
+                            "sealed segments are immutable"
+                        )
+                else:
+                    atomic_write_bytes(path, payload)
+                    try:
+                        path.chmod(0o444)
+                    except OSError:
+                        pass  # best-effort; immutability is enforced above
+                sealed.append({**descriptor, "sealed_path": str(path)})
+        return sealed
+
+    def read_events_mmap(self) -> list[dict]:
+        """Parse the event log through a read-only memory map (WORK052).
+
+        Concurrent readers each map the same file read-only: no writer
+        lock is taken and writers append-only, so a reader observes a
+        consistent prefix.  Falls back to :meth:`read_events` when mmap
+        is unavailable or the log is empty.  Blob references are
+        resolved exactly as in :meth:`read_events`.
+        """
+        path = self.events_path
+        if not path.exists() or path.stat().st_size == 0:
+            return []
+        try:
+            import mmap as _mmap
+        except Exception:  # noqa: BLE001 - stdlib always present; belt & braces
+            return self.read_events()
+        events: list[dict] = []
+        with path.open("rb") as handle:
+            try:
+                mm = _mmap.mmap(handle.fileno(), 0, access=_mmap.ACCESS_READ)
+            except (ValueError, OSError):
+                return self.read_events()
+            try:
+                text = bytes(mm).decode("utf-8")
+            finally:
+                mm.close()
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                event = strict_loads(stripped)
+            except ValidationError as exc:
+                raise IntegrityError(
+                    f"{path}: malformed event JSON on line {lineno}: {exc}"
+                ) from exc
+            if not isinstance(event, dict):
+                raise IntegrityError(f"{path}: event on line {lineno} is not an object")
+            events.append(event)
+        return self._resolve_event_blobs(events)
+
     # -- segment archive GC (WORK024) -------------------------------------- #
 
     @staticmethod
@@ -684,6 +979,96 @@ class RegistryStore:
         self._verify_events(self.read_events())
         return removed
 
+    def _blob_referenced_digests(self) -> set[str] | None:
+        """Digests named by the live log or a retained archive.
+
+        ``None`` means "cannot prove reachability" (unreadable log or an
+        unparseable archive line): the caller must then delete nothing.
+        """
+        referenced: set[str] = set()
+
+        def harvest(events) -> None:
+            for event in events:
+                digest = event.get("entry_blob")
+                if digest:
+                    referenced.add(str(digest))
+
+        try:
+            harvest(self.read_events())
+        except IntegrityError:
+            return None
+        for archive in sorted(self.registry_dir.glob("events.pre-compact.*.jsonl")):
+            try:
+                raw = archive.read_bytes()
+            except OSError:
+                return None
+            for line in raw.splitlines():
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    event = strict_loads(text.decode("utf-8"))
+                except (UnicodeDecodeError, ValidationError):
+                    # An archive we cannot fully read could name any digest.
+                    return None
+                if isinstance(event, dict) and event.get("entry_blob"):
+                    referenced.add(str(event["entry_blob"]))
+        return referenced
+
+    def _blob_gc_candidates(self) -> list[dict]:
+        """Blob files no live event or retained archive references.
+
+        ``compact`` rewrites the log to the live set and archives the old
+        lines; ``gc_segments`` then deletes the superseded archives.  At that
+        point the blobs of every pruned version are referenced by NOTHING, so
+        without this the blob tree grows without bound across compact+GC
+        cycles while the log reaches a steady state (measured: 4 stranded
+        blobs per cycle).  A crash between the blob write and the event append
+        strands one the same way.
+
+        Safety: refuses (returns ``[]``) whenever reachability cannot be
+        proven, so an unreadable log or archive never costs a deletion.
+        """
+        if not self.blobs_dir.exists():
+            return []
+        referenced = self._blob_referenced_digests()
+        if referenced is None:
+            return []
+        candidates: list[dict] = []
+        for path in sorted(self.blobs_dir.rglob("*")):
+            if not path.is_file() or path.name in referenced:
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            candidates.append(
+                {"path": str(path), "digest": path.name, "bytes": size}
+            )
+        return candidates
+
+    def _gc_collect_blobs(self) -> list[dict]:
+        """Unlink unreferenced blobs (blob_refs mode); return what was removed.
+
+        Runs after the archive removals, under the writer lock, so no live
+        writer can be between its blob write and its event append.
+        """
+        candidates = self._blob_gc_candidates()
+        removed: list[dict] = []
+        for item in candidates:
+            try:
+                pathlib.Path(item["path"]).unlink()
+            except OSError as exc:
+                raise IntegrityError(
+                    f"{item['path']}: gc_segments cannot remove blob: {exc}"
+                ) from exc
+            removed.append(dict(item))
+        if removed:
+            _fsync_dir(self.blobs_dir)
+            # The log must still replay to the same live set.
+            self._verify_events(self.read_events())
+        return removed
+
     def _write_gc_manifest(self, record: dict) -> None:
         """Rewrite the segment manifest with the additive gc record."""
         events = self.read_events()
@@ -714,24 +1099,56 @@ class RegistryStore:
         every archive survive untouched.  GC never edits the live log,
         so ``replay()`` equality pre/post GC holds by construction and
         is asserted before anything is unlinked.
+
+        Blobs (blob_refs mode) are collected in the same pass under the same
+        lock, AFTER the archives are gone, because a blob referenced by a
+        retained archive is rollback evidence.  The same fail-closed rule
+        applies: when reachability cannot be proven, nothing is deleted.
         """
         candidates = self._gc_candidates()
+        blob_candidates = self._blob_gc_candidates()
         total = sum(int(item["bytes"]) for item in candidates)
+        blob_bytes = sum(int(item["bytes"]) for item in blob_candidates)
         report: dict[str, Any] = {
             "dry_run": bool(dry_run),
             "candidates": candidates,
             "bytes": total,
+            "blob_candidates": blob_candidates,
+            "blob_bytes": blob_bytes,
             "applied": False,
         }
-        if dry_run or not candidates:
+        if dry_run or not (candidates or blob_candidates):
             return report
         with self.locked():
-            removed = self._gc_collect(candidates)
-            record = _gc_manifest_record(removed, total)
-            self._write_gc_manifest(record)
+            # Re-derive under the lock: another writer may have appended.
+            candidates = self._gc_candidates()
+            blob_candidates = self._blob_gc_candidates()
+            total = sum(int(item["bytes"]) for item in candidates)
+            blob_bytes = sum(int(item["bytes"]) for item in blob_candidates)
+            removed = self._gc_collect(candidates) if candidates else []
+            # Blobs only AFTER the archives are gone, collected exactly once
+            # here so the report and manifest record account for them
+            # (round 54: _gc_collect previously collected them internally,
+            # leaving removed_blobs empty while their bytes were counted).
+            # Always re-derive after archive deletion: blobs whose only
+            # reference was a just-deleted archive become collectable in
+            # this same pass, even when the pre-deletion list was empty.
+            removed_blobs = self._gc_collect_blobs()
+            removed_bytes = sum(int(i.get("bytes") or 0) for i in removed) + sum(
+                int(i.get("bytes") or 0) for i in removed_blobs
+            )
+            if removed or removed_blobs:
+                record = _gc_manifest_record(
+                    [*removed, *removed_blobs], removed_bytes
+                )
+                self._write_gc_manifest(record)
+                report["gc"] = record
+            else:
+                record = None
             report["applied"] = True
             report["removed"] = removed
-            report["gc"] = record
+            report["removed_blobs"] = removed_blobs
+            report["bytes"] = removed_bytes
             return report
 
     # -- merkle inclusion proofs (WORK024) --------------------------------- #
@@ -871,10 +1288,12 @@ class RegistryStore:
             except OSError:
                 if time.monotonic() >= deadline:
                     handle.close()
+                    # The OSError is incidental polling feedback, not the
+                    # cause of the timeout: raise the deadline error alone.
                     raise ConflictError(
                         f"{self.registry_dir}: timed out acquiring the "
                         "cross-process single-writer lock"
-                    )
+                    ) from None
                 time.sleep(_LOCK_POLL_SECONDS)
         try:
             handle.write(str(os.getpid()).encode("ascii"))
@@ -896,33 +1315,125 @@ class RegistryStore:
     # -- event log -------------------------------------------------------- #
 
     def read_events(self) -> list[dict]:
-        """Parse every non-blank line of the event log.
+        """Parse every complete non-blank line of the event log.
 
-        Raises :class:`IntegrityError` on malformed JSON, on a non-object line,
-        or when the log cannot be read.
+        A torn FINAL line -- the unacknowledged tail of an append that never
+        returned -- is ignored rather than fatal; see
+        :meth:`_torn_tail_offset`.  Every other malformed line still raises
+        :class:`IntegrityError`, as does a non-object line or an unreadable
+        log.
         """
         path = self.events_path
         if not path.exists():
             return []
-        events: list[dict] = []
         try:
-            with path.open("r", encoding="utf-8") as handle:
-                for lineno, line in enumerate(handle, start=1):
-                    text = line.strip()
-                    if not text:
-                        continue
-                    try:
-                        event = strict_loads(text)
-                    except ValidationError as exc:
-                        raise IntegrityError(
-                            f"{path}: malformed event JSON on line {lineno}: {exc}"
-                        ) from exc
-                    if not isinstance(event, dict):
-                        raise IntegrityError(f"{path}: event on line {lineno} is not an object")
-                    events.append(event)
+            data = path.read_bytes()
         except OSError as exc:
             raise IntegrityError(f"{path}: cannot read event log: {exc}") from exc
-        return events
+        torn = self._torn_tail_offset(data)
+        if torn is not None:
+            data = data[:torn]
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise IntegrityError(f"{path}: event log is not valid UTF-8: {exc}") from exc
+        events: list[dict] = []
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                event = strict_loads(stripped)
+            except ValidationError as exc:
+                raise IntegrityError(
+                    f"{path}: malformed event JSON on line {lineno}: {exc}"
+                ) from exc
+            if not isinstance(event, dict):
+                raise IntegrityError(f"{path}: event on line {lineno} is not an object")
+            events.append(event)
+        return self._resolve_event_blobs(events)
+
+    def _torn_tail_offset(self, data: bytes) -> int | None:
+        """Return the offset where an unacknowledged partial line begins.
+
+        ``_write_append_line`` always terminates a line with ``"\\n"`` in a
+        single write, so a log whose last chunk has no trailing newline AND
+        does not parse as a JSON object can only hold a PARTIAL append: the
+        process died mid-write, the write never returned, and the event was
+        never acknowledged.  The event therefore did not happen and the bytes
+        are safe to drop.
+
+        This matters because ``fsync`` makes a write DURABLE, not atomic -- a
+        crash (or a full disk) can still leave a half line.  Before this was
+        tolerated, one torn tail made ``Registry.open`` refuse permanently:
+        every command, including ``verify``, died with "malformed event JSON"
+        and the registry could not even be opened to repair itself.
+
+        A final chunk that DOES parse is kept: a complete-but-unterminated
+        line is a different anomaly and is not silently discarded.  A torn
+        line anywhere before the tail still raises -- that is real corruption.
+        """
+        if not data or data.endswith(b"\n"):
+            return None
+        cut = data.rfind(b"\n")
+        start = cut + 1
+        tail = data[start:]
+        if not tail.strip():
+            return start
+        try:
+            parsed = strict_loads(tail.decode("utf-8").strip())
+        except (UnicodeDecodeError, ValidationError):
+            return start
+        return None if isinstance(parsed, dict) else start
+
+    def _repair_log_tail(self) -> None:
+        """Make the log end on a complete line before appending to it.
+
+        Appending with ``"ab"`` onto an unterminated tail would glue the new
+        event to whatever is already there, producing one unparseable line and
+        destroying BOTH events.  Two shapes reach that state:
+
+        * a PARTIAL append (the process died mid-write, so the event was never
+          acknowledged) -- truncate it away;
+        * a COMPLETE append whose final ``"\\n"`` byte alone was lost -- the
+          event is real and must be kept, so terminate it instead.
+
+        :meth:`_torn_tail_offset` already distinguishes the two by whether the
+        trailing chunk parses.  Called from :meth:`_write_append_line` under
+        the writer lock.
+        """
+        path = self.events_path
+        if not path.exists():
+            return
+        # Fast path: a well-formed log ends with "\n", so one byte decides it.
+        # Reading the whole log on every append would make appends O(log size)
+        # and turn a long burst into quadratic work (measured: test_work016
+        # 3.9s -> 4.9s, back at the 5-second gate).
+        try:
+            with path.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                if size == 0:
+                    return
+                handle.seek(size - 1)
+                if handle.read(1) == b"\n":
+                    return
+        except OSError:
+            return
+        data = path.read_bytes()
+        torn = self._torn_tail_offset(data)
+        if torn is not None:
+            with path.open("r+b") as handle:
+                handle.truncate(torn)
+                handle.flush()
+                os.fsync(handle.fileno())
+            return
+        if data and not data.endswith(b"\n") and data.strip():
+            # Complete event, missing only its terminator: keep it, close it.
+            with path.open("ab") as handle:
+                handle.write(b"\n")
+                handle.flush()
+                os.fsync(handle.fileno())
 
     def verify_chain(self) -> bool:
         """Verify sequence numbers, ``prev`` links, and event hashes.
@@ -986,6 +1497,10 @@ class RegistryStore:
         """Durably append one canonical event line (write + fsync + dir fsync)."""
         try:
             self.registry_dir.mkdir(parents=True, exist_ok=True)
+            # A previous crash may have left a partial, unacknowledged line at
+            # the end of the log.  Appending onto it would splice two events
+            # into one unparseable line and lose both, so drop it first.
+            self._repair_log_tail()
             with self.events_path.open("ab") as handle:
                 handle.write(line)
                 handle.flush()
@@ -1016,8 +1531,12 @@ class RegistryStore:
         read before the lock was taken), a stale head aborts with
         :class:`ConflictError` before anything is written; with ``None`` the
         head is re-read under the lock and used directly.  The line is
-        flushed and fsynced before returning, so a crash leaves the old or
-        the new event, never a half line that reached the file.
+        flushed and fsynced before returning, so an ACKNOWLEDGED event is
+        durable.  ``fsync`` makes a write durable, not atomic, so a crash or
+        a full disk mid-``write()`` can still leave a partial final line; the
+        event was never acknowledged, so it never happened.  Readers ignore
+        that chunk and :meth:`_repair_log_tail` truncates it (or terminates a
+        complete line that lost only its ``"\\n"``) before the next append.
 
         WORK016: ``op="delete"`` writes a tombstone (``entry=None``;
         ``version`` records the deleted entry's version) and
@@ -1045,10 +1564,17 @@ class RegistryStore:
                     f"(expected {expected_prev!r}, found {previous!r}); "
                     "reload and retry"
                 )
+            entry_blob = None
+            if self._blob_refs and entry is not None:
+                # Blob lands (durably, atomically) before the event that
+                # references it: a crash can orphan a blob, never leave
+                # a dangling reference.
+                entry_blob = self._write_blob(entry)
             event = _build_append_event(
                 seq=seq, op=op, at=at, actor=actor,
                 canonical_address=canonical_address, version=version,
                 entry=entry, previous=previous, compacted_head=compacted_head,
+                entry_blob=entry_blob,
             )
             self._write_append_line(canonical_bytes(event) + b"\n")
             self._extend_tail_after_append(canonical_address, entry, seq, event)
@@ -1194,6 +1720,10 @@ class RegistryStore:
             if not isinstance(recorded, str) or len(recorded) != 64:
                 raise IntegrityError(f"event {index}: hash is not a 64-character hex string")
             body = {key: value for key, value in event.items() if key != "hash"}
+            if body.get("entry_blob"):
+                # WORK050: the stored body carries entry=None + the blob
+                # reference; read_events resolved the entry in-memory.
+                body["entry"] = None
             expected = hash_obj(body)
             if recorded != expected:
                 raise IntegrityError(
@@ -1290,21 +1820,45 @@ class RegistryStore:
         # prefix through ``seq``; the effective live set is the full
         # verified replay (replay() applies the tail from its seeded state
         # or from scratch -- either way it is the whole log's live set).
-        effective = self.replay()
-        if self._tail_seq < seq:
-            raise IntegrityError(
-                f"{path}: snapshot seq {seq} is ahead of the event log "
-                f"({self._tail_seq} events); snapshot diverges from the log"
-            )
-        prefix = self._entries_through(seq)
+        #
+        # The checkpoint and the log are read without the writer lock, and
+        # compaction rewrites them in sequence (log first, checkpoint then
+        # manifest).  A lock-free reader can therefore observe the NEW log
+        # against the OLD checkpoint: the prefix check below would diverge
+        # even though nothing is corrupt.  Retry the (checkpoint, log)
+        # reconciliation with the same bounded budget as
+        # ``_read_snapshot_pair`` -- re-reading BOTH sides, since re-reading
+        # only the log cannot converge while the checkpoint is the stale
+        # half.  A stable divergence (real tampering) still fails closed
+        # with the identical messages once writers quiesce.
         recorded_map = {
             str(parse_address(item["address"])): item for item in entries
         }
-        if recorded_map != prefix:
-            raise IntegrityError(
-                f"{path}: snapshot entries diverge from the event log prefix"
-            )
-        out = {key: value for key, value in data.items() if key != "seq"}
+        deadline = time.monotonic() + 0.25
+        current = data
+        while True:
+            effective = self.replay()
+            if self._tail_seq < seq:
+                message = (
+                    f"{path}: snapshot seq {seq} is ahead of the event log "
+                    f"({self._tail_seq} events); snapshot diverges from the log"
+                )
+            else:
+                prefix = self._entries_through(seq)
+                if recorded_map == prefix:
+                    break
+                message = (
+                    f"{path}: snapshot entries diverge from the event log prefix"
+                )
+            if time.monotonic() >= deadline:
+                raise IntegrityError(message)
+            time.sleep(0.02)
+            current = self._read_verified_snapshot_doc(path)
+            if current.get("seq") != seq:
+                # The writer moved on (a fresh checkpoint): reconcile
+                # against the new one rather than the stale copy.
+                return self._effective_snapshot(path, current)
+        out = {key: value for key, value in current.items() if key != "seq"}
         out["entries"] = [
             effective[address]
             for address in sorted(effective, key=address_sort_key)
@@ -1325,12 +1879,197 @@ class RegistryStore:
         The ``seq`` key is stripped from the returned mapping so callers
         see exactly the pre-WORK016 shape (``schema``/``entries``), and the
         sidecar check always runs against the checkpoint file's own bytes.
+
+        Crash self-repair (round 51): compaction commits the log, then the
+        checkpoint pair, then the manifest.  A crash after the log swap but
+        before ``write_snapshot`` leaves a STABLE torn cache -- a new log with
+        an old checkpoint (or a new checkpoint with its old sidecar).  The
+        bounded retries above cannot heal a stable state, so once the budget
+        expires this method may rebuild the derived cache from the verified
+        log and retry the read once.  The repair is deliberately NARROW: it
+        applies only to a well-formed, correctly sidecar-hashed incremental
+        checkpoint -- a cache that provably lags the log.  A byte mutation
+        (sidecar mismatch), a malformed document, or a forged checkpoint
+        that is ahead of the log still fails closed unchanged, so the
+        existing tamper verdicts are preserved exactly.
         """
         path = self.snapshot_path
         if not path.exists():
+            # Import installs the log before its checkpoint.  A crash there
+            # leaves a verified log with no derived cache at all; rebuilding
+            # it is the same narrow repair as a lagging checkpoint.  An empty
+            # or absent log remains the ordinary absent-snapshot result.
+            if self.events_path.exists() and self.events_path.stat().st_size:
+                if self._rebuild_checkpoint_from_log():
+                    data = self._read_verified_snapshot_doc(path)
+                    return self._effective_snapshot(path, data)
             return None
-        data = self._read_verified_snapshot_doc(path)
-        return self._effective_snapshot(path, data)
+        try:
+            data = self._read_verified_snapshot_doc(path)
+            return self._effective_snapshot(path, data)
+        except IntegrityError as exc:
+            if not self._checkpoint_lag_is_recoverable(path):
+                raise
+            if self._rebuild_checkpoint_from_log():
+                data = self._read_verified_snapshot_doc(path)
+                return self._effective_snapshot(path, data)
+            raise exc
+
+    def _checkpoint_lag_is_recoverable(self, path: pathlib.Path) -> bool:
+        """Whether a failed snapshot read is only a crash-torn lagging cache.
+
+        Two narrow states qualify: a sidecar-verified incremental checkpoint
+        whose prefix no longer matches the verified log, or the identical
+        well-formed document with a stale sidecar from the previous atomic
+        replace.  Malformed bytes, a missing sidecar, a legacy document, or
+        a checkpoint ahead of the log do not qualify.
+        """
+        try:
+            data = self._read_verified_snapshot_doc(path)
+        except IntegrityError:
+            return self._wellformed_checkpoint_lags_log(path)
+        return self._verified_checkpoint_lags_log(path, data)
+
+    def _verified_checkpoint_lags_log(
+        self, path: pathlib.Path, data: dict
+    ) -> bool:
+        seq = data.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            return False
+        try:
+            events = self.read_events()
+            self._verify_events(events)
+        except IntegrityError:
+            return False
+        if len(events) < seq:
+            return False
+        # A checkpoint stamped at seq is entitled to lag later appends.  Only
+        # a mismatch WITHIN its stamped prefix is a crash-torn cache; a valid
+        # prefix followed by a tail is ordinary incremental operation.
+        return self._entries_through(seq) != {
+            str(parse_address(item["address"])): item
+            for item in (data.get("entries") or [])
+        }
+
+    def _wellformed_checkpoint_lags_log(self, path: pathlib.Path) -> bool:
+        """Structural check used only after the sidecar verdict failed."""
+        parsed = self._checkpoint_canonical_shape(path)
+        if parsed is None:
+            return False
+        raw, data, entries, seq = parsed
+        if not self._checkpoint_entries_sorted(entries):
+            return False
+        return self._checkpoint_lags_verified_log(raw, entries, seq)
+
+    def _checkpoint_canonical_shape(self, path: pathlib.Path) -> tuple[bytes, dict, list, int] | None:
+        """Canonical-bytes and schema gate; ``None`` means refuse (fail closed)."""
+        try:
+            raw = path.read_bytes()
+            data = strict_loads(raw)
+        except (OSError, ValidationError):
+            return None
+        # A crash leaves canonical checkpoint bytes.  Any added/changed byte
+        # (even harmless whitespace) is tampering, not a torn cache.
+        entries_for_bytes = data.get("entries")
+        seq_for_bytes = data.get("seq")
+        if not isinstance(entries_for_bytes, list) or not isinstance(seq_for_bytes, int):
+            return None
+        try:
+            expected_raw, _ = self._snapshot_bytes(
+                entries_for_bytes, seq_for_bytes, schema=data.get("schema", SCHEMA)
+            )
+        except Exception:  # noqa: BLE001 - malformed shapes are not recoverable
+            return None
+        if raw != expected_raw:
+            return None
+        if not isinstance(data, dict) or data.get("schema") not in _READABLE_SCHEMAS:
+            return None
+        entries = data.get("entries")
+        if not isinstance(entries, list):
+            return None
+        seq = data.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            return None
+        return raw, data, entries, seq
+
+    def _checkpoint_entries_sorted(self, entries: list) -> bool:
+        previous_key = None
+        for item in entries:
+            if not isinstance(item, dict):
+                return False
+            try:
+                key = address_sort_key(item.get("address"))
+            except ValidationError:
+                return False
+            if previous_key is not None and key <= previous_key:
+                return False
+            previous_key = key
+        return True
+
+    def _checkpoint_lags_verified_log(self, raw: bytes, entries: list, seq: int) -> bool:
+        try:
+            events = self.read_events()
+            self._verify_events(events)
+        except IntegrityError:
+            return False
+        if len(events) < seq:
+            return False
+        checkpoint = {
+            str(parse_address(item["address"])): item for item in entries
+        }
+        prefix = self._entries_through(seq)
+        if checkpoint != prefix:
+            return True
+        return self._checkpoint_sidecar_stale(raw)
+
+    def _checkpoint_sidecar_stale(self, raw: bytes) -> bool:
+        # Crash between the checkpoint and sidecar replaces: the document is
+        # current, but its sidecar still names the prior generation.  That
+        # unambiguous state is recoverable by rebuilding the pair.
+        sidecar = self.snapshot_hash_path
+        if not sidecar.exists():
+            # Fresh import crash after the canonical checkpoint landed but
+            # before its sidecar: no prior generation exists to name.  The
+            # exact prefix match above is what makes this recoverable; a
+            # missing sidecar on a divergent document still returns False.
+            return True
+        try:
+            recorded = sidecar.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            return False
+        return recorded != sha256_hex(raw)
+
+    def _rebuild_checkpoint_from_log(self) -> bool:
+        """Rebuild the derived checkpoint from a fully verified log.
+
+        Returns ``True`` only when the log chain verifies AND the rebuilt
+        checkpoint was written; every other outcome returns ``False`` so the
+        caller re-raises the original integrity error unchanged.  The rebuild
+        runs under the writer lock (like ``flush_snapshot``), so a live
+        writer cannot be mid-append while the cache is rewritten.
+        """
+        try:
+            events = self.read_events()
+            self._verify_events(events)
+        except IntegrityError:
+            return False
+        try:
+            with self.locked():
+                entries = self.replay()
+                ordered = self._prepare_entries(list(entries.values()))
+                schema = self.detected_snapshot_schema() or SCHEMA
+                if schema not in _READABLE_SCHEMAS:
+                    schema = SCHEMA
+                raw, digest = self._snapshot_bytes(
+                    [item for _, item in ordered], len(events), schema=schema
+                )
+                self.registry_dir.mkdir(parents=True, exist_ok=True)
+                self._atomic_write(self.snapshot_path, raw)
+                self._atomic_write(self.snapshot_hash_path, digest.encode("ascii"))
+                self._last_flush_seq = len(events)
+        except Exception:  # noqa: BLE001 - repair is best-effort only
+            return False
+        return True
 
     def snapshot_hash(self) -> str:
         """Return the SHA-256 hex of the current snapshot file, or ``""``.
@@ -1524,8 +2263,8 @@ class RegistryStore:
                 live[address] = entry
         return live
 
-    @staticmethod
     def _build_compact_candidate(
+        self,
         live: dict[str, dict],
         *,
         stamp: str,
@@ -1561,6 +2300,13 @@ class RegistryStore:
                 "entry": entry,
                 "prev": previous,
             }
+            if self._blob_refs:
+                # WORK061: compaction must not silently un-blob the log
+                # (it rebuilt embedded puts, growing a blob log ~2.3x).
+                # Caller (compact) holds the writer lock, so blob writes
+                # here are serialized with the swap.
+                event["entry_blob"] = self._write_blob(entry)
+                event["entry"] = None
             event["hash"] = hash_obj(event)
             candidate.append(event)
             previous = str(event["hash"])
@@ -1569,8 +2315,12 @@ class RegistryStore:
     def _verify_compact_candidate(self, candidate: list[dict], live: dict[str, dict]) -> None:
         """Full candidate verification before anything is touched."""
         self._verify_events(candidate)
+        # WORK061: blob-reference candidates resolve (on copies -- the
+        # candidate itself must keep its stored reference form for the
+        # bytes written by the caller) before comparison.
+        resolved = self._resolve_event_blobs([dict(event) for event in candidate])
         check: dict[str, dict] = {}
-        for event in candidate:
+        for event in resolved:
             entry = event.get("entry")
             if entry is None:
                 continue
@@ -1579,14 +2329,35 @@ class RegistryStore:
             raise IntegrityError("compact: candidate replay diverges from the live set; registry untouched")
 
     def _archive_and_swap_compact(self, lines: bytes) -> pathlib.Path:
-        """Archive the old log (smallest free index), then swap in place."""
+        """Archive the old log (smallest free index), then swap in place.
+
+        The old log is COPIED to the archive, never moved: moving it left a
+        window in which ``events.jsonl`` did not exist at all, so
+
+        * a concurrent open saw 0 events against a checkpoint at seq N and
+          failed with "snapshot is ahead of the event log" -- an integrity
+          error caused by the swap, not by corruption (measured: 6 failed opens
+          in 117 while a compactor ran); and
+        * a crash in that window left NO log and the events only in an orphaned
+          archive -- the registry could not be opened again at all.
+
+        Copying keeps ``events.jsonl`` present for the whole operation, and the
+        final ``os.replace`` is atomic, so a reader sees either the complete old
+        log or the complete new one.  A crash before the replace leaves the
+        original log untouched plus a spare archive, which is harmless.
+        """
         n = 0
         while (self.registry_dir / f"events.pre-compact.{n}.jsonl").exists():
             n += 1
         archive = self.registry_dir / f"events.pre-compact.{n}.jsonl"
         try:
             if self.events_path.exists():
-                self.events_path.replace(archive)
+                with self.events_path.open("rb") as source:
+                    data = source.read()
+                with archive.open("wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
             write_tmp = self.registry_dir / ".events.compact.tmp"
             with write_tmp.open("wb") as handle:
                 handle.write(lines)
@@ -1827,4 +2598,5 @@ __all__ = [
     "SCHEMA_V3",
     "RegistryStore",
     "atomic_write_bytes",
+    "repair_jsonl_tail",
 ]

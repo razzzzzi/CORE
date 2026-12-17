@@ -131,12 +131,10 @@ import os
 import pathlib
 from typing import Any
 
-from . import bootstrap as _bootstrap
-from . import predictor as _predictor
-from . import store as _store
+from . import bootstrap as _bootstrap, predictor as _predictor, store as _store
 from .canonical import canonical_bytes, hash_obj, sha256_hex, strict_loads
 from .errors import IntegrityError, ValidationError
-from .store import RegistryStore, atomic_write_bytes
+from .store import RegistryStore, atomic_write_bytes, repair_jsonl_tail
 
 __all__ = [
     "AUTO_POLICIES",
@@ -259,7 +257,7 @@ def migration_log_path(root: pathlib.Path | str) -> pathlib.Path:
 
 def _now_iso() -> str:
     """Return the current UTC instant as an ISO-8601 ``Z`` string."""
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _log_line(report: dict[str, Any], *, at: str | None = None) -> dict[str, Any]:
@@ -293,6 +291,9 @@ def _append_log_locked(path: pathlib.Path, line: dict[str, Any]) -> None:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = canonical_bytes(line) + b"\n"
+    # Repair a torn final line first (round 57): a spliced audit line would
+    # wedge migrate_history forever, since it refuses malformed lines loudly.
+    repair_jsonl_tail(path)
     with path.open("ab") as handle:
         handle.write(raw)
         handle.flush()
@@ -312,10 +313,15 @@ def _append_log_local(path: pathlib.Path, line: dict[str, Any]) -> None:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = canonical_bytes(line) + b"\n"
-    descriptor = os.open(str(path), os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
+    # O_RDWR (not O_WRONLY): tail repair must read through this same locked
+    # descriptor on Windows, where the byte lock excludes a second open
+    # even from this process (round 57).
+    descriptor = os.open(str(path), os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o644)
     locked = False
     try:
         locked = _acquire_append_lock(descriptor)
+        # Same tail repair, under the byte lock (round 57).
+        repair_jsonl_tail(path, fd=descriptor)
         view = memoryview(raw)
         while view:
             written = os.write(descriptor, view)
@@ -487,10 +493,14 @@ def _registry_apply_v3(root: pathlib.Path, store: RegistryStore,
         # Verify the chain before touching live files (untouched-on-failure).
         store._verify_events(store.read_events())
         store.registry_dir.mkdir(parents=True, exist_ok=True)
-        store._atomic_write(store.snapshot_path, raw)
-        store._atomic_write(store.snapshot_hash_path, digest.encode("ascii"))
+        # Audit BEFORE the stamp swap: if the evidence append fails, the
+        # registry remains at its prior stamp and untouched.  Writing the
+        # log afterwards could commit the migration while losing its audit
+        # line, and a retry would be a no-op that never logs (round 53).
         report = _report("registry", current, target, False, steps, True)
         _append_log_locked(migration_log_path(root), _log_line(report))
+        store._atomic_write(store.snapshot_path, raw)
+        store._atomic_write(store.snapshot_hash_path, digest.encode("ascii"))
         return report
 
 
@@ -542,10 +552,13 @@ def migrate_registry(root: pathlib.Path | str, *, dry_run: bool = True,
     # atomic swap); the v3 rung reuses the same contract in this module.
     if REGISTRY_SCHEMA_V3 in (current, target):
         return _registry_apply_v3(base, store, current, target, steps)
-    report = store.migrate(to_version=target, dry_run=False)
-    if report.get("changed"):
-        append_migration_log(base, report)
-    return report
+    # Audit BEFORE the stamp commit (round 53): a failed evidence append
+    # leaves the registry at its prior stamp and untouched, and a retry logs
+    # exactly once.  Previously the stamp committed first, so an audit
+    # failure left a completed-but-unlogged migration whose retry was a no-op.
+    report = _report("registry", current, target, False, steps, True)
+    append_migration_log(base, report)
+    return store.migrate(to_version=target, dry_run=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -616,9 +629,11 @@ def migrate_predictor(path: pathlib.Path | str, *, dry_run: bool = True,
     # validates as v2 -- see _predictor_validate); a failure here leaves
     # the file untouched.
     _predictor_validate(candidate, target)
-    atomic_write_bytes(target_path, canonical_bytes(candidate))
     report = _report(component, current, target, False, steps, True)
+    # Audit before commit (round 53): evidence failure leaves the file at
+    # its prior stamp; a retry after the stamp lands would be an unlogged no-op.
     append_migration_log(root if root is not None else target_path.parent, report)
+    atomic_write_bytes(target_path, canonical_bytes(candidate))
     return report
 
 
@@ -691,7 +706,6 @@ def migrate_seed(path: pathlib.Path | str, *, dry_run: bool = True,
                    "validate candidate with load_seed before write")
     if dry_run:
         return _report(component, current, target, True, steps, True)
-    _apply_seed_migration(target_path, target)
     report = _report(component, current, target, False, steps, True)
     if root is None:
         # Canonical layout is <root>/data/seed/entries.json; anything else
@@ -700,7 +714,9 @@ def migrate_seed(path: pathlib.Path | str, *, dry_run: bool = True,
             root = target_path.parent.parent.parent
         else:
             root = target_path.parent
+    # Audit before commit (round 53), same rule as the registry component.
     append_migration_log(root, report)
+    _apply_seed_migration(target_path, target)
     return report
 
 
@@ -745,9 +761,10 @@ def migrate_index(path: pathlib.Path | str, *, dry_run: bool = True,
     data = _read_dict(target_path, component)
     candidate = copy.deepcopy(data)
     candidate["schema"] = target
-    atomic_write_bytes(target_path, canonical_bytes(candidate))
     report = _report(component, current, target, False, steps, True)
+    # Audit before commit (round 53), same rule as the registry component.
     append_migration_log(root if root is not None else target_path.parent, report)
+    atomic_write_bytes(target_path, canonical_bytes(candidate))
     return report
 
 
@@ -771,6 +788,9 @@ def _components_present(base: pathlib.Path) -> list[tuple[str, pathlib.Path]]:
     index_path = base / "CORE3_INDEX.json"
     if index_path.exists():
         found.append(("index", index_path))
+    pointer_path = base / "CORE3_PTR.json"
+    if pointer_path.exists():
+        found.append(("pointer-index", pointer_path))
     return found
 
 
@@ -788,6 +808,13 @@ def _run_component(base: pathlib.Path, name: str, *, dry_run: bool,
     if name == "index":
         return migrate_index(base / "CORE3_INDEX.json", dry_run=dry_run,
                              to_version=to_version, root=base)
+    if name == "pointer-index":
+        from .pointer import migrate_pointer_index, POINTER_INDEX_SCHEMA
+
+        return migrate_pointer_index(
+            base / "CORE3_PTR.json", dry_run=dry_run,
+            to_version=to_version or POINTER_INDEX_SCHEMA,
+        )
     raise ValidationError(f"unknown component {name!r}")  # pragma: no cover
 
 
@@ -797,7 +824,8 @@ def migrate_all(root: pathlib.Path | str, *, dry_run: bool = True,
 
     Components checked, in order: registry snapshot, predictor state, seed
     (``data/seed/entries.json`` when present under the root), index
-    (``CORE3_INDEX.json``).  Absent components are reported as ``skipped``.
+    (``CORE3_INDEX.json``), pointer-index (``CORE3_PTR.json`` when present,
+    WORK063).  Absent components are reported as ``skipped``.
     The summary itself carries ``component="all"`` with per-component reports
     nested under ``components``.
 
@@ -820,7 +848,7 @@ def migrate_all(root: pathlib.Path | str, *, dry_run: bool = True,
     summary = _report("all", None, "ladder-head", dry_run, steps, any_changed)
     summary["components"] = reports
     summary["skipped"] = [
-        name for name in ("registry", "predictor", "seed", "index")
+        name for name in ("registry", "predictor", "seed", "index", "pointer-index")
         if name not in {rep["component"] for rep in reports}
     ]
     return summary
@@ -916,7 +944,7 @@ def auto_migrate_on_open(root: pathlib.Path | str, *, policy: str = "off",
     summary = _report("all", None, "ladder-head", dry_run, steps, any_changed)
     summary["components"] = reports
     summary["skipped"] = [
-        name for name in ("registry", "predictor", "seed", "index")
+        name for name in ("registry", "predictor", "seed", "index", "pointer-index")
         if name not in {rep["component"] for rep in reports}
     ]
     if canonical == "apply":

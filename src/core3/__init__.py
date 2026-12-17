@@ -14,8 +14,6 @@ All imports are standard-library only; nothing here touches the network.
 
 from __future__ import annotations
 
-__version__ = "1.3.0"
-
 from . import (
     address,
     bootstrap,
@@ -27,8 +25,9 @@ from . import (
     migrate,
     models,
     pathpolicy,
-    predictor,
+    pointer,
     preconstruct,
+    predictor,
     registry,
     retrieval,
     schemexport,
@@ -38,6 +37,7 @@ from . import (
     workflow,
     workpackage,
 )
+from ._version import __version__
 from .address import (
     DOMAINS,
     Address,
@@ -65,6 +65,7 @@ from .canonical import (
     is_expired,
     parse_iso,
     sha256_hex,
+    strict_loads,
     utc_now,
 )
 from .cli import build_parser, main
@@ -103,39 +104,11 @@ from .metrics import (
     sign_test_p,
     significance,
 )
-from .models import (
-    GATE_KINDS,
-    VERIFY_STATUSES,
-    Acceptance,
-    Confidence,
-    Entry,
-    KnowledgeRef,
-    ToolRef,
-    VerifiedBy,
-    WorkflowStep,
-)
-from .predictor import NeedPredictor, Prediction, blend_candidates
-from .preconstruct import (
-    BUDGET_DEFAULTS,
-    BUDGET_TIERS,
-    AgentSpec,
-    PreConstruct,
-    P0_HASH,
-    P0_LOOP,
-    P0_LOOP_TEXT,
-    budget_allocation,
-    build_preconstruct,
-    complexity_budget,
-    dependency_order,
-    handoff_packet,
-    render_agents_md,
-    write_preconstruct,
-)
 from .migrate import (
     AUTO_POLICIES,
     INDEX_SCHEMA_V3,
-    MIGRATION_LOG_SCHEMA,
     MIGRATE_REPORT_SCHEMA,
+    MIGRATION_LOG_SCHEMA,
     PREDICTOR_SCHEMA_V3,
     REGISTRY_SCHEMA_V3,
     SEED_SCHEMA_V3,
@@ -150,15 +123,66 @@ from .migrate import (
     migrate_seed,
     migration_log_path,
 )
-from .schemexport import (
-    SCHEMA_DIALECT,
-    entry_json_schema,
-    entry_schema,
-    export_schemas,
-    model_json_schemas,
-    write_schemas,
+from .models import (
+    GATE_KINDS,
+    VERIFY_STATUSES,
+    Acceptance,
+    Confidence,
+    Entry,
+    KnowledgeRef,
+    ToolRef,
+    VerifiedBy,
+    WorkflowStep,
 )
 from .pathpolicy import check_syntactic_ref, ref_parts, resolve_within_root
+from .pointer import (
+    POINTER_INDEX_NAME,
+    POINTER_INDEX_SCHEMA,
+    POINTER_INDEX_SCHEMA_LADDER,
+    POINTER_PACK_SCHEMA,
+    POINTER_WEIGHTS_NAME,
+    POINTER_WEIGHTS_SCHEMA,
+    Feedback,
+    GcReport,
+    PointerDelta,
+    PointerIndex,
+    PointerTo,
+    PointerWeights,
+    apply_pointer_weights,
+    build_pointer_index,
+    deref_pointer,
+    diff_indexes,
+    diff_pointer_indexes,
+    explain_pointer,
+    gc_pointer_index,
+    iter_pointer_index,
+    load_pointer_index,
+    merge_pointers,
+    migrate_pointer_index,
+    rebuild_pointer_index,
+    resolve_pointer,
+    validate_pointer_index_document,
+    validate_schema,
+    verify_pointer,
+    write_pointer_index,
+)
+from .preconstruct import (
+    BUDGET_DEFAULTS,
+    BUDGET_TIERS,
+    P0_HASH,
+    P0_LOOP,
+    P0_LOOP_TEXT,
+    AgentSpec,
+    PreConstruct,
+    budget_allocation,
+    build_preconstruct,
+    complexity_budget,
+    dependency_order,
+    handoff_packet,
+    render_agents_md,
+    write_preconstruct,
+)
+from .predictor import NeedPredictor, Prediction, blend_candidates
 from .registry import (
     ED25519_METHOD,
     HMAC_METHOD,
@@ -173,11 +197,14 @@ from .registry import (
     verify_signature,
 )
 from .retrieval import (
+    SCORE_MODE_FLOOR,
+    SCORE_MODES,
     BM25Scorer,
     Corpus,
     HashingVectorScorer,
     HybridScorer,
     IndexCache,
+    LatentScorer,
     NeedQuery,
     Scored,
     Scorer,
@@ -190,6 +217,14 @@ from .retrieval import (
     light_stem,
     resolve_scorer,
     tokenize,
+)
+from .schemexport import (
+    SCHEMA_DIALECT,
+    entry_json_schema,
+    entry_schema,
+    export_schemas,
+    model_json_schemas,
+    write_schemas,
 )
 from .signatures_ed25519 import (
     Ed25519KeyPair,
@@ -246,6 +281,7 @@ __all__ = [
     "pathpolicy",
     "predictor",
     "preconstruct",
+    "pointer",
     "registry",
     "retrieval",
     "signatures_ed25519",
@@ -270,6 +306,7 @@ __all__ = [
     "is_expired",
     "parse_iso",
     "sha256_hex",
+    "strict_loads",
     "utc_now",
     # errors
     "ConflictError",
@@ -343,11 +380,14 @@ __all__ = [
     "NeedQuery",
     "Scored",
     "Scorer",
+    "SCORE_MODES",
+    "SCORE_MODE_FLOOR",
     "TfidfIndex",
     "TfidfScorer",
     "BM25Scorer",
     "HashingVectorScorer",
     "HybridScorer",
+    "LatentScorer",
     "light_stem",
     "Corpus",
     "IndexCache",
@@ -357,6 +397,36 @@ __all__ = [
     "entry_document",
     "resolve_scorer",
     "tokenize",
+    # pointer
+    "POINTER_INDEX_NAME",
+    "POINTER_INDEX_SCHEMA",
+    "POINTER_INDEX_SCHEMA_LADDER",
+    "POINTER_PACK_SCHEMA",
+    "POINTER_WEIGHTS_NAME",
+    "POINTER_WEIGHTS_SCHEMA",
+    "Feedback",
+    "GcReport",
+    "PointerDelta",
+    "PointerIndex",
+    "PointerTo",
+    "PointerWeights",
+    "apply_pointer_weights",
+    "build_pointer_index",
+    "deref_pointer",
+    "diff_indexes",
+    "diff_pointer_indexes",
+    "explain_pointer",
+    "gc_pointer_index",
+    "iter_pointer_index",
+    "load_pointer_index",
+    "merge_pointers",
+    "migrate_pointer_index",
+    "rebuild_pointer_index",
+    "resolve_pointer",
+    "validate_pointer_index_document",
+    "validate_schema",
+    "verify_pointer",
+    "write_pointer_index",
     # predictor / metrics / clusters
     "NeedPredictor",
     "Prediction",

@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.4.0 -- full-audit roadmap implementation (CORE3-AUDIT-2026-12-16)
+
+- **Token economics**: `get` text floor defaults to 0.05 with
+  `--allow-hint-only` legacy escape (F-01); brief projection is the
+  default agent surface, `--full` opts back in (F-03); context pack
+  uses a deterministic 0/1 knapsack (F-05); calibrated token
+  estimator with script-class multipliers, default bytes/4 (F-04).
+- **Typed pointer layer**: new `core3.pointer` module — `PointerTo` /
+  `PointerIndex` (`core3.pointer-index/1`), `pointers` CLI verb
+  (resolve/deref/explain/diff/gc), hash-verified dereference,
+  `CORE3_PTR.md` one-page summary beside the full index (F-07/F-08/F-09).
+- **Closed feedback loop**: learned pointer weights sidecar
+  (`pointer-weights.json`, support-gated promotion, miss-streak
+  demotion; signed payloads never mutated) (F-14); per-block
+  token/latency telemetry in the journal + `stats --cost` (F-15);
+  predictor smoothing alpha=1.0 for new state (persisted; v1 files
+  unchanged) + Brier calibration in `measure()` (F-10).
+- **Scoring**: gated/multiplicative boost modes (`--score-mode`,
+  additive stays default) (F-02); stdlib `LatentScorer` (PMI
+  co-occurrence expansion) behind the Scorer protocol — measured
+  recall@1 ties TF-IDF, default unchanged (U-16).
+- **Storage**: opt-in content-addressed blob store + event
+  references (`--blob-refs` on init/bootstrap; >=80% log shrink,
+  byte-identical mixed replay) (F-13); immutable sealed segment
+  files + mmap multi-reader log reads (U-17).
+- **Signing**: `core3 sign` defaults to ed25519 extended payload for
+  new entries (F-11; library default unchanged).
+- **Verify**: per-category `checked`/`ok_count` alongside the
+  historical error `count` (F-06).
+
 ## 1.3.0 -- production readiness (FULL-audit roadmap)
 
 - **Security/correctness**: libsodium ed25519 FFI fixed to the real

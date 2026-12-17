@@ -18,8 +18,9 @@ import json
 import math
 import pathlib
 import unicodedata
-from datetime import datetime, timezone
-from typing import Any, Iterable
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from typing import Any, BinaryIO
 
 from .errors import ValidationError
 
@@ -43,6 +44,59 @@ STREAM_CHUNK_SIZE = 65536
 #: digest it cannot compute with :mod:`hashlib`.
 HASH_ALGOS = ("sha256", "blake2b", "sha3_256")
 DEFAULT_HASH_ALGO = "sha256"
+
+
+def estimate_tokens(data: bytes | str, *, calibrated: bool = False) -> int:
+    """Estimate output tokens for ``data`` deterministically.
+
+    The default preserves CORE3's historical ``ceil(bytes / 4)`` proxy
+    exactly.  With ``calibrated=True``, CJK ideographs/kana/Hangul count
+    as one token each and long hexadecimal runs count as one token per
+    four hex characters; all remaining UTF-8 bytes use the bytes/4
+    proxy.  The calibrated path is an estimator only -- it never
+    changes canonical bytes.
+    """
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        raw = bytes(data)
+    elif isinstance(data, str):
+        raw = data.encode("utf-8")
+    else:
+        raise ValidationError(
+            f"estimate_tokens: expected bytes or str, got {type(data).__name__}"
+        )
+    if not calibrated:
+        return -(-len(raw) // 4)
+    text = raw.decode("utf-8", errors="ignore")
+    tokens = 0.0
+    hex_run = 0
+
+    def flush_hex(run: int) -> float:
+        return -(-run // 4) if run else 0.0
+
+    for char in text:
+        codepoint = ord(char)
+        is_hex = char in "0123456789abcdefABCDEF"
+        if is_hex:
+            hex_run += 1
+            continue
+        if hex_run:
+            # Treat runs of 8+ hex chars as hash-like; shorter runs fall
+            # back to the ordinary byte proxy.  The hex characters were
+            # ASCII, so their byte count equals the run length.
+            tokens += flush_hex(hex_run) if hex_run >= 8 else -(-hex_run // 4)
+            hex_run = 0
+        if (
+            0x1100 <= codepoint <= 0x11FF
+            or 0x2E80 <= codepoint <= 0x9FFF
+            or 0xAC00 <= codepoint <= 0xD7AF
+            or 0xF900 <= codepoint <= 0xFAFF
+        ):
+            tokens += 1.0
+        else:
+            tokens += len(char.encode("utf-8")) / 4.0
+    if hex_run:
+        tokens += flush_hex(hex_run) if hex_run >= 8 else -(-hex_run // 4)
+    return int(tokens + 0.5)
 
 
 def _normalize_algo(algo: str) -> str:
@@ -162,7 +216,7 @@ def hash_stream(chunks: Iterable[bytes | str], *, algo: str = DEFAULT_HASH_ALGO)
 
 
 def sha256_hex_stream(
-    fileobj,
+    fileobj: BinaryIO,
     *,
     algo: str = DEFAULT_HASH_ALGO,
     chunk_size: int = STREAM_CHUNK_SIZE,
@@ -430,7 +484,7 @@ def hash_file_algo(
 
 def utc_now() -> str:
     """Return the current UTC time truncated to whole seconds (``...Z``)."""
-    return format_iso(datetime.now(timezone.utc))
+    return format_iso(datetime.now(UTC))
 
 
 def parse_iso(value: str) -> datetime:
@@ -449,8 +503,8 @@ def parse_iso(value: str) -> datetime:
     except ValueError as exc:
         raise ValidationError(f"invalid ISO-8601 timestamp: {value!r}") from exc
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def format_iso(moment: datetime) -> str:
@@ -458,8 +512,8 @@ def format_iso(moment: datetime) -> str:
     if not isinstance(moment, datetime):
         raise ValidationError(f"format_iso: expected datetime, got {type(moment).__name__}")
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc).strftime(TIMESTAMP_FORMAT)
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC).strftime(TIMESTAMP_FORMAT)
 
 
 def is_expired(ttl: str | None, now: str | None = None) -> bool:

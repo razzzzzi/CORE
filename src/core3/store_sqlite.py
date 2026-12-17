@@ -38,21 +38,11 @@ import os
 import pathlib
 import sqlite3
 import time
-from typing import Any, Iterator
+from collections.abc import Iterator
 
-from .address import parse_address
-from .canonical import canonical_bytes, hash_obj, strict_loads
+from .canonical import canonical_bytes, strict_loads
 from .errors import ConflictError, IntegrityError, ValidationError
-from .store import (
-    CHECKPOINT_ADDRESS,
-    CHECKPOINT_VERSION,
-    EVENT_EXTRA_KEYS,
-    EVENT_OPS,
-    GENESIS_PREV,
-    RegistryStore,
-    _build_append_event,
-    _validate_append_args,
-)
+from .store import GENESIS_PREV, RegistryStore, _build_append_event, _validate_append_args
 
 _LOCK_TIMEOUT_SECONDS = 30.0
 _LOCK_POLL_SECONDS = 0.02
@@ -185,7 +175,7 @@ class SqliteEventStore:
                     if time.monotonic() >= deadline:
                         raise ConflictError(
                             f"{self.registry_dir}: timed out acquiring the single-writer lock"
-                        )
+                        ) from None
                     time.sleep(_LOCK_POLL_SECONDS)
             try:
                 handle.write(str(os.getpid()).encode("ascii"))
@@ -426,6 +416,19 @@ class SqliteEventStore:
         sqlite log raises :class:`ConflictError` (no implicit merge).
         """
         events = _read_jsonl_events(pathlib.Path(source))
+        # WORK062: blob-reference events (WORK050) carry entry=None plus
+        # an entry_blob digest whose payload lives in the source store's
+        # blobs/ tree -- this standalone adapter has no blob access, and
+        # importing them verbatim would silently drop entries on replay.
+        # Fail loudly instead; materialize via RegistryStore first.
+        blob_refs = [int(e.get("seq") or 0) for e in events if e.get("entry_blob")]
+        if blob_refs:
+            raise IntegrityError(
+                "import_jsonl: source log contains blob-reference events "
+                f"(seq {blob_refs[:5]}{'...' if len(blob_refs) > 5 else ''}); "
+                "the sqlite adapter cannot resolve entry_blob payloads -- "
+                "materialize the log via RegistryStore.read_events() first"
+            )
         self._verify_events(events)
         existing = self.chain_head()
         if existing != GENESIS_PREV:

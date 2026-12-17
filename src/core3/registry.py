@@ -68,14 +68,16 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import os
 import pathlib
 import re
 import sys
 import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Callable, Iterable
+from typing import TYPE_CHECKING, Any
 
 from .address import Address, address_sort_key, normalize_tags, parse_address
 from .canonical import (
@@ -94,13 +96,15 @@ from .errors import (
     SignatureError,
     ValidationError,
 )
-from .models import ED25519_SIG_PATTERN, Entry, VerifiedBy, resolve_duration_ttl
+from .models import ED25519_SIG_PATTERN, Entry, VerifiedBy
 from .pathpolicy import resolve_within_root
-from .signatures_ed25519 import Ed25519KeyPair
-from .signatures_ed25519 import key_id_of as _ed25519_key_id
-from .signatures_ed25519 import keypair_from_seed as _ed25519_keypair_from_seed
-from .signatures_ed25519 import sign as _ed25519_sign
-from .signatures_ed25519 import verify as _ed25519_verify
+from .signatures_ed25519 import (
+    Ed25519KeyPair,
+    key_id_of as _ed25519_key_id,
+    keypair_from_seed as _ed25519_keypair_from_seed,
+    sign as _ed25519_sign,
+    verify as _ed25519_verify,
+)
 from .store import RegistryStore
 
 if TYPE_CHECKING:  # pragma: no cover - import-time decoupling from retrieval
@@ -254,6 +258,12 @@ def generate_key(path: pathlib.Path | str) -> bytes:
     0600 permissions set on POSIX *before* the rename, so the key is
     never briefly world-readable at its final path.  On Windows the
     ACL warning below stands (portably unfixable here).
+
+    Round 55: installation LINKs the temp into place instead of replacing.
+    Two concurrent creators previously both installed their own key (last
+    replace wins) while each kept signing with its ephemeral key, leaving
+    every signature unverifiable against the surviving key.  Create-if-
+    absent semantics mean exactly one creator wins; losers load the winner.
     """
     target = pathlib.Path(path)
     if target.exists():
@@ -262,7 +272,8 @@ def generate_key(path: pathlib.Path | str) -> bytes:
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         # Atomic create: write to a sibling temp with final perms, then
-        # replace.  No window where the live key path is world-readable.
+        # link into place (fails if a racing creator already landed).
+        # No window where the live key path is world-readable.
         import tempfile as _tempfile
 
         fd, tmp_name = _tempfile.mkstemp(
@@ -277,12 +288,15 @@ def generate_key(path: pathlib.Path | str) -> bytes:
                 handle.flush()
                 if os.name == "posix":
                     os.fsync(handle.fileno())
-            os.replace(tmp_path, target)
-        except BaseException:
+            _install_key_create_only(tmp_path, target)
+        except BaseException:  # noqa: BLE001 - cleanup temp file, then reraise
             tmp_path.unlink(missing_ok=True)
             raise
     except OSError as exc:
         raise ValidationError(f"generate_key: cannot write {target}: {exc}") from exc
+    if target.exists() and load_key(target) != key:
+        # Lost the create race: adopt the winner's key, never our ephemeral.
+        return load_key(target)
     # Audit F-04/U-08: on Windows warn (ACLs not portably settable here);
     # POSIX already got 0600 via fchmod before the rename (F-13).
     if os.name != "posix":
@@ -292,6 +306,30 @@ def generate_key(path: pathlib.Path | str) -> bytes:
             file=sys.stderr,
         )
     return key
+
+
+def _install_key_create_only(tmp_path: pathlib.Path, target: pathlib.Path) -> bool:
+    """Link ``tmp_path`` to ``target`` only if ``target`` is absent.
+
+    Returns ``True`` when this call installed the key, ``False`` when a
+    racing creator already did.  Hard-link creation is atomic and
+    create-only on POSIX and Windows (NTFS); where links are unavailable
+    it falls back to an existence check plus replace, which narrows (but
+    cannot fully close) the race on exotic filesystems.
+    """
+    try:
+        os.link(tmp_path, target)
+        # The temp name now shares the winner's inode; drop it so no
+        # .key-*.tmp litter remains (round 55 caught by audit-hardening).
+        tmp_path.unlink(missing_ok=True)
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        if target.exists():
+            return False
+        os.replace(tmp_path, target)
+        return True
 
 
 def load_key(path: pathlib.Path | str) -> bytes:
@@ -619,6 +657,48 @@ def _journal_address_list(
     return cleaned
 
 
+def _journal_telemetry(value: object, *, field: str) -> float:
+    """Validate one journal telemetry value (finite number >= 0).
+
+    Present-but-invalid (bool, non-number, non-finite, negative) raises
+    :class:`ValidationError` -- the same policy as ``metrics.measure``
+    cost fields.  Absent fields are simply omitted by the caller.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValidationError(
+            f"record_retrieval: {field} must be a number, got {type(value).__name__}"
+        )
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise ValidationError(f"record_retrieval: {field} must be finite and >= 0, got {value!r}")
+    return number
+
+
+def _journal_probabilities(value: object) -> dict[str, float]:
+    """Validate a journal ``probabilities`` mapping (address -> [0, 1])."""
+    if not isinstance(value, dict):
+        raise ValidationError(
+            f"record_retrieval: probabilities must be a mapping, got {type(value).__name__}"
+        )
+    cleaned: dict[str, float] = {}
+    for address, probability in value.items():
+        try:
+            canonical = str(parse_address(address))
+        except ValidationError as exc:
+            raise ValidationError(f"record_retrieval: probabilities: {exc}") from exc
+        if (
+            isinstance(probability, bool)
+            or not isinstance(probability, (int, float))
+            or not math.isfinite(float(probability))
+            or not 0.0 <= float(probability) <= 1.0
+        ):
+            raise ValidationError(
+                f"record_retrieval: probability for {address!r} must be a number in [0, 1]"
+            )
+        cleaned[canonical] = float(probability)
+    return cleaned
+
+
 def _parse_journal_line(raw: str, lineno: int) -> dict:
     """Parse and address-validate one journal line for training replay.
 
@@ -728,6 +808,7 @@ class Registry:
         require_verified: bool = True,
         keyring: dict | None = None,
         journal_path: pathlib.Path | str | None = None,
+        blob_refs: bool = False,
     ) -> None:
         """Open the registry at ``root``, initializing an empty store if absent."""
         self._clock = clock
@@ -737,7 +818,7 @@ class Registry:
             derived = _ed25519_keypair_from_seed(self._key)
             self._keyring.setdefault(derived.key_id, derived.public)
         self._require_verified = bool(require_verified)
-        self._store = RegistryStore(root)
+        self._store = RegistryStore(root, blob_refs=blob_refs)
         # WORK017 opt-in outcome journal: off unless a path is given.  A
         # relative path resolves under the registry root (like every other
         # root-relative convention, e.g. predictor.json); construction alone
@@ -773,6 +854,7 @@ class Registry:
         require_verified: bool = True,
         keyring: dict | None = None,
         journal_path: pathlib.Path | str | None = None,
+        blob_refs: bool = False,
     ) -> "Registry":
         """Create the registry at ``root``; an existing store is opened instead."""
         return cls(
@@ -782,6 +864,7 @@ class Registry:
             require_verified=require_verified,
             keyring=keyring,
             journal_path=journal_path,
+            blob_refs=blob_refs,
         )
 
     @classmethod
@@ -794,6 +877,7 @@ class Registry:
         require_verified: bool = True,
         keyring: dict | None = None,
         journal_path: pathlib.Path | str | None = None,
+        blob_refs: bool = False,
     ) -> "Registry":
         """Open an existing registry, raising :class:`NotFoundError` when absent."""
         if not RegistryStore(root).exists():
@@ -805,6 +889,7 @@ class Registry:
             require_verified=require_verified,
             keyring=keyring,
             journal_path=journal_path,
+            blob_refs=blob_refs,
         )
 
     # -- state ------------------------------------------------------------ #
@@ -948,7 +1033,8 @@ class Registry:
         min_text_score: float = 0.0,
         query: Any = None,
         scorer: Any = None,
-    ) -> "list[Scored]":
+        score_mode: str = "additive",
+    ) -> list[Scored]:
         """Return the entries that best satisfy a need, best first.
 
         Delegates scoring to :class:`core3.retrieval.TfidfIndex`, which is
@@ -963,6 +1049,10 @@ class Registry:
 
         ``scorer`` selects the text scorer (``None``/``"tfidf"`` default,
         ``"bm25"``, or a ``core3.retrieval`` scorer instance).
+
+        ``score_mode`` (WORK051) selects how boosts combine with text:
+        ``"additive"`` (default, historical), ``"gated"`` or
+        ``"multiplicative"`` -- see ``core3.retrieval.SCORE_MODES``.
         """
         from .retrieval import NeedQuery, TfidfIndex
 
@@ -986,6 +1076,7 @@ class Registry:
             include_expired=include_expired,
             min_text_score=min_text_score,
             now=now,
+            score_mode=score_mode,
         )
 
     def _index_cache(self) -> "object":
@@ -1350,7 +1441,7 @@ class Registry:
                 prefix = lines[: tail_positions[0]] if tail_positions else []
                 for position, raw in enumerate(prefix):
                     handle.write(raw + b"\n")
-                for event, position in zip(events, tail_positions):
+                for event, position in zip(events, tail_positions, strict=False):
                     handle.write(canonical_bytes(event) + b"\n")
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -1544,6 +1635,10 @@ class Registry:
         tags: object = (),
         predicted: object = None,
         note: object = "",
+        entries_scanned: object = None,
+        latency_ms: object = None,
+        cost_tokens: object = None,
+        probabilities: object = None,
     ) -> dict | None:
         """Append one retrieval outcome to the opt-in journal (WORK017).
 
@@ -1596,11 +1691,24 @@ class Registry:
             else _journal_address_list(predicted, field="record_retrieval: predicted"),
             "note": _journal_text(note, field="note"),
         }
+        # WORK047/U-14 telemetry (additive; absent stays absent, never
+        # fabricated): per-block cost fields + predictor probabilities
+        # for Brier calibration in metrics.measure.
+        for _field, _value in (
+            ("entries_scanned", entries_scanned),
+            ("latency_ms", latency_ms),
+            ("cost_tokens", cost_tokens),
+        ):
+            if _value is not None:
+                record[_field] = _journal_telemetry(_value, field=_field)
+        if probabilities is not None:
+            record["probabilities"] = _journal_probabilities(probabilities)
         line = canonical_bytes(record) + b"\n"
         target = self._journal_path
         try:
             with self._store.locked():
                 target.parent.mkdir(parents=True, exist_ok=True)
+                self._repair_journal_tail(target)
                 with target.open("ab") as handle:
                     handle.write(line)
                     handle.flush()
@@ -1608,6 +1716,52 @@ class Registry:
         except OSError as exc:
             raise IntegrityError(f"{target}: cannot append journal record: {exc}") from exc
         return record
+
+    def _repair_journal_tail(self, target: pathlib.Path) -> None:
+        """Drop or terminate a torn final journal line before appending.
+
+        ``record_retrieval`` always writes one newline-terminated line, so a
+        final chunk without ``"\\n"`` is either a complete record that lost
+        only its terminator (keep and terminate it) or a partial append from
+        a crash (truncate it: it was never acknowledged).  Appending onto
+        either shape without repair glues the new record to the partial
+        bytes and destroys both (round 56, measured).  Caller holds the
+        store lock.  Healthy-path cost is one tail-byte check via seek --
+        the file is read only when the tail is actually unterminated.
+        """
+        if not target.exists():
+            return
+        try:
+            with target.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                if size == 0:
+                    return
+                handle.seek(size - 1)
+                if handle.read(1) == b"\n":
+                    return
+        except OSError:
+            return
+        data = target.read_bytes()
+        start = data.rfind(b"\n") + 1
+        tail = data[start:]
+        keep = False
+        if tail.strip():
+            try:
+                parsed = strict_loads(tail.decode("utf-8").strip())
+                keep = isinstance(parsed, dict)
+            except Exception:  # noqa: BLE001 - unparseable tail is partial
+                keep = False
+        if keep:
+            with target.open("ab") as handle:
+                handle.write(b"\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        else:
+            with target.open("r+b") as handle:
+                handle.truncate(start)
+                handle.flush()
+                os.fsync(handle.fileno())
 
     def _journal_target_path(self, path: pathlib.Path | str | None) -> pathlib.Path | None:
         """Resolve the journal to replay: configured, explicit, or None."""
@@ -1830,6 +1984,20 @@ class Registry:
         except OSError:
             exists = False
         if not exists:
+            # WORK058/F-06 src-layout twin (mirrors bootstrap._knowledge_digest
+            # and cli._explain_pin_status): flat ref core3/x.py missing but
+            # src/core3/x.py present -> verify through the twin.  The hash
+            # must still match; this is a location alias, never a waiver.
+            try:
+                twin = resolve_within_root(
+                    self.root, "src/" + ref.ref.replace("\\", "/"), "knowledge pin"
+                )
+                exists = twin.is_file()
+                if exists:
+                    target = twin
+            except (ValidationError, OSError):
+                exists = False
+        if not exists:
             return CategorizedError(
                 f"entry {address}: knowledge pin {ref.ref!r} file missing; pin unverifiable",
                 "knowledge",
@@ -1868,14 +2036,16 @@ class Registry:
                 errors.append(verdict)
         return errors
 
-    def _entry_integrity_errors(self, replayed: dict | None) -> list[CategorizedError]:
+    def _entry_integrity_errors(self, replayed: dict | None) -> tuple[list[CategorizedError], int]:
         """Per-entry address/hash checks + pins + replay-divergence check.
 
         Order is the historical one: sorted-address loop (declaration,
         content hash, pins per entry), then the in-memory-vs-replay
-        divergence verdict last.
+        divergence verdict last.  Also returns the number of non-empty
+        knowledge pins examined (WORK056 checked counts).
         """
         entry_errors: list[CategorizedError] = []
+        pin_checked = 0
         for address in sorted(self._entries, key=address_sort_key):
             entry = self._entries[address]
             if entry.address != address:
@@ -1892,6 +2062,7 @@ class Registry:
                 entry_errors.append(
                     CategorizedError(f"entry {address}: content hash mismatch", "entries")
                 )
+            pin_checked += sum(1 for ref in entry.knowledge if ref.sha256)
             entry_errors.extend(self._entry_pin_errors(entry))
         if replayed is not None:
             in_memory = {address: entry.to_dict() for address, entry in self._entries.items()}
@@ -1901,9 +2072,9 @@ class Registry:
                         "in-memory entries diverge from the event log replay", "entries"
                     )
                 )
-        return entry_errors
+        return entry_errors, pin_checked
 
-    def _assemble_verify_result(self, checks: dict, errors: list) -> dict:
+    def _assemble_verify_result(self, checks: dict, errors: list, counts: dict | None = None) -> dict:
         """Pending list + per-category summary + additive tombstone keys."""
         pending_addresses = [
             address
@@ -1913,6 +2084,11 @@ class Registry:
         # WORK022 additive per-category summary: each category carries
         # {ok, count, errors[]}; knowledge errors are the pin subset of the
         # entries failures (they still fail checks["entries"], unchanged).
+        # WORK056/U-10 (audit F-06): each category also carries ``checked``
+        # (work items attempted) and ``ok_count`` (= checked - count,
+        # clamped >= 0); ``count`` remains the historical error count so
+        # every existing equality/substring consumer is unaffected.
+        counts = counts or {}
         categories: dict[str, dict] = {
             name: {"ok": True, "count": 0, "errors": []} for name in VERIFY_CATEGORIES
         }
@@ -1920,8 +2096,11 @@ class Registry:
             bucket = categories[error.category]
             bucket["errors"].append(error)
             bucket["count"] = len(bucket["errors"])
-        for bucket in categories.values():
+        for name, bucket in categories.items():
             bucket["ok"] = bucket["count"] == 0
+            checked = int(counts.get(name, 0) or 0)
+            bucket["checked"] = checked
+            bucket["ok_count"] = max(0, checked - bucket["count"])
         result: dict[str, Any] = {
             "ok": all(checks.values()),
             "checks": checks,
@@ -1955,9 +2134,12 @@ class Registry:
         ``category``), so every existing substring/equality test passes
         unchanged.  The additive ``categories`` summary maps each of
         ``chain``/``snapshot``/``entries``/``signatures``/``knowledge`` to
-        ``{"ok": bool, "count": int, "errors": [...]}`` -- knowledge pin
-        failures are split out of ``entries`` for reporting but still fail
-        the ``entries`` check exactly as before.
+        ``{"ok": bool, "count": int, "errors": [...], "checked": int,
+        "ok_count": int}`` (WORK056: ``checked`` = work items attempted,
+        ``ok_count`` = checked minus errors; ``count`` stays the error
+        count) -- knowledge pin failures are split out of ``entries``
+        for reporting but still fail the ``entries`` check exactly as
+        before.
 
         Content hashes and the event chain are always checked.  When no key is
         available, any ``signed`` entry makes the signatures check fail closed
@@ -2013,7 +2195,7 @@ class Registry:
             self._verify_snapshot_section, checks, "snapshot", note
         )
 
-        entry_errors = self._entry_integrity_errors(replayed)
+        entry_errors, pin_checked = self._entry_integrity_errors(replayed)
         if entry_errors:
             for message in entry_errors:
                 note(str(message), message.category)
@@ -2029,7 +2211,19 @@ class Registry:
         else:
             checks["signatures"] = True
 
-        return self._assemble_verify_result(checks, collector.errors)
+        # WORK056 checked counts (audit F-06): honest work-item tallies.
+        try:
+            chain_checked = len(self._store.read_events())
+        except Exception:  # noqa: BLE001 - unreadable log already failed chain
+            chain_checked = 0
+        counts = {
+            "chain": chain_checked,
+            "snapshot": 1,
+            "entries": len(self._entries),
+            "signatures": signed_count,
+            "knowledge": pin_checked,
+        }
+        return self._assemble_verify_result(checks, collector.errors, counts)
 
     def _check_entry_signature(self, address: str) -> CategorizedError | None:
         """Per-entry signature verdict (ed25519 keyring / legacy HMAC)."""
@@ -2136,36 +2330,12 @@ class Registry:
             if not events:
                 return True
             live_head = str(events[-1]["hash"])
-            checkpoint_seq: int | None = None
-            checkpoint_head: str | None = None
-            if isinstance(manifest, dict) and manifest.get("segments"):
-                if manifest.get("head") != live_head:
-                    return False
-                segments = self._store.segments(events)
-                claimed = manifest["segments"]
-                if len(segments) != len(claimed):
-                    return False
-                for actual, expect in zip(segments, claimed):
-                    for key in ("head", "merkle_root", "events"):
-                        if expect.get(key) != actual.get(key):
-                            return False
-                closed = [s for s in segments if s.get("checkpoint_hash")]
-                if closed:
-                    checkpoint_seq = int(closed[-1]["last_seq"])
-                    checkpoint_head = str(closed[-1]["checkpoint_hash"])
-            elif isinstance(manifest, dict) and "checkpoint_seq" in manifest:
-                checkpoint_seq = int(manifest["checkpoint_seq"])
-                checkpoint_head = str(manifest.get("checkpoint_head") or "")
-                if checkpoint_head != live_head and checkpoint_seq != len(events):
-                    return False
-                if checkpoint_seq < 0 or checkpoint_seq > len(events):
-                    return False
-                if checkpoint_seq < len(events):
-                    following = events[checkpoint_seq]
-                    if following.get("prev") != checkpoint_head:
-                        return False
-            else:
+            if not isinstance(manifest, dict):
                 return False
+            resolved = self._manifest_checkpoint_claim(manifest, events, live_head)
+            if resolved is None:
+                return False
+            checkpoint_seq, checkpoint_head = resolved
             # The tail from the checkpoint linked into the verified head
             # above (_verify_events ran in full on this read); confirm the
             # checkpoint really is a prefix boundary of the live chain.
@@ -2175,6 +2345,49 @@ class Registry:
             return True
         except Exception:  # noqa: BLE001 - any doubt falls back to the full path
             return False
+
+    def _manifest_checkpoint_claim(
+        self, manifest: dict, events: list, live_head: str
+    ) -> tuple[int | None, str | None] | None:
+        """Resolve manifest/checkpoint-claim shape to ``(seq, head)`` or refuse."""
+        if manifest.get("segments"):
+            return self._manifest_segments_claim(manifest, events, live_head)
+        if "checkpoint_seq" in manifest:
+            return self._manifest_boundary_claim(manifest, events, live_head)
+        return None
+
+    def _manifest_segments_claim(
+        self, manifest: dict, events: list, live_head: str
+    ) -> tuple[int | None, str | None] | None:
+        if manifest.get("head") != live_head:
+            return None
+        segments = self._store.segments(events)
+        claimed = manifest["segments"]
+        if len(segments) != len(claimed):
+            return None
+        for actual, expect in zip(segments, claimed, strict=False):
+            for key in ("head", "merkle_root", "events"):
+                if expect.get(key) != actual.get(key):
+                    return None
+        closed = [s for s in segments if s.get("checkpoint_hash")]
+        if closed:
+            return int(closed[-1]["last_seq"]), str(closed[-1]["checkpoint_hash"])
+        return None, None
+
+    def _manifest_boundary_claim(
+        self, manifest: dict, events: list, live_head: str
+    ) -> tuple[int | None, str | None] | None:
+        checkpoint_seq = int(manifest["checkpoint_seq"])
+        checkpoint_head = str(manifest.get("checkpoint_head") or "")
+        if checkpoint_head != live_head and checkpoint_seq != len(events):
+            return None
+        if checkpoint_seq < 0 or checkpoint_seq > len(events):
+            return None
+        if checkpoint_seq < len(events):
+            following = events[checkpoint_seq]
+            if following.get("prev") != checkpoint_head:
+                return None
+        return checkpoint_seq, checkpoint_head
 
     def stats(self) -> dict:
         """Return counts over the current entries plus the snapshot hash.
@@ -2202,6 +2415,27 @@ class Registry:
             result["tombstoned"] = len(tombstoned)
             result["tombstoned_addresses"] = sorted(tombstoned, key=address_sort_key)
         return result
+
+    def cost_stats(self, journal_path: pathlib.Path | str | None = None) -> dict:
+        """Aggregate journal telemetry (WORK047/U-14).
+
+        Reads the opt-in journal (configured path, else ``journal_path``)
+        and reports, per telemetry field (``entries_scanned`` /
+        ``latency_ms`` / ``cost_tokens``): ``count`` / ``missing`` /
+        ``total`` / ``mean`` / ``p95`` (nearest-rank), with absent data
+        as ``None`` -- never fabricated zeros.  Malformed lines are
+        counted under ``skipped``.  With no journal configured the
+        totals are empty (``records: 0``), not an error.
+        """
+        fields = ("entries_scanned", "latency_ms", "cost_tokens")
+        path = _cost_journal_path(self, journal_path)
+        values, records, skipped = _cost_journal_values(path, fields)
+        report: dict[str, Any] = {"records": records, "skipped": skipped}
+        for name in fields:
+            report[name] = _cost_field_summary(values[name], records)
+        return report
+
+
 
     def _resolve_stale_now(self, now: str | None, within_days) -> tuple[Any, str]:
         """Validate within_days + resolve `now` to (datetime, canonical ISO)."""
@@ -2282,6 +2516,66 @@ class Registry:
         return report
 
 
+def _cost_journal_path(registry: Any, journal_path: pathlib.Path | str | None) -> pathlib.Path | None:
+    path = registry._journal_target_path(journal_path)
+    if path is None:
+        # Conventional location: a journal written by an earlier
+        # journal-enabled open is still aggregatable via the CLI.
+        conventional = registry.root / "journal.jsonl"
+        path = conventional if conventional.exists() else None
+    return path
+
+
+def _cost_journal_values(
+    path: pathlib.Path | None, fields: tuple[str, ...]
+) -> tuple[dict[str, list[float]], int, int]:
+    values: dict[str, list[float]] = {name: [] for name in fields}
+    records = 0
+    skipped = 0
+    if path is not None and path.exists():
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        for raw in text.splitlines():
+            if not raw.strip():
+                continue
+            try:
+                line = strict_loads(raw)
+            except Exception:  # noqa: BLE001 - malformed journal line counted as skipped
+                skipped += 1
+                continue
+            if not isinstance(line, dict):
+                skipped += 1
+                continue
+            records += 1
+            for name in fields:
+                if name in line:
+                    try:
+                        values[name].append(_journal_telemetry(line[name], field=name))
+                    except ValidationError:
+                        skipped += 1
+    return values, records, skipped
+
+
+def _cost_field_summary(got_values: list[float], records: int) -> dict[str, Any]:
+    got = sorted(got_values)
+    if got:
+        rank = max(1, math.ceil(0.95 * len(got)))
+        return {
+            "count": len(got),
+            "missing": records - len(got),
+            "total": sum(got),
+            "mean": sum(got) / len(got),
+            "p95": got[rank - 1],
+        }
+    return {
+        "count": 0,
+        "missing": records,
+        "total": None,
+        "mean": None,
+        "p95": None,
+    }
 __all__ = [
     "KEY_FILE",
     "ED25519_METHOD",
