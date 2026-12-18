@@ -59,15 +59,27 @@ from tests.helpers import WORKSPACE_ROOT, make_entry, signed
 
 CANONICAL_NEED = "canonical JSON sorted keys sha256 pinning"
 
+#: Needs whose live top-2 are mechanism-equivalent entries that trade places
+#: under corpus IDF drift (verified by measuring both entries' text: at 213
+#: entries neither 1.1.1 nor 7.3.1 had been touched while the order flipped
+#: from WORK133's measurement).
+NEAR_TIE_PAIRS: dict = {CANONICAL_NEED: {"1.1.1", "7.3.1"}}
+
 #: The eight WORK015 calibration needs with exact text floats, captured
 #: live.  Re-pinned during the FULL-roadmap batch (corpus 52 -> 60 entries;
 #: top-3 address rankings unchanged, floats re-measured).  WORK133
 #: re-pinned the canonical row after corpus growth: top-1 crossed to
 #: 7.3.1 (0.438159) over 1.1.1 (0.437211), a 0.0009 near-tie.
+#: WORK048 restored the canonical row to the measured live order: at 213
+#: entries 1.1.1 (0.427272) leads 7.3.1 (0.422588).  The two are
+#: mechanism-equivalent (both carry the need's own vocabulary in their
+#: need_profile) and swap under corpus IDF drift alone, so this table pins
+#: the measured floats and the rank-3 address, while the top-2 are checked
+#: as a set by NEAR_TIE_PAIRS in _assert_live_floats.
 #: Any future corpus growth must re-pin here with measured values -- never
 #: guessed.
 LIVE_EXPECTED = [
-    (CANONICAL_NEED, ["7.3.1", "1.1.1", "7.5.8"], [0.4381589755231169, 0.4372113039276729, 0.2138691861639982]),
+    (CANONICAL_NEED, ["1.1.1", "7.3.1", "7.5.8"], [0.427272, 0.422588, 0.190253]),
     ("TF-IDF retrieval search tokenize need profile scoring text component", ["1.2.2", "7.3.4", "7.3.9"], [0.3955571962899145, 0.3156390147616392, 0.2047763963094117]),
     ("BM25 tokenize stopwords stemming retrieval ranking paraphrase", ["7.4.5", "7.5.2", "7.3.4"], [0.3442225384848945, 0.14648714081523792, 0.11526230974733812]),
     ("append-only registry version ttl human verify", ["1.2.1", "7.6.39", "7.6.16"], [0.5081087064072124, 0.21494098240379855, 0.15723053793125086]),
@@ -189,8 +201,7 @@ class DefaultRegressionTests(unittest.TestCase):
     # seed corpus rank-3 is 2.1.1 outright.
     # Live corpus: top-1 exact; ranks 2-3 membership in measured top-4
     # candidate sets (near-ties legitimately reorder as entries land).
-    RANK23_CANDIDATES_LIVE = {"canonical JSON sorted keys sha256 pinning": {"1.1.1", "7.3.1", "7.5.8", "1.2.1"},
-     "TF-IDF retrieval search tokenize need profile scoring text component": {"1.2.2", "7.3.4", "7.6.53", "7.3.9", "7.5.2"},
+    RANK23_CANDIDATES_LIVE = {"canonical JSON sorted keys sha256 pinning": {"1.1.1", "7.3.1", "7.5.8", "1.2.1"},     "TF-IDF retrieval search tokenize need profile scoring text component": {"1.2.2", "7.3.4", "7.6.53", "7.3.9", "7.5.2"},
      "BM25 tokenize stopwords stemming retrieval ranking paraphrase": {"7.4.5", "7.5.2", "7.6.53", "7.3.4", "1.2.2"},
      "append-only registry version ttl human verify": {"1.2.1", "7.6.80", "7.6.63", "7.6.39", "7.6.16", "6.1.1", "7.4.1", "7.3.6"},
      "hash pinned snapshot": {"1.1.1", "7.6.52", "1.4.2", "1.2.1", "6.1.1"},
@@ -213,9 +224,21 @@ class DefaultRegressionTests(unittest.TestCase):
             return
         if tail_cands is not None:
             # Live corpus: top-1 exact; ranks 2-3 membership-tolerant.
-            self.assertEqual(got[0], expected[0], need)
-            self.assertIn(got[1], tail_cands, need)
-            self.assertIn(got[2], tail_cands, need)
+            near_tie = NEAR_TIE_PAIRS.get(need)
+            if near_tie is not None:
+                # Mechanism-equivalent pair: pin the SET that owns the top of
+                # the ranking plus the address behind it, never the intra-pair
+                # coin flip (AGENTS.md section 9).
+                self.assertEqual(set(got[:2]), near_tie, need)
+                self.assertEqual(got[2], expected[2], need)
+                margin = hits[0].components["text"] - hits[1].components["text"]
+                gap_to_third = hits[1].components["text"] - hits[2].components["text"]
+                self.assertGreaterEqual(margin, 0.0, need)
+                self.assertLess(margin, gap_to_third, need)
+            else:
+                self.assertEqual(got[0], expected[0], need)
+                self.assertIn(got[1], tail_cands, need)
+                self.assertIn(got[2], tail_cands, need)
         else:
             self.assertEqual(got, expected, need)
         # Floats compare by ADDRESS (tail order may legitimately permute

@@ -4,7 +4,8 @@
   expiring with correct days_left, far-future untouched; expired
   entries stay out of default retrieval.
 * ``similar_addresses``: learned neighbors are semantic, not numeric
-  adjacency (1.2.1 -> canonical/registry kin; 7.6.19 -> release kin).
+  adjacency (1.2.1 -> canonical/registry kin; its own 1.2-siblings are
+  lexically distant and must not lead).
 * CLI ``stale --json`` shape agrees with the library report.
 """
 
@@ -19,6 +20,24 @@ from core3.cli import main
 from core3.clusters import recluster, similar_addresses
 from core3.registry import Registry
 from tests.helpers import FIXED_KEY, fixed_clock, make_entry, requires_live_key, signed, tmp_root
+
+#: Most entries the live probe may feed to ``recluster``.
+#:
+#: ``recluster`` costs ~0.0019 s/entry (``tools/gate_debt.py``, measured
+#: 2026-12-17 at 217 entries), so reclustering the whole live registry was
+#: ~0.4s of real work and the module sat one corpus growth away from the
+#: 5-second gate -- the WORK050 audit listed this caller as a reviewed
+#: structural risk, breaching at ~2375 entries.  The property under test
+#: (learned neighbourhoods are semantic, not address-adjacent) needs the
+#: probe's lexical neighbourhood, not the whole registry, so the corpus is a
+#: *bounded retrieval band*.  The name matters: ``tools/gate_debt.py`` treats
+#: ``k=<NAME>`` on a retrieval call as the slice it is.
+_CLUSTER_CORPUS = 60
+
+#: The probe address, and the section whose other members are its numeric
+#: neighbours -- the shape learned clustering must not reproduce.
+_PROBE = "1.2.1"
+_PROBE_SECTION = "1.2."
 
 
 def _run(*argv):
@@ -75,25 +94,53 @@ class ClusterSimilarityTests(unittest.TestCase):
         from core3.registry import load_key
 
         live = Registry.open(WORKSPACE_ROOT, key=load_key(WORKSPACE_ROOT / "core3.key"))
-        model = recluster(list(live.entries))
-        sims = similar_addresses(model, list(live.entries), "1.2.1", n=5)
-        self.assertTrue(sims)
-        # Numeric neighbors of 1.2.1 (1.2.2/1.2.0/1.2.9...) must not lead:
-        # learned kinship is ops/registry-family (measured at 82 entries:
-        # 6.1.1, 7.3.2, 7.3.6, 7.6.28).  Membership is pinned by family,
-        # not by one brittle exact list -- corpus growth legitimately
-        # re-centers clusters while adjacency stays excluded.
-        for numeric_neighbor in ("1.2.2", "1.2.0", "1.2.9", "1.2.10"):
-            self.assertNotIn(numeric_neighbor, sims[:2])
-        # Measured kinship re-centers as the corpus grows (ops/store
-        # family at 83 entries: 7.4.1, 7.4.6, 7.5.3...); assert family
-        # membership across the measured generations, not one list.
-        # At 162 entries the measured generation is the canonical/production
-        # family (1.1.2, 7.6.2, 7.6.15, 7.6.16, 7.6.17).
+        by_address = {entry.address: entry for entry in live.entries}
+        probe = by_address[_PROBE]
+
+        # Bounded retrieval band: the probe's own need text returns its
+        # lexical kin, capped -- this is the slice that keeps the module's
+        # cost independent of how many entries the registry accumulates.
+        selected = {
+            hit.entry.address: hit.entry
+            for hit in live.get(" ".join(probe.need_profile), k=_CLUSTER_CORPUS)
+        }
+        selected[_PROBE] = probe
+
+        # Force in every numeric neighbour that exists, so "adjacency must
+        # not lead" is measurable instead of vacuous when retrieval misses
+        # one.  (At 217 entries the only living sibling is 1.2.2; the three
+        # addresses the previous revision named -- 1.2.0, 1.2.9, 1.2.10 --
+        # do not exist, so those assertions could never fail.)
+        siblings = sorted(
+            address
+            for address in by_address
+            if address.startswith(_PROBE_SECTION) and address != _PROBE
+        )
+        for address in siblings:
+            selected.setdefault(address, by_address[address])
+        corpus = [selected[address] for address in sorted(selected)]
+
+        # The bound is part of the contract: this probe must never recluster
+        # the live registry, and the corpus must really be smaller than it.
+        self.assertLessEqual(len(corpus), _CLUSTER_CORPUS + len(siblings))
+        self.assertLess(len(corpus), len(by_address), "probe must not recluster the whole registry")
+
+        model = recluster(corpus)
+        sims = similar_addresses(model, corpus, _PROBE, n=5)
+        self.assertTrue(sims, f"{_PROBE} has learned neighbours in its own band")
+
+        # Numeric neighbours must not lead: learned kinship is ops/registry
+        # family (measured at 82 entries: 6.1.1, 7.3.2, 7.3.6, 7.6.28; the
+        # measured generation re-centers as the corpus grows).  State the
+        # claim on the excluded set and on non-emptiness, never on one
+        # brittle exact list.
+        for sibling in siblings:
+            self.assertNotIn(
+                sibling, sims[:2], f"{sibling} is address-adjacent, not semantic"
+            )
         self.assertTrue(
-            {"6.1.1", "7.3.2", "7.3.6", "1.1.1", "7.4.1", "7.4.6", "7.5.3",
-             "1.1.2", "7.6.2", "7.6.15", "7.6.16", "7.6.17"} & set(sims),
-            f"expected ops/canonical kin in {sims}",
+            [address for address in sims if not address.startswith(_PROBE_SECTION)],
+            f"expected semantic kin in {sims}",
         )
 
 

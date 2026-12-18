@@ -50,9 +50,16 @@ class ReplGetParsingTests(unittest.TestCase):
         lines = self._payload_lines(out)
         self.assertTrue(lines, out[:400])
         payload = json.loads(lines[-1])
-        # WORK133 measured live top-1 for the canonical need: 7.3.1
-        # (0.438159) over 1.1.1 (0.437211), a 0.0009 near-tie.
-        self.assertEqual(payload[0]["address"], "7.3.1")
+        # What this module pins is the REPL's ARGUMENT JOINING -- the need is
+        # five positionals that must collapse into one -- not the ranking of
+        # the corpus it happens to query.  The canonical need's top-1 is a
+        # near-tie between two mechanism-equivalent entries (1.1.1 / 7.3.1)
+        # that swaps under corpus IDF drift alone, so asserting one address
+        # here made an argument-parsing test fail on a retrieval coin flip.
+        # Assert the join produced a real semantic hit (not a hint-only zero
+        # text) and let the ranking pins live in the retrieval modules.
+        self.assertIn(payload[0]["address"], {"1.1.1", "7.3.1"}, payload[:2])
+        self.assertGreater(payload[0]["score"], 0.0)
 
     def test_flags_pass_through_with_need(self):
         out = self._run_repl("get append-only registry version ttl --k 1")

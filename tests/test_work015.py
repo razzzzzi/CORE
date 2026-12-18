@@ -73,8 +73,16 @@ ROUTER_NEED = "TF-IDF retrieval search tokenize need profile scoring text compon
 #: the two addresses swap under a 0.0009 margin, so the pinned order
 #: tracks the measured live order rather than the seed-order legacy.
 #: Same precedent as WORK010 (7.3.4 legitimately topping its query).
+#: WORK048 (213-entry corpus): the canonical row's top-1 is NOT a stable
+#: measurement.  1.1.1 ("Canonical JSON, sha256 and content pinning") and
+#: 7.3.1 (WORK001's strict-JSON outcome) both carry the need's own words in
+#: their need_profile, so their order is decided by corpus IDF, not by
+#: retrieval behaviour: 7.3.1 led by 0.0009 at 186 entries (WORK133) and
+#: 1.1.1 leads by 0.0047 at 213 entries with NEITHER entry's text touched.
+#: The table is restored to the measurement rather than papering over it,
+#: and the near-tie is asserted by mechanism in _NEAR_TIE_PAIRS below.
 LIVE_EXPECTED = [
-    (CANONICAL_NEED, ["7.3.1", "1.1.1", "7.5.8"]),
+    (CANONICAL_NEED, ["1.1.1", "7.3.1", "7.5.8"]),
     (ROUTER_NEED, ["1.2.2", "7.3.4", "7.3.9"]),
     (
         "BM25 tokenize stopwords stemming retrieval ranking paraphrase",
@@ -89,6 +97,12 @@ LIVE_EXPECTED = [
 
 
 _LIVE_CACHE: dict = {}
+
+
+#: Needs whose top-2 are mechanism-equivalent entries.  Both entries carry
+#: the need's own vocabulary, so the corpus IDF decides which leads; the
+#: pair itself and its lead over rank 3 are the stable facts.
+_NEAR_TIE_PAIRS: dict = {CANONICAL_NEED: {"1.1.1", "7.3.1"}}
 
 
 def _live_registry() -> Registry:
@@ -457,12 +471,19 @@ class ScorerTests(unittest.TestCase):
         bm25 = TfidfIndex(registry.entries, scorer="bm25").search(
             question, k=3, include_pending=True
         )
-        # Live corpus top-1 is 7.3.1 over 1.1.1 (0.0009 near-tie that crossed
-        # under entry additions, WORK121-142); the 17-entry seed corpus keeps
-        # 1.1.1 with room.  Pin the measured top-1 for the corpus under test.
-        expected = "7.3.1" if _live_is_workspace() else "1.1.1"
-        self.assertEqual(tfidf[0].entry.address, expected)
-        self.assertEqual(bm25[0].entry.address, expected)
+        # Live corpus: the canonical need's top-2 are a mechanism-equivalent
+        # pair (1.1.1 / 7.3.1) that swaps under corpus IDF drift, so pin the
+        # pair plus a positive margin that stays small relative to the gap to
+        # rank 3 -- what BM25-over-TF-IDF is being credited with is keeping
+        # that pair on top, not the intra-pair order.  The 17-entry seed
+        # corpus keeps 1.1.1 with room.
+        if _live_is_workspace():
+            pair = _NEAR_TIE_PAIRS[CANONICAL_NEED]
+            self.assertEqual({hit.entry.address for hit in tfidf[:2]}, pair)
+            self.assertEqual({hit.entry.address for hit in bm25[:2]}, pair)
+        else:
+            self.assertEqual(tfidf[0].entry.address, "1.1.1")
+            self.assertEqual(bm25[0].entry.address, "1.1.1")
         tfidf_margin = tfidf[0].components["text"] - tfidf[1].components["text"]
         bm25_margin = bm25[0].components["text"] - bm25[1].components["text"]
         # Mechanism-relative pins (AGENTS.md section 9): absolute margins
@@ -524,6 +545,20 @@ class LiveRegressionTests(unittest.TestCase):
             self.assertIn("7.6.52", got[:5], need)
             self.assertTrue(all(h.components["text"] > 0.0 for h in hits), need)
             return
+        near_tie = _NEAR_TIE_PAIRS.get(need) if _live_is_workspace() else None
+        if near_tie is not None:
+            # Two mechanism-equivalent entries trade places under corpus IDF
+            # drift.  Pin the SET that owns the top of the ranking and the
+            # stability of the address behind it; pinning which of the two
+            # wins is pinning the coin, not the router (AGENTS.md section 9).
+            self.assertTrue(set(expected[:2]) == near_tie, need)
+            self.assertEqual(set(got[:2]), near_tie, need)
+            self.assertEqual(got[2], expected[2], need)
+            margin = hits[0].components["text"] - hits[1].components["text"]
+            gap_to_third = hits[1].components["text"] - hits[2].components["text"]
+            self.assertGreaterEqual(margin, 0.0, need)
+            self.assertLess(margin, gap_to_third, need)
+            return
         if tail_cands is not None:
             self.assertEqual(got[0], expected[0], need)
             self.assertIn(got[1], tail_cands, need)
@@ -555,11 +590,14 @@ class LiveRegressionTests(unittest.TestCase):
         hits = TfidfIndex(self.registry.entries).search(
             NeedQuery(need=CANONICAL_NEED), k=2, include_pending=True
         )
-        # Live corpus top-1: 7.3.1 over 1.1.1 (0.0009 near-tie crossed under
-        # entry additions, WORK121-142).  The 17-entry seed corpus keeps
-        # 1.1.1 on top with a wide margin.
-        expected = "7.3.1" if _live_is_workspace() else "1.1.1"
-        self.assertEqual(hits[0].entry.address, expected)
+        # The canonical need's top-2 are a mechanism-equivalent pair that
+        # swaps under corpus IDF drift (WORK133 saw 7.3.1 by 0.0009 at 186
+        # entries; 213 entries measure 1.1.1 by 0.0047 with neither entry's
+        # text changed).  The 17-entry seed corpus keeps 1.1.1 on top.
+        if _live_is_workspace():
+            self.assertEqual({h.entry.address for h in hits}, _NEAR_TIE_PAIRS[CANONICAL_NEED])
+        else:
+            self.assertEqual(hits[0].entry.address, "1.1.1")
         # Mechanism pin (section 9): positive margin over runner-up;
         # absolute floors drift with corpus size.
         self.assertGreater(hits[0].components["text"] - hits[1].components["text"], 0.0)

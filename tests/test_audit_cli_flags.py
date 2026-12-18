@@ -102,7 +102,8 @@ class CliFlagWiringTests(unittest.TestCase):
     # -- pointers modes ---------------------------------------------------- #
     def test_pointers_write_explain_gc_and_apply(self):
         payload = self._write_index()
-        self.assertIn("index", payload)
+        self.assertIn("index_ref", payload)
+        self.assertIn("index_json", payload["meta"])
         code, out, err = _run(
             "pointers", "--explain", "1.1.1", *self._root_args(),
             "--index-file", str(self.ptr_json), "--json",
@@ -156,7 +157,18 @@ class CliFlagWiringTests(unittest.TestCase):
                 *self._root_args(), *extra, "--json",
             )
             self.assertEqual(code, 0, (extra, err))
-            self.assertIn("_mounted_knowledge", out)
+            # WORK037 (UPG-03): lean default — stamp, no echo, no mounts.
+            payload = json.loads(out)
+            self.assertIn("_pointer_id", payload)
+            self.assertNotIn("_pointer", payload)
+            self.assertNotIn("_mounted_knowledge", out)
+        code, out, err = _run(
+            "pointers", "1.1.1", "--deref", "--need", NEED,
+            *self._root_args(), "--echo", "--mounts", "--json",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("_mounted_knowledge", out)
+        self.assertIn("_pointer", json.loads(out))
         for extra in (["--calibrated-tokens"], ["--include-pending"], ["--include-expired"],
                       ["--score-mode", "gated"]):
             code, out, err = _run(
@@ -164,7 +176,7 @@ class CliFlagWiringTests(unittest.TestCase):
                 *self._root_args(), *extra, "--json",
             )
             self.assertEqual(code, 0, (extra, err))
-            self.assertIn("index", json.loads(out))
+            self.assertIn("index_ref", json.loads(out))
 
     # -- migrate / put ----------------------------------------------------- #
     def test_migrate_to_version_dry_run(self):

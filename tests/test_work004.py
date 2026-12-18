@@ -128,10 +128,25 @@ class LiveSeedCanonicalTests(unittest.TestCase):
         plain = index.search(query, k=3, include_pending=True)
         floored = index.search(query, k=3, include_pending=True, min_text_score=0.1)
         self.assertTrue(plain)
-        # WORK133 measured live top-1 for the canonical need: 7.3.1
-        # (0.438159) over 1.1.1 (0.437211) -- a 0.0009 near-tie.
-        self.assertEqual(plain[0].entry.address, "7.3.1")
-        self.assertEqual(floored[0].entry.address, "7.3.1")
+        # The canonical need has two mechanism-equivalent entries -- 1.1.1
+        # ("Canonical JSON, sha256 and content pinning") and 7.3.1 (WORK001's
+        # strict-JSON outcome), which carry the need's own words in its
+        # need_profile.  Their order is a coin flip driven by corpus IDF, not
+        # by retrieval behaviour: at 186 entries WORK133 measured 7.3.1
+        # 0.438159 over 1.1.1 0.437211 (margin 0.0009); at 213 entries the
+        # pair has swapped to 1.1.1 0.427272 over 7.3.1 0.422588 (margin
+        # 0.0047) with NEITHER entry's text changed.  What the router
+        # guarantees is that this pair owns the top of the ranking with a
+        # margin small relative to the gap to rank 3.  Pin that mechanism
+        # (AGENTS.md section 9), never the intra-pair coin flip.
+        canonical_pair = {"1.1.1", "7.3.1"}
+        self.assertEqual({h.entry.address for h in plain[:2]}, canonical_pair)
+        self.assertEqual(plain[2].entry.address, "7.5.8")
+        margin = plain[0].components["text"] - plain[1].components["text"]
+        gap_to_third = plain[1].components["text"] - plain[2].components["text"]
+        self.assertGreaterEqual(margin, 0.0)
+        self.assertLess(margin, gap_to_third)
+        self.assertIn(floored[0].entry.address, canonical_pair)
         self.assertGreaterEqual(floored[0].components["text"], 0.1)
         self.assertEqual(
             [h.entry.address for h in floored],

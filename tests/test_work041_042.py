@@ -123,7 +123,7 @@ class PointerIndexTests(unittest.TestCase):
         self.assertEqual(pointers[0].address, "1.2.1")
         self.assertEqual(pointers[0].json_pointer, "/")
         self.assertEqual(pointers[0].byte_span[0], 0)
-        result = deref_pointer(pointers[0], self.registry, root=self.root, fields=["title", "workflow", "acceptance"])
+        result = deref_pointer(pointers[0], self.registry, root=self.root, fields=["title", "workflow", "acceptance"], echo=True)
         self.assertEqual(result["title"], "TF-IDF semantic router")
         self.assertIn("workflow", result)
         self.assertIn("acceptance", result)
@@ -224,9 +224,10 @@ class PointerIndexTests(unittest.TestCase):
         )
         self.assertEqual(pack.returncode, 0, pack.stderr)
         payload = json.loads(pack.stdout)
-        self.assertEqual(payload["schema"], "core3.pointer-pack/1")
+        self.assertEqual(payload["schema"], "core3.pointer-pack/2")
         self.assertEqual(payload["pointers"][0]["address"], "1.2.1")
-        self.assertIn("index", payload)
+        self.assertIn("index_ref", payload)
+        self.assertNotIn("index", payload)
         deref = _run_cli(
             "pointers", "1.2.1", "--deref", "--fields", "title,acceptance",
             "--need", NEED, "--root", str(self.root), "--json",
