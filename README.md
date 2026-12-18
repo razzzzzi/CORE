@@ -63,6 +63,7 @@ python -m core3 predict 1.2.1 --tags 1.3.2 --json
 python -m core3 train 1.2.1 1.1.1 --json
 python -m core3 measure --predicted 1.1.1,1.2.1 --consumed 1.1.1,1.2.1 --json
 python -m core3 measure --records records.json --json     # batch d/hit-rate over blocks
+python -m core3 measure --records champion.json --challenger challenger.json --json  # paired champion/challenger verdict (WORK045)
 python -m core3 sign new_entry.json --out signed.json     # default method: ed25519 (extended payload, WORK055)
 python -m core3 sign new_entry.json --method hmac-sha256 --out signed.json  # explicit legacy narrow scope
 python -m core3 put signed.json
@@ -73,6 +74,7 @@ python -m core3 workflow trajectory.json --json           # induce a routine fro
 python -m core3 preconstruct --result "R" --address 1.1.1 --tags 6.1.1 --out AGENTS.md --json
 python -m core3 migrate --root . --dry-run --json          # report schema migrations (v1<->v2 ladders); --apply to write
 python -m core3 repl                                       # interactive read-only shell (TTY-guarded; --allow-scripted for CI)
+python -m core3 inspect work/AUDIT.md --summary --json     # re-measure a hand-written audit's claims (--repair to refresh them)
 python -m core3 completion bash                            # print shell completion script (bash|zsh|powershell)
 ```
 
@@ -80,6 +82,23 @@ Every subcommand takes `--json` for canonical machine-readable output; run
 `python -m core3 <command> --help` for the exact flags. `export` deliberately
 refuses to include the private key, so an archive is shareable but not a key
 backup.
+
+Keep backups in `backups/` and keep them current:
+
+```powershell
+python -m core3 export --out backups/CORE3_REGISTRY_<stamp>.zip --json
+```
+
+`python -m core3 doctor` compares three things against the live side — the
+newest archive's `manifest.json` snapshot hash vs the live snapshot hash, the
+SHA-256 of the archived `registry.json` member vs that manifest, and the
+archived `events.jsonl` log head `(seq, hash)` vs the live log head — and
+warns when any leg mismatches, so a stale or truncated archive cannot pass
+unnoticed. A full restore needs three things —
+the archive (chain, entries, snapshots), `core3.key` (ed25519 signatures are
+never exported), and the tree holding the relpaths the entries pin
+(`core3/`, `docs/`, `work/`, `GITHUB2/`). An archive on its own restores the
+registry but cannot verify it.
 
 `bootstrap` is idempotent for the same key and clock: a second run adds no events
 and leaves the registry hash unchanged. It creates `core3.key` locally on first

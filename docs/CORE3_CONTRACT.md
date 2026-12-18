@@ -387,7 +387,7 @@ Index JSON shape (exact keys):
   "generated_at": "...Z",
   "thesis": "...",
   "loop": ["RESULT","PERCEIVE","NEED","RETRIEVE","ACT","VERIFY","CONVERGE","ESCALATE"],
-  "registry": {"path":"registry/registry.json","sha256":"...","count":15},
+  "registry": {"path":"registry/registry.json","sha256":"...","count":17},
   "domains": {"1":"coding", "...":"..."},
   "entries": [ {entry.to_dict()..., "domain":"coding"} ],   // sorted by numeric address key
   "how": ["ordered implementation steps for a similar next block"],
@@ -395,7 +395,7 @@ Index JSON shape (exact keys):
   "handoff": {"to":"next-similar-work","read_first":["AGENTS.md","CORE3_INDEX.md","README.md"],
               "acceptance":"python tools/sweep_tests.py",
               "traps":["numeric adjacency is not semantic similarity","predictor overconfidence hardens wrong needs","stale TTL entries","unsigned writes are rejected"]},
-  "stats": {"entries":15,"signed":15,"domains":7,"expired":0}
+  "stats": {"entries":17,"signed":17,"domains":7,"expired":0}
 }
 ```
 `render_index_md` renders: title, thesis, how-to-query CLI, loop, domain-grouped entry tables (address, title, gate, version, verified), `how`, `what`, `handoff`, regeneration command. The index is the learning artifact consumed by the NEXT subagent.
@@ -437,6 +437,8 @@ python -m core3 context NEED [--root PATH] [--k N] [--budget TOKENS] [--calibrat
 python -m core3 pointers [NEED|--deref ADDRESS|--explain ADDRESS|--gc|--diff OLD NEW] [--root PATH] [--k N] [--budget TOKENS] [--address A] [--tags A,B] [--fields F] [--json]
 python -m core3 predict ADDRESS [--root PATH] [--tags A,B] [--top-k N] [--json]
 python -m core3 doctor [--root PATH] [--now ISO] [--within-days N] [--json]
+python -m core3 inspect INSPECTION [--root PATH] [--summary] [--repair] [--write] [--now ISO] [--json]
+python -m core3 inspect --summary  # collapse to strengths/weaknesses; --repair re-measures and refreshes (narrative untouched), --write rewrites in place
 python -m core3 release [--path DIR] [--json]
 python -m core3 train BLOCK NEED... [--root PATH] [--tags A,B] [--json]
 python -m core3 measure --predicted A,B --consumed A,B [--json]
@@ -444,6 +446,9 @@ python -m core3 measure --records FILE [--json]
 python -m core3 verify [--root PATH] [--json]
 python -m core3 index [--root PATH] [--out DIR] [--incremental] [--json]
 python -m core3 repl [--root PATH] [--allow-scripted] [--json]
+python -m core3 guard read PATH [--root PATH]
+python -m core3 guard write PATH FLAGS  (sub-verb flags; see docs/CLI_OUTPUT.md)
+python -m core3 guard check PATH
 python -m core3 completion [SHELL] [--json]
 python -m core3 stats [--root PATH] [--json]
 python -m core3 stale [--root PATH] [--now ISO] [--within-days N] [--json]
@@ -454,7 +459,7 @@ python -m core3 import FILE [--root PATH] [--json]
 python -m core3 workflow FILE [--json]
 python -m core3 preconstruct --result TEXT --address A [--tags A,B] [--out PATH] [--root PATH] [--json]
 ```
-Exit 0 success, 1 handled error (message to stderr as `error: ...`), argparse usage errors exit 2. Default `--root` is the current working directory. `verify` loads `core3.key` when present. `index` must also rewrite `CORE3_INDEX.md`. JSON output uses canonical JSON + newline. Reconfigure stdout/stderr to UTF-8 in `main`. `bootstrap --seed PATH` overrides seed resolution (explicit arg > package `data/seed/entries.json` > cwd `examples/seed/entries.json`). `sign` mints `<root>/core3.key` when `--key-file` is absent and always prints the signed entry JSON; the CLI default method is `ed25519` (extended payload: stable payload plus confidence/provenance, WORK055) and `--method hmac-sha256` remains the explicit legacy narrow scope -- ed25519 never silently downgrades. `export` writes a zip that never contains the private key; `import` re-verifies the archive before installing under `--root`.
+Exit 0 success, 1 handled error (message to stderr as `error: ...`), argparse usage errors exit 2. Default `--root` is the current working directory. `verify` loads `core3.key` when present. `index` must also rewrite `CORE3_INDEX.md`. JSON output uses canonical JSON + newline. Reconfigure stdout/stderr to UTF-8 in `main`. `bootstrap --seed PATH` overrides seed resolution (explicit arg > package `data/seed/entries.json` > cwd `examples/seed/entries.json`). `sign` mints `<root>/core3.key` when `--key-file` is absent and always prints the signed entry JSON; the CLI default method is `ed25519` (extended payload: stable payload plus confidence/provenance, WORK055) and `--method hmac-sha256` remains the explicit legacy narrow scope -- ed25519 never silently downgrades. `export` writes a zip that never contains the private key; `import` re-verifies the archive before installing under `--root`. `doctor` flags the newest `backups/CORE3_REGISTRY_*.zip` stale when its manifest snapshot hash, its archived `registry.json` member hash, or its archived `events.jsonl` log head `(seq, hash)` disagrees with the live side.
 
 ## 16. Tests and acceptance
 

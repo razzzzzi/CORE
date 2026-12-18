@@ -131,7 +131,7 @@ import os
 import pathlib
 from typing import Any
 
-from . import bootstrap as _bootstrap, predictor as _predictor, store as _store
+from . import bootstrap as _bootstrap, pointer as _pointer, predictor as _predictor, store as _store
 from .canonical import canonical_bytes, hash_obj, sha256_hex, strict_loads
 from .errors import IntegrityError, ValidationError
 from .store import RegistryStore, atomic_write_bytes, repair_jsonl_tail
@@ -150,6 +150,7 @@ __all__ = [
     "migrate_all",
     "migrate_history",
     "migrate_index",
+    "migrate_pointer_weights",
     "migrate_predictor",
     "migrate_registry",
     "migrate_seed",
@@ -179,6 +180,8 @@ REGISTRY_SCHEMA_LADDER = (*_store.SCHEMA_LADDER, REGISTRY_SCHEMA_V3)
 PREDICTOR_SCHEMA_LADDER = (*_predictor.SCHEMA_LADDER, PREDICTOR_SCHEMA_V3)
 SEED_SCHEMA_LADDER = (*_bootstrap.SEED_SCHEMA_LADDER, SEED_SCHEMA_V3)
 INDEX_SCHEMA_LADDER = (*_bootstrap.INDEX_SCHEMA_LADDER, INDEX_SCHEMA_V3)
+#: Pointer-weights ladder (WORK043): v1 -> v2 restamps and clamps weights.
+POINTER_WEIGHTS_SCHEMA_LADDER = _pointer.POINTER_WEIGHTS_SCHEMA_LADDER
 
 #: Audit-log schema stamped on every ``migrations.jsonl`` line.
 MIGRATION_LOG_SCHEMA = "core3.migration-log/1"
@@ -768,6 +771,55 @@ def migrate_index(path: pathlib.Path | str, *, dry_run: bool = True,
     return report
 
 
+def migrate_pointer_weights(path: pathlib.Path | str, *, dry_run: bool = True,
+                            to_version: str | None = None,
+                            root: pathlib.Path | str | None = None) -> dict:
+    """Migrate a ``pointer-weights.json`` sidecar along the weights ladder.
+
+    v1->v2 (WORK043): restamp and clamp every weight to ``|w| <= 0.35``
+    (the /2 dynamics bound); all other payload bytes are preserved.
+    The candidate is validated with ``PointerWeights.from_dict``
+    before any write; dry-run by default.  Applied, changed migrations
+    append one audit line (evidence before commit, round 53).
+    """
+    target_path = pathlib.Path(path)
+    target = to_version or _pointer.POINTER_WEIGHTS_SCHEMA
+    if target not in POINTER_WEIGHTS_SCHEMA_LADDER:
+        raise ValidationError(
+            f"migrate_pointer_weights: unknown target {target!r}; "
+            f"ladder is {sorted(POINTER_WEIGHTS_SCHEMA_LADDER)!r}"
+        )
+    current = _detect(target_path)
+    if current is None:
+        raise IntegrityError(f"{target_path}: pointer weights absent or unreadable; nothing to migrate")
+    if current not in POINTER_WEIGHTS_SCHEMA_LADDER:
+        raise IntegrityError(
+            f"{target_path}: schema {current!r} is not on the ladder {sorted(POINTER_WEIGHTS_SCHEMA_LADDER)!r}"
+        )
+    component = "pointer-weights"
+    if current == target:
+        return _report(component, current, target, dry_run,
+                       [f"already at {target}; no-op"], False)
+    steps = [
+        f"read {component} document stamped {current!r} (tolerant read-back)",
+        f"rung {current} -> {target}: restamp + clamp weights to |w| <= 0.35",
+        "verify candidate with PointerWeights.from_dict before any write (untouched-on-failure)",
+    ]
+    if dry_run:
+        return _report(component, current, target, True, steps, True)
+    data = _read_dict(target_path, component)
+    candidate = copy.deepcopy(data)
+    candidate["schema"] = target
+    for record in (candidate.get("entries") or {}).values():
+        if isinstance(record, dict) and "weight" in record:
+            record["weight"] = _pointer._clamp_weight(float(record.get("weight", 0.0) or 0.0))
+    _pointer.PointerWeights.from_dict(candidate)
+    report = _report(component, current, target, False, steps, True)
+    append_migration_log(root if root is not None else target_path.parent, report)
+    atomic_write_bytes(target_path, canonical_bytes(candidate))
+    return report
+
+
 # --------------------------------------------------------------------------- #
 # Whole-root convenience                                                      #
 # --------------------------------------------------------------------------- #
@@ -791,6 +843,9 @@ def _components_present(base: pathlib.Path) -> list[tuple[str, pathlib.Path]]:
     pointer_path = base / "CORE3_PTR.json"
     if pointer_path.exists():
         found.append(("pointer-index", pointer_path))
+    weights_path = base / "pointer-weights.json"
+    if weights_path.exists():
+        found.append(("pointer-weights", weights_path))
     return found
 
 
@@ -815,6 +870,11 @@ def _run_component(base: pathlib.Path, name: str, *, dry_run: bool,
             base / "CORE3_PTR.json", dry_run=dry_run,
             to_version=to_version or POINTER_INDEX_SCHEMA,
         )
+    if name == "pointer-weights":
+        return migrate_pointer_weights(
+            base / "pointer-weights.json", dry_run=dry_run,
+            to_version=to_version, root=base,
+        )
     raise ValidationError(f"unknown component {name!r}")  # pragma: no cover
 
 
@@ -825,7 +885,8 @@ def migrate_all(root: pathlib.Path | str, *, dry_run: bool = True,
     Components checked, in order: registry snapshot, predictor state, seed
     (``data/seed/entries.json`` when present under the root), index
     (``CORE3_INDEX.json``), pointer-index (``CORE3_PTR.json`` when present,
-    WORK063).  Absent components are reported as ``skipped``.
+    WORK063), pointer-weights (``pointer-weights.json`` when present,
+    WORK043).  Absent components are reported as ``skipped``.
     The summary itself carries ``component="all"`` with per-component reports
     nested under ``components``.
 
@@ -848,7 +909,7 @@ def migrate_all(root: pathlib.Path | str, *, dry_run: bool = True,
     summary = _report("all", None, "ladder-head", dry_run, steps, any_changed)
     summary["components"] = reports
     summary["skipped"] = [
-        name for name in ("registry", "predictor", "seed", "index", "pointer-index")
+        name for name in ("registry", "predictor", "seed", "index", "pointer-index", "pointer-weights")
         if name not in {rep["component"] for rep in reports}
     ]
     return summary
@@ -885,6 +946,7 @@ _LADDER_HEADS = {
     "predictor": PREDICTOR_SCHEMA_V3,
     "seed": SEED_SCHEMA_V3,
     "index": INDEX_SCHEMA_V3,
+    "pointer-weights": _pointer.POINTER_WEIGHTS_SCHEMA,
 }
 
 
@@ -944,7 +1006,7 @@ def auto_migrate_on_open(root: pathlib.Path | str, *, policy: str = "off",
     summary = _report("all", None, "ladder-head", dry_run, steps, any_changed)
     summary["components"] = reports
     summary["skipped"] = [
-        name for name in ("registry", "predictor", "seed", "index", "pointer-index")
+        name for name in ("registry", "predictor", "seed", "index", "pointer-index", "pointer-weights")
         if name not in {rep["component"] for rep in reports}
     ]
     if canonical == "apply":

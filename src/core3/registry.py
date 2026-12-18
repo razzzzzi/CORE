@@ -975,6 +975,23 @@ class Registry:
         """
         import time as _time
 
+        # WORK044 snapshot fast path: a sidecar-verified checkpoint whose
+        # stamped seq already equals the log head needs no replay and no
+        # chain re-verification at open.  The full path below still runs
+        # whenever the seal does not hold (stale/missing sidecar fell
+        # through ``read_checkpoint_head`` to ``None`` only via the
+        # verified-doc read -- a *tampered* checkpoint raises there and
+        # is re-raised by the full path).  Fast opens owe
+        # ``_ensure_chain_verified`` before any write or ``verify``.
+        fast = self._try_fast_load()
+        if fast is not None:
+            self._load_from_entries(fast)
+            self._chain_verified = False
+            self._loaded_fingerprint = self._load_fingerprint()
+            self.clear_index_cache()
+            return
+        self._chain_verified = True
+
         deadline = _time.monotonic() + 0.25
         while True:
             snapshot = self._store.read_snapshot()
@@ -998,8 +1015,42 @@ class Registry:
                 )
             _time.sleep(0.02)
 
+        self._load_from_entries(replayed)
+        self._loaded_fingerprint = self._load_fingerprint()
+        self.clear_index_cache()
+
+    def _try_fast_load(self) -> dict[str, dict] | None:
+        """Build the entry map from a verified checkpoint head, or ``None``.
+
+        Seeded tail: the checkpoint entries are exactly the log's live
+        set at ``seq == head``, so seeding them as the store tail keeps
+        later appends O(1)-amortized (``chain_head``/``flush_snapshot``
+        read the fingerprint, never the whole log).
+        """
+        head = self._store.read_checkpoint_head()
+        if head is None:
+            return None
+        effective, seq, chain_head = head
+        recorded: dict[str, dict] = {}
+        for item in effective["entries"]:
+            try:
+                address = str(parse_address(item["address"]))
+            except (ValidationError, KeyError, TypeError):
+                return None  # malformed shape -> full path judges it
+            recorded[address] = item
+        try:
+            self._store._tail = dict(recorded)
+            self._store._tail_seq = seq
+            self._store._tail_head = chain_head
+            self._store._tail_fingerprint = self._store._fingerprint()
+        except Exception:  # noqa: BLE001 - cache seeding must never break a read
+            pass
+        return recorded
+
+    def _load_from_entries(self, raw_entries: dict[str, dict]) -> None:
+        """Materialize ``Entry`` objects with content-hash checks (shared)."""
         entries: dict[str, Entry] = {}
-        for address, raw in replayed.items():
+        for address, raw in raw_entries.items():
             try:
                 entry = Entry.from_dict(raw, require_hash=True)
             except ValidationError as exc:
@@ -1012,8 +1063,19 @@ class Registry:
                 raise IntegrityError(f"registry entry {address}: content hash mismatch")
             entries[address] = entry
         self._entries = entries
-        self._loaded_fingerprint = self._load_fingerprint()
-        self.clear_index_cache()
+
+    def _ensure_chain_verified(self) -> None:
+        """Run the deferred full chain check owed by a fast-path open.
+
+        Called before the first write and by ``verify_integrity`` so the
+        write/verify verbs stay exactly as exhaustive as before
+        (WORK044).  A fast-path open of a tampered log therefore still
+        fails closed -- at first write/verify rather than at open.
+        """
+        if getattr(self, "_chain_verified", True):
+            return
+        self._store.verify_chain()
+        self._chain_verified = True
 
     # -- reads ------------------------------------------------------------ #
 
@@ -1158,6 +1220,7 @@ class Registry:
         ``reload`` under the lock still refreshes a stale view (and, via the
         store's tail fingerprint, becomes cheap when the log has not moved).
         """
+        self._ensure_chain_verified()
         candidate = self._coerce_entry(entry, clock=self._clock)
         if not isinstance(actor, str) or not actor.strip():
             raise ValidationError("put: actor must be a non-empty string")
@@ -1335,6 +1398,7 @@ class Registry:
         add lifecycle/shutdown and ordering risks on top of a mechanism
         that is already safe.
         """
+        self._ensure_chain_verified()
         raw_items, atomic_flag = _validate_batch_args(entries, actor, atomic)
 
         for attempt in range(2):
@@ -1507,6 +1571,7 @@ class Registry:
         ``delete`` then ``put`` (even at the same/lower version) makes the
         address live again; compaction drops the tombstone entirely.
         """
+        self._ensure_chain_verified()
         if not isinstance(actor, str) or not actor.strip():
             raise ValidationError("delete: actor must be a non-empty string")
         canonical = str(parse_address(address))
@@ -1544,6 +1609,7 @@ class Registry:
         report ``{events_before, events_after, bytes_before, bytes_after,
         live, archive, compacted_head}``.
         """
+        self._ensure_chain_verified()
         if not isinstance(actor, str) or not actor.strip():
             raise ValidationError("compact: actor must be a non-empty string")
         with self._store.locked():
@@ -2190,6 +2256,12 @@ class Registry:
             lambda: self._verify_chain_section(verify_manifest),
             checks, "chain", note,
         )
+        # WORK044: verify always pays the exhaustive chain check above;
+        # only a *passing* chain section settles a fast-path open's
+        # deferred debt (a failed verdict must stay owed, so the next
+        # write re-checks and refuses on the same tamper).
+        if checks.get("chain"):
+            self._chain_verified = True
 
         replayed = _run_verify_section(
             self._verify_snapshot_section, checks, "snapshot", note

@@ -1915,6 +1915,41 @@ class RegistryStore:
                 return self._effective_snapshot(path, data)
             raise exc
 
+    def read_checkpoint_head(self) -> tuple[dict, int, str] | None:
+        """Return ``(effective entries doc, seq, head)`` when the checkpoint
+        already incorporates the whole log, else ``None`` (WORK044 fast path).
+
+        Seal: the checkpoint file is read through
+        :meth:`_read_verified_snapshot_doc` (sidecar hash + schema +
+        sortedness -- the exact tamper verdicts of the full path) and
+        its stamped ``seq`` must equal the log fingerprint's seq (the
+        O(1) tail scan: last event hash + count).  Any mismatch --
+        stale or missing sidecar raises there; a lagging checkpoint
+        (seq < head seq), a legacy seq-less document, or an unreadable
+        log -- returns ``None`` so the caller falls back to the full
+        verified replay.  The chain itself is *not* re-verified here:
+        fast-path callers owe a lazy :meth:`verify_chain` before any
+        write (see ``Registry._ensure_chain_verified``).
+        """
+        path = self.snapshot_path
+        if not path.exists():
+            return None
+        try:
+            data = self._read_verified_snapshot_doc(path)
+        except IntegrityError:
+            return None
+        seq = data.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            return None
+        try:
+            head_seq, _size, _mtime_ns, head = self._fingerprint()
+        except OSError:
+            return None
+        if head_seq != seq:
+            return None
+        effective = {"schema": data.get("schema"), "entries": data.get("entries") or []}
+        return effective, seq, head
+
     def _checkpoint_lag_is_recoverable(self, path: pathlib.Path) -> bool:
         """Whether a failed snapshot read is only a crash-torn lagging cache.
 

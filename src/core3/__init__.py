@@ -6,7 +6,7 @@ memory, and the memory is the compounding asset.
 This package re-exports the public surface of every module (errors, address,
 canonical helpers, models, store, registry, retrieval, predictor, metrics,
 clusters, workflow, preconstruct, bootstrap, signatures_ed25519, pathpolicy,
-migrate, schemexport, store_sqlite and the CLI entry point) so callers can ``import core3`` and use
+migrate, schemexport, inspect, store_sqlite and the CLI entry point) so callers can ``import core3`` and use
 ``core3.Registry`` / ``core3.Entry`` / ... directly, while the submodules
 remain importable as ``core3.<module>``.
 All imports are standard-library only; nothing here touches the network.
@@ -21,6 +21,7 @@ from . import (
     cli,
     clusters,
     errors,
+    inspect,
     metrics,
     migrate,
     models,
@@ -123,6 +124,15 @@ from .migrate import (
     migrate_seed,
     migration_log_path,
 )
+from .inspect import (
+    INSPECTION_SCHEMA,
+    REPORT_SCHEMA,
+    STATUS_BANDS,
+    reconcile_inspection,
+    reconcile_pointer,
+    resolve_target,
+    summarize,
+)
 from .models import (
     GATE_KINDS,
     VERIFY_STATUSES,
@@ -136,6 +146,7 @@ from .models import (
 )
 from .pathpolicy import check_syntactic_ref, ref_parts, resolve_within_root
 from .pointer import (
+    SLICE_FIELDS,
     POINTER_INDEX_NAME,
     POINTER_INDEX_SCHEMA,
     POINTER_INDEX_SCHEMA_LADDER,
@@ -183,6 +194,15 @@ from .preconstruct import (
     write_preconstruct,
 )
 from .predictor import NeedPredictor, Prediction, blend_candidates
+from .token_calibrator import (
+    TOKEN_CALIBRATION_SCHEMA,
+    TOKEN_CALIBRATOR_NAME,
+    TOKEN_CLASSES,
+    TokenCalibrator,
+    calibrated_estimate_tokens,
+    class_counts,
+    class_fractions,
+)
 from .registry import (
     ED25519_METHOD,
     HMAC_METHOD,
@@ -279,6 +299,7 @@ __all__ = [
     "migrate",
     "models",
     "pathpolicy",
+    "inspect",
     "predictor",
     "preconstruct",
     "pointer",
@@ -398,6 +419,7 @@ __all__ = [
     "resolve_scorer",
     "tokenize",
     # pointer
+    "SLICE_FIELDS",
     "POINTER_INDEX_NAME",
     "POINTER_INDEX_SCHEMA",
     "POINTER_INDEX_SCHEMA_LADDER",
@@ -427,6 +449,14 @@ __all__ = [
     "validate_schema",
     "verify_pointer",
     "write_pointer_index",
+    # token calibrator (WORK039)
+    "TOKEN_CALIBRATION_SCHEMA",
+    "TOKEN_CALIBRATOR_NAME",
+    "TOKEN_CLASSES",
+    "TokenCalibrator",
+    "calibrated_estimate_tokens",
+    "class_counts",
+    "class_fractions",
     # predictor / metrics / clusters
     "NeedPredictor",
     "Prediction",

@@ -60,6 +60,7 @@ __all__ = [
     "HISTORY_SCHEMA",
     "sign_test_p",
     "significance",
+    "compare_configs",
     "d_ci",
     "HistoryLog",
     "append_history",
@@ -942,6 +943,131 @@ def significance(records_before: Iterable, records_after: Iterable) -> dict:
         d_before_sum=d_before_sum, d_after_sum=d_after_sum,
         hits_before=hits_before, hits_after=hits_after,
     )
+
+
+def _record_tokens(record, where: str) -> float:
+    """Per-block token cost for champion/challenger pairing (WORK045).
+
+    Reads ``cost_tokens`` first, then the ``tokens`` telemetry field
+    (the ``Feedback.tokens`` spelling); absent on *either* side of a
+    pair is a :class:`ValidationError` -- never a fabricated zero.
+    """
+    if not isinstance(record, dict):
+        raise ValidationError(f"{where}: record must be an object, got {type(record).__name__}")
+    for field in ("cost_tokens", "tokens"):
+        if field in record and record[field] is not None:
+            return _validate_cost_number(record[field], f"{where}.{field}")
+    raise ValidationError(
+        f"{where}: record carries no token cost ('cost_tokens' or 'tokens')"
+    )
+
+
+def compare_configs(
+    records_champion: Iterable,
+    records_challenger: Iterable,
+    *,
+    alpha: float = 0.05,
+    d_tolerance: float = 0.0,
+) -> dict:
+    """Champion/challenger verdict over paired shadow records (WORK045).
+
+    Both record lists must pair up positionally (same blocks, two
+    configs) and carry a per-block token cost (``cost_tokens`` or
+    ``tokens``).  Promotion requires **all** of:
+
+    * paired token improvement is significant: the exact two-sided
+      sign test over (challenger cheaper / champion cheaper / tied)
+      blocks gives ``p < alpha`` with the challenger the cheaper side;
+    * acceptance-gate parity: mean ``d`` does not drop beyond
+      ``d_tolerance`` (default exact parity, ``>=``);
+    * mean tokens strictly improve.
+
+    A tie, a regression, insufficient evidence (``p is None``) or a
+    ``d`` drop refuses.  Returns a deterministic report:
+    ``{schema, promote, reasons, pairs, mean_tokens_before/after,
+    token_delta, sign_test, p_value, alpha, mean_d_before/after,
+    d_delta, d_tolerance, champion, challenger}`` where the two
+    sub-reports are the plain :func:`measure` KPIs.  Nothing here
+    writes anything: promotion is a verdict, never a history rewrite.
+    """
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0.0 < float(alpha) < 1.0):
+        raise ValidationError(f"compare_configs: alpha must be in (0, 1), got {alpha!r}")
+    if isinstance(d_tolerance, bool) or not isinstance(d_tolerance, (int, float)) or float(d_tolerance) < 0.0:
+        raise ValidationError(
+            f"compare_configs: d_tolerance must be a finite number >= 0, got {d_tolerance!r}"
+        )
+    before_records = list(records_champion)
+    after_records = list(records_challenger)
+    if len(before_records) != len(after_records):
+        raise ValidationError(
+            "compare_configs: champion/challenger records must pair up "
+            f"one-to-one ({len(before_records)} vs {len(after_records)})"
+        )
+    pairs = len(before_records)
+    cheaper = pricier = tied = 0
+    tokens_before = tokens_after = 0.0
+    diffs: list[float] = []
+    for i, (before, after) in enumerate(zip(before_records, after_records, strict=True)):
+        tb = _record_tokens(before, f"compare_configs.champion[{i}]")
+        ta = _record_tokens(after, f"compare_configs.challenger[{i}]")
+        tokens_before += tb
+        tokens_after += ta
+        diffs.append(ta - tb)
+        if ta < tb:
+            cheaper += 1
+        elif ta > tb:
+            pricier += 1
+        else:
+            tied += 1
+    # Reuse the exact WORK032 sign test: "improved" = challenger cheaper.
+    p_value = sign_test_p(cheaper, pricier)
+    sig = significance(before_records, after_records)
+    mean_tokens_before = (tokens_before / pairs) if pairs else 0.0
+    mean_tokens_after = (tokens_after / pairs) if pairs else 0.0
+    d_before = float(sig["mean_d_before"])
+    d_after = float(sig["mean_d_after"])
+    reasons: list[str] = []
+    if pairs == 0:
+        reasons.append("no paired blocks")
+    if p_value is None:
+        reasons.append("no differing token pairs (insufficient evidence)")
+    elif not (p_value < float(alpha)):
+        reasons.append(f"paired token sign test p={p_value} not < alpha={alpha}")
+    elif cheaper <= pricier:
+        reasons.append("challenger is not the cheaper side")
+    if d_after < d_before - float(d_tolerance):
+        reasons.append(
+            f"mean d dropped {d_before} -> {d_after} beyond tolerance {d_tolerance}"
+        )
+    if not (mean_tokens_after < mean_tokens_before):
+        reasons.append("mean tokens did not improve")
+    return {
+        "schema": "core3.champion-challenger/1",
+        "promote": not reasons,
+        "reasons": reasons,
+        "pairs": pairs,
+        "mean_tokens_before": mean_tokens_before,
+        "mean_tokens_after": mean_tokens_after,
+        "token_delta": mean_tokens_after - mean_tokens_before,
+        "tokens_ci": _mean_ci(diffs, lo_bound=-float("inf"), hi_bound=float("inf")),
+        "sign_test": {
+            "cheaper": cheaper,
+            "pricier": pricier,
+            "ties": tied,
+            "effective": cheaper + pricier,
+            "p_value": p_value,
+            "method": "exact two-sided binomial sign test (ties excluded)",
+        },
+        "p_value": p_value,
+        "alpha": float(alpha),
+        "mean_d_before": d_before,
+        "mean_d_after": d_after,
+        "d_delta": d_after - d_before,
+        "d_tolerance": float(d_tolerance),
+        "significance": sig,
+        "champion": measure(before_records),
+        "challenger": measure(after_records),
+    }
 
 
 class HistoryLog:

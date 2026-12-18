@@ -1376,6 +1376,7 @@ class LatentScorer:
     name: str = "latent"
     top_k: int = 8
     expansion_weight: float = 0.5
+    lexical_gate: float = 0.4
     _cache: dict[str, dict[str, dict[str, float]]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -1393,6 +1394,16 @@ class LatentScorer:
                 "LatentScorer.expansion_weight: expected a number in [0, 1]"
             )
         self.expansion_weight = float(self.expansion_weight)
+        if (
+            isinstance(self.lexical_gate, bool)
+            or not isinstance(self.lexical_gate, (int, float))
+            or not math.isfinite(float(self.lexical_gate))
+            or not 0.0 <= float(self.lexical_gate) <= 1.0
+        ):
+            raise ValidationError(
+                "LatentScorer.lexical_gate: expected a number in [0, 1]"
+            )
+        self.lexical_gate = float(self.lexical_gate)
 
     def associations(self, corpus: Corpus) -> dict[str, dict[str, float]]:
         """Return memoized term -> {associate: normalized PMI weight}."""
@@ -1405,41 +1416,84 @@ class LatentScorer:
         return table
 
     def score(self, corpus: Corpus, query_tokens: list[str]) -> list[float]:
-        """TF-IDF cosine of the PMI-expanded query against each document."""
+        """TF-IDF cosine of the guarded PMI-expanded query against each document.
+
+        A per-query lexical gate (WORK040/U-13) skips expansion entirely for
+        strong lexical queries: their TF-IDF ranking stays byte-identical to
+        the default backend, so latent can never perturb a query that already
+        has a confident answer.  Weak/paraphrase queries fall through to the
+        guarded association table.
+        """
         if corpus.total == 0:
             return []
         counts = Counter(token for token in query_tokens if token in corpus.idf)
-        weights: dict[str, float] = {}
+        base: dict[str, float] = {}
         for term, count in sorted(counts.items()):
             term_idf = corpus.idf[term]
             if term_idf > 0.0:
-                weights[term] = float(count) * term_idf
-        if self.expansion_weight > 0.0 and self.top_k > 0:
+                base[term] = float(count) * term_idf
+        lexical_scores = _cosine_scores(corpus, base)
+        weights = dict(base)
+        expands = self.expansion_weight > 0.0 and self.top_k > 0
+        if expands and max(lexical_scores, default=0.0) >= self.lexical_gate:
+            expands = False  # strong lexical query: never perturb
+        if expands:
             table = self.associations(corpus)
-            for term in list(counts):
+            for term in sorted(counts):
                 for associate, assoc_weight in table.get(term, {}).items():
                     assoc_idf = corpus.idf.get(associate, 0.0)
                     if assoc_idf > 0.0:
                         weights[associate] = weights.get(associate, 0.0) + (
                             self.expansion_weight * assoc_weight * assoc_idf
                         )
-        norm = math.sqrt(sum(w * w for w in weights.values()))
-        if norm <= 0.0:
-            return [0.0] * corpus.total
-        normalized = {term: w / norm for term, w in weights.items()}
-        scores: list[float] = []
-        for address in corpus.addresses:
-            vector = corpus.vectors.get(address, {})
-            total = sum(normalized[term] * vector.get(term, 0.0) for term in normalized)
-            scores.append(min(1.0, max(0.0, total)))
-        return scores
+        return _cosine_scores(corpus, weights)
 
 
-def _association_table(corpus: Corpus, top_k: int) -> dict[str, dict[str, float]]:
+def _cosine_scores(corpus: Corpus, weights: dict[str, float]) -> list[float]:
+    """L2-normalize query weights and cosine against every document vector."""
+    norm = math.sqrt(sum(w * w for w in weights.values()))
+    if norm <= 0.0:
+        return [0.0] * corpus.total
+    normalized = {term: w / norm for term, w in weights.items()}
+    scores: list[float] = []
+    for address in corpus.addresses:
+        vector = corpus.vectors.get(address, {})
+        total = sum(normalized[term] * vector.get(term, 0.0) for term in normalized)
+        scores.append(min(1.0, max(0.0, total)))
+    return scores
+
+
+def _association_table(
+    corpus: Corpus,
+    top_k: int,
+    *,
+    min_co: int = 2,
+    min_df: int = 2,
+    shrinkage: float = 1.0,
+) -> dict[str, dict[str, float]]:
+    """Build guarded associations with a df-ranked source cap (WORK040).
+
+    The source cap keeps the O(V^2) co-occurrence pairing bounded: only
+    the highest-document-frequency eligible source terms are paired, with
+    term-ascending tie-breaks for determinism.  Hapax sources are skipped;
+    hapax targets are rejected by :func:`_association_row_guarded`.
+    """
+    if top_k <= 0:
+        return {}
     co = _cooccurrence_counts(corpus)
+    df = corpus.document_frequency
+    candidates = sorted(
+        (term for term in co if df.get(term, 0) >= min_df),
+        key=lambda term: (-df.get(term, 0), term),
+    )
+    cap = max(1, 8 * max(1, top_k))
+    candidates = candidates[:cap]
     table: dict[str, dict[str, float]] = {}
-    for term, row in co.items():
-        normalized = _association_row(corpus, term, row, top_k)
+    for term in candidates:
+        normalized = _association_row_guarded(
+            corpus, term, co[term], top_k,
+            min_co=min_co, min_df=min_df, k=shrinkage,
+        )
         if normalized is not None:
             table[term] = normalized
     return table
@@ -1479,6 +1533,52 @@ def _association_row(
         peak = top[0][0] or 1.0
         return {other: pmi / peak for pmi, other in top}
     return None
+
+
+def _association_row_guarded(
+    corpus: Corpus,
+    term: str,
+    row: Counter[str],
+    top_k: int,
+    *,
+    min_co: int = 2,
+    min_df: int = 2,
+    k: float = 1.0,
+) -> dict[str, float] | None:
+    """Support-guarded, add-k-shrunk PMI row (WORK040, audit A8/M5).
+
+    A single accidental co-occurrence of two hapax terms scores
+    ``log(N)`` under raw PMI and dominates row-peak normalization.  The
+    guard admits only pairs with ``co >= 2`` and ``df(other) >= 2``;
+    shrinkage ``log((co + k) / (N * p_t * p_o + k))`` keeps the positive
+    associations bounded without inventing vocabulary.  Ordering is
+    deterministic: score descending, term ascending.
+    """
+    total = max(1, corpus.total)
+    df = corpus.document_frequency
+    df_term = df.get(term, 0)
+    if df_term < min_co:
+        return None
+    p_term = df_term / total
+    if p_term <= 0.0:
+        return None
+    scored: list[tuple[float, str]] = []
+    for other, both in row.items():
+        if both < min_co or df.get(other, 0) < min_df:
+            continue
+        p_other = df[other] / total
+        if p_other <= 0.0:
+            continue
+        expected = total * p_term * p_other
+        pmi = math.log((both + float(k)) / (expected + float(k)))
+        if pmi > 0.0:
+            scored.append((pmi, other))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    top = scored[:top_k]
+    if not top:
+        return None
+    peak = top[0][0] or 1.0
+    return {other: pmi / peak for pmi, other in top}
 
 
 DEFAULT_SCORER = TfidfScorer()

@@ -29,12 +29,13 @@ refuses non-TTY stdin without `--allow-scripted` with exit 1
 | `context` | `need`, `--root`, `--k`, `--budget`, `--calibrated-tokens`, `--address`, `--tags`, `--include-pending`, `--include-expired`, `--min-text`, `--allow-hint-only`, `--score-mode`, `--scorer`, `--json` |
 | `predict` | `address`, `--root`, `--tags`, `--top-k`, `--json` |
 | `train` | `address`, `NEED`, `--root`, `--tags`, `--json` |
-| `measure` | `--predicted`, `--consumed`, `--records`, `--json` |
+| `measure` | `--predicted`, `--consumed`, `--records`, `--challenger`, `--json` |
 | `verify` | `--root`, `--json` |
 | `index` | `--root`, `--out`, `--incremental`, `--full`, `--json` |
 | `stats` | `--root`, `--cost`, `--json` |
 | `doctor` | `--root`, `--now`, `--within-days`, `--json` |
 | `release` | `--path`, `--json` |
+| `inspect` | `inspection`, `--root`, `--summary`, `--repair`, `--write`, `--now`, `--json` |
 | `stale` | `--root`, `--now`, `--within-days`, `--json` |
 | `sign` | `file`, `--key-file`, `--root`, `--method`, `--by`, `--out`, `--json` |
 | `put` | `file`, `--root`, `--allow-unsigned`, `--json` |
@@ -44,9 +45,44 @@ refuses non-TTY stdin without `--allow-scripted` with exit 1
 | `preconstruct` | `--result`, `--address`, `--tags`, `--out`, `--min-text`, `--json`, `--root` |
 | `migrate` | `--root`, `--target`, `--dry-run`, `--apply`, `--to-version`, `--json` |
 | `repl` | `--root`, `--allow-scripted`, `--json` |
-| `pointers` | `ARGS`, `--root`, `--need`, `--k`, `--budget`, `--address`, `--tags`, `--include-pending`, `--include-expired`, `--min-text`, `--allow-hint-only`, `--score-mode`, `--scorer`, `--calibrated-tokens`, `--fields`, `--deref`, `--explain`, `--diff`, `--gc`, `--dry-run`, `--apply`, `--now`, `--index-file`, `--write`, `--allow-expired`, `--json` |
+| `pointers` | `ARGS`, `--root`, `--need`, `--k`, `--budget`, `--tier`, `--address`, `--tags`, `--include-pending`, `--include-expired`, `--min-text`, `--allow-hint-only`, `--score-mode`, `--scorer`, `--calibrated-tokens`, `--fields`, `--deref`, `--slices`, `--slice`, `--echo`, `--mounts`, `--explain`, `--diff`, `--gc`, `--dry-run`, `--apply`, `--now`, `--index-file`, `--write`, `--legacy-pack`, `--allow-expired`, `--json` |
 | `completion` | `shell`, `--json` |
+| `guard` | `--root` |
 
+`guard` takes one of three sub-verbs (WORK050 read-before-write):
+
+`guard read <path>` prints a file and records a write receipt; `guard write <path>
+--from FILE | --text STR --expects create|update|append|overwrite [--protected]`
+writes under a declared intent; `guard check <path>` reports whether the path is on
+the protected surface. Each sub-verb accepts `--json`. A create-intent write to an
+existing path, an update without a matching receipt, and any write to a protected
+path without `--protected` are refused with exit 1.
+
+## Flag meanings worth knowing
+
+The table above is the generated flag list; `python -m core3 <command> --help`
+states the rest. Six flags change behaviour enough that their effect belongs in
+prose, not only in the parser:
+
+- `measure --challenger FILE` — paired champion/challenger verdict: `FILE` holds
+  challenger records and the report compares them against the `--records`
+  champion set (WORK045), instead of scoring one record set.
+- `pointers --tier S|M|L|XL|auto` — complexity tier budget (S=1500, M=3000,
+  L=6000, XL=12000 tokens; `auto` from need count, WORK045). An explicit
+  `--budget` wins over `--tier`.
+- `pointers --slices F1,F2,...` (or `--slices all`) — emit only the listed entry
+  slices (`workflow,acceptance,tools,need_profile`; WORK038) instead of whole
+  entries. `--slice /workflow` is the single-slice form for `--deref`.
+- `pointers --echo` — with `--deref`, include the full `_pointer` row. The
+  default is a lean projection plus a 12-hex `_pointer_id` stamp (UPG-03);
+  `--echo` costs bytes on every materialization.
+- `pointers --mounts` — with `--deref`, include the resolved
+  `_mounted_knowledge` paths (default: omitted).
+
+Everything else in the table is mechanical: path/root/k/budget hints, or
+`--json` (canonical JSON + newline). `guard`'s flags live on its sub-verbs
+(`--from`, `--text`, `--expects`, `--protected`, `--root`), which is why the
+`guard` row lists only `--root`.
 ## JSON output shapes (per verb, `--json`)
 
 Canonical JSON (`core3.canonical.canonical_json`) plus a newline. Shapes
@@ -70,6 +106,7 @@ entries).
 | `stats` | registry counts mapping from `Registry.stats()` (`{"entries", "signed", "pending", "expired", ...}`); `--cost` instead reports journal telemetry (`{"records", "skipped", "entries_scanned"/"latency_ms"/"cost_tokens": {"count", "missing", "total", "mean", "p95"}}`, absent data `None`) |
 | `doctor` | `{"root", "checks", "backend", "key", "seed_refs", "index", "stale", "stats", "verify", "warnings", "ok"}` -- exit 0 iff `ok:true` |
 | `release` | `core3.release/1`: `{"schema", "root", "version", "ok", "errors", "warnings", "checks"}` -- exit 0 iff the publish tree is complete |
+| `inspect` | `core3.inspect/1`: `{"schema", "root", "subject", "inspected_at", "pointer_count", "bands", "counts": {"good", "weak", "bad"}, "findings": [{"pointer", "target", "severity", "check", "detail"}], "ok", "reconciled_at"}` -- exit 0 iff no finding is `bad`; `--summary` collapses to `{"ok", "pointer_count", "bands", "counts", "strengths", "weaknesses"}`; `--repair` emits the document with measured evidence refreshed (narrative and `status` untouched) |
 | `stale` | `{"now", "expired": [...], "pending": [...], "expiring": [{"address", "ttl", "days_left"}], "counts"}` |
 | `sign` | always the signed entry JSON (its payload), with or without `--json` |
 | `put` | the full stored entry document when `--json`; human summary otherwise |
@@ -79,7 +116,7 @@ entries).
 | `preconstruct` | the `PRE_CONSTRUCT` document (`PreConstruct.to_dict()`) |
 | `migrate` | `core3.migrate-report/1`: `{"schema", "component", "from_version", "to_version", "dry_run", "steps", "changed"}` (`all` adds nested `components` + `skipped`) |
 | `repl` | per-line delegated replies: canonical JSON when `--json` (read-only verbs only: `get`/`show`/`verify`/`stats`, plus `help`/`exit`) |
-| `pointers` | default: `core3.pointer-pack/1` `{"schema", "need", "pointers": [PointerTo], "meta", "index"}` (WORK042/WORK043); `--deref`: verified entry slice/projection; `--explain`: `{"explanation", "verdict"}`; `--diff`: `{"added", "removed", "changed", "moved", "unchanged", "bytes_delta"}`; `--gc`: `{"expired", "orphaned", "superseded", "freed_bytes", "kept", "dry_run"}` |
+| `pointers` | default: `core3.pointer-pack/2` `{"schema", "need", "pointers": [PointerTo], "meta", "index_ref": {"path", "sha256", "count"}}` (WORK035/UPG-01: single serialization, knapsack-enforced budget, fixed-point measured meta, computed `over_budget`); `--legacy-pack`: `core3.pointer-pack/1` `{"schema", "need", "pointers", "meta", "index"}` for one release; `--deref`: verified entry slice/projection; `--explain`: `{"explanation", "verdict"}`; `--diff`: `{"added", "removed", "changed", "moved", "unchanged", "bytes_delta"}`; `--gc`: `{"expired", "orphaned", "superseded", "freed_bytes", "kept", "dry_run"}` |
 | `completion` | the static shell script itself (not JSON), generated deterministically from the parser |
 
 ## WORK033 additions

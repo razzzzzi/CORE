@@ -25,6 +25,11 @@ block; route through it.
    mandatory entry point for a next-work block is `CORE3_INDEX.md` then this
    file (`AGENTS.md`); a `handoff.read_first` entry naming `README.md` does
    not make it a mandatory first read.
+6. Fresh-root trap: on a fresh root (no `registry/`, no generated
+   `CORE3_INDEX.*`/`CORE3_PTR.md`), run `python -m core3 bootstrap` **before**
+   `read_first` — bootstrap is idempotent, so running it first is always
+   safe; following `read_first` blindly on a fresh root reads files that do
+   not exist yet (WORK042, UPG-08).
 
 ## 2. The loop you run
 
@@ -62,6 +67,14 @@ python -m core3 show 1.2.1 --json
 # Ask the learned predictor when the address/sector is familiar
 python -m core3 predict 1.2.1 --tags 1.3.2 --top-k 8 --json
 ```
+
+Swarm batching (WORK044): subagents should serve many read-only probes
+from one process — `python -m core3 repl --allow-scripted` (stdin lines,
+one open) — or one `pointers` pack per need set, instead of one CLI
+process (one registry open) per verb. `Registry.open` has a snapshot
+fast path (sidecar-verified checkpoint at the log head; ~40ms vs ~1s
+full replay on the live log), but `verify` and the first write always
+pay the exhaustive chain check.
 
 - `--k` defaults to 5. `--address` and `--tags` are boosts: same domain `+0.10`,
   same `x.y` `+0.18`, exact address `+0.35`, each shared tag `+0.12` (max
@@ -107,55 +120,140 @@ The gate is one of `code.tests`, `art.rubric`, `research.citations`,
 `data.metric`, `refactor.invariant`, `custom`. `command` is authoritative when
 present; otherwise follow `spec` and record the evidence reference.
 
-### The 5-second rule (hard gate)
+### The 5-second rule (hard gate, owner directive 2026-12-15)
 
 **No test batch may run longer than 5 seconds.** This supersedes any looser
-limit:
+limit (a 55-second cap burned ~10 minutes on one hung batch — never again):
 
 1. Never run `python -m unittest discover` (or any multi-module batch) as a
    single uncapped command. One module per invocation, with a hard timeout.
-2. Use the shipped per-module sweep — it enforces the cap per module and
-   reports `TIMEOUT` instead of hanging the session:
+2. Use the timed runner — it enforces the cap per module and reports
+   `TIMEOUT` instead of hanging the session:
 
-   ```text
-   python tools/sweep_tests.py              # every tests/test_*.py module, own process, <=5s
-   python tools/sweep_tests.py --only audit # targeted subset
-   python tools/sweep_tests.py --timeout 20 # relaxed cap for slower CI runners
+   ```powershell
+   python .scratch\run_timed.py tests.test_audit_f03_f04 --timeout 5
+   python .scratch\run_timed.py tests.test_work007 tests.test_work010 --timeout 5
    ```
 
-   Each module gets a fresh subprocess with its own `--timeout` budget.
-   `--python PATH` sweeps the modules under *another* interpreter (useful for
-   checking the declared `requires-python >=3.11` bound when several
-   interpreters are installed).
-3. If a module exceeds 5s: stop, split it class-by-class, name the slow or
+   Each module gets a fresh subprocess with inherited stdio (piped child
+   stdio hangs under this sandbox) and its own `--timeout` budget.
+3. If a module exceeds 5s: stop, split it class-by-class
+   (`python .scratch\run_one.py tests.mod.Class 5`), name the slow or
    hanging test with a `faulthandler` dump, fix the cause — do not raise
    the cap to make it pass. A test that needs >5s is a defect to report,
    not a batch to tolerate.
-4. Full-suite acceptance is only ever run module-by-module through the sweep;
-   a green full suite is the AND of green per-module runs, each <=5s, never
-   one long command. The sweep has **no exception table**: a module over the
-   cap is a failure to fix (or a recorded-slow test that must skip itself,
-   see item 3), not a hand-listed exclusion.
-   The sweep is the *fast* gate: it strips `CORE3_RUN_SLOW` from every child
-   environment, so exporting `CORE3_RUN_SLOW=1` can never turn a green sweep
-   red or make it run the slow tests (it prints a note when it ignores the
-   variable). Run a recorded-slow test by name under `CORE3_RUN_SLOW=1`, as
-   in item 3.
-5. Fixture dirs: tests use plain `mkdir` directories under `.scratch/` at the
-   repository root; `tmp_root` registers every directory it creates and
-   removes survivors at interpreter exit. Stale `it-*` directories can survive
-   an interrupted run, so prune them periodically — accumulated fixtures
-   increase timing variance and can make the 5-second gate flake.
+4. Full-suite acceptance (`discover`) is only ever run module-by-module
+   through the timed runner; a green full suite is the AND of green
+   per-module runs, each ≤5s, never one long command. The shipped sweep
+   does exactly that and enforces the cap itself:
 
-### Publishing layout
+   ```powershell
+   python tools\sweep_tests.py              # every tests/test_*.py module, own process, ≤5s
+   python tools\sweep_tests.py --only audit # targeted subset
+   ```
 
-The published tree lives in `src/core3/` and ships `tests/`, `examples/`, and
-`docs/`. `registry/` (except `.gitkeep`), `core3.key`, `predictor.json`, and
-generated `CORE3_INDEX.*` files are gitignored and never committed. Three
-byte-identical seed copies ship — `src/core3/seed.json` (bundled by the
-installed package), `tests/fixtures/seed.json`, and
-`examples/seed/entries.json` — and must be updated together whenever the seed
-changes. `docs/SECURITY.md` and `docs/WORKFLOW.md` are publish-tree docs.
+   `--python PATH` sweeps the modules under *another* interpreter. Use it to
+   check the declared `requires-python >=3.11` bound whenever more than one
+   interpreter is installed (CI only covers its own matrix): on 2026-12-23 the
+   full suite passed on 3.14 as well as 3.12.
+
+   The sweep has **no exception table**: a module over the cap is a
+   failure to fix (or a recorded-slow test that must skip itself, see
+   item 3), not a hand-listed exclusion. `.scratch\sweep_all.py` is a
+   forwarding shim for that shipped script so the old invocation keeps
+   working.
+
+   The sweep is the *fast* gate: it strips `CORE3_RUN_SLOW` from every
+   child environment, so exporting `CORE3_RUN_SLOW=1` can never turn a
+   green sweep red or make it run the slow tests (it prints a note when
+   it ignores the variable). Run a recorded-slow test by name under
+   `CORE3_RUN_SLOW=1`, as in item 3.
+5. Fixture dirs: plain `mkdir` under `.scratch/` only — never
+   `tempfile.mkdtemp` dirs (`mkstemp` inside them hangs here) and never
+   the system temp dir (fresh writes denied).
+
+   **Prune them periodically.** `tmp_root` fixtures are cleaned
+   best-effort, so `it-*` (and import-staging `.it-*`) dirs survive a
+   crash or an interrupted run and accumulate: by round 40 `.scratch` held
+   **4,870 fixture dirs / 29,231 entries / 7.3 GB**, and near-cap modules
+   became unstable. Measured before/after on one module
+   (`test_work016`, ~3.6s of real work): unfixed range **3.71–9.01s**
+   (spread 5.3s) vs pruned range **3.62–3.93s** (spread 0.31s) over 6
+   runs each. The bloat raises *variance*, not the mean — which is exactly
+   what makes a 5-second gate flake, and why "it passed earlier" is not
+   evidence when the tree is dirty. Round 17 measured pruning as
+   irrelevant when the tree was comparatively small; re-measure, never
+   assume either way. Delete only directories whose name starts with
+   `it-`/`.it-` directly under `.scratch` (resolve each path first).
+
+   A few `.<root>.import-<hex>` staging dirs may refuse deletion with
+   `WinError 5`.  Round 45 proved why: they are **empty** yet `rmdir`
+   fails, and `Get-Acl` fails too, because `.scratch` inherits a
+   `Everyone | Deny | DeleteSubdirectoriesAndFiles` ACE from the DSH
+   sandbox.  So the refusal is sandbox confinement, not content and not a
+   CORE3 bug -- stop investigating it.  (The *leak* that created them
+   **was** a real bug: `cmd_import` cleaned staging in five copied
+   `except` branches with no `finally` while `_install_staged_import` sat
+   outside any `try`, so a failed install stranded the dir forever.  Fixed
+   in round 45 with one `finally:` and pinned by `tests/test_work067.py`.)
+
+### "GitHub push" means syncing GITHUB2 (owner definition, 2026-12-15)
+
+**Never run `git push` (or any real GitHub operation) from this workspace.**
+In CORE3 vocabulary, "GitHub push" / "push GITHUB2" means exactly one
+thing: **sync the workspace tree into the sibling `GITHUB2/` publish tree**
+(flat `core3/` → `GITHUB2/src/core3/`, `tests/` → `GITHUB2/tests/`, plus
+`AGENTS.md`, `README.md`, `docs/`, seed copies). The owner pushes to real
+GitHub from their own machine.
+
+Sync procedure (copy changed files, then prove byte-identity):
+
+```powershell
+Copy-Item core3\*.py GITHUB2\src\core3\ -Force
+Copy-Item tests\*.py GITHUB2\tests\ -Force
+Copy-Item tools\sweep_tests.py GITHUB2\tools\ -Force
+Copy-Item AGENTS.md, README.md GITHUB2\ -Force
+Copy-Item docs\ARCHITECTURE.md, docs\CLI_OUTPUT.md, docs\CORE3_CONTRACT.md, `
+          docs\JSON_SCHEMA.md, docs\WORK020_EVIDENCE.md GITHUB2\docs\ -Force
+# then hash-compare every file (core3/*.py + tests/*.py +
+# tools/sweep_tests.py + AGENTS.md + README.md + the five shared docs)
+# until zero diffs remain -- never claim "synced" without the hash proof
+```
+
+`tests\*.py` (not `tests\test_*.py`) — `tests/helpers.py` is part of the
+suite. The docs split: the five files above are shared and must stay
+identical; `docs\GITHUB_PRODUCTION.md` and `docs\WORK009_SEMANTIC_SPIKE.md`
+are workspace-only (never published), and `docs\SECURITY.md` /
+`docs\WORKFLOW.md` exist only in the publish tree (owner-authored) — never
+delete or overwrite those two.
+
+Rules:
+
+1. Sync on every completed batch that changed code, tests, seed, or docs
+   — before recording the outcome as done.
+2. Never sync secrets: `core3.key`, `registry/`, `predictor.json`, and
+   generated indexes stay out (GITHUB2's `.gitignore` already covers
+   them; do not copy them).
+3. Report syncs as "synced to GITHUB2 (hash-verified, N files)" — never
+   as "pushed to GitHub". There is no `.git` in GITHUB2 by design.
+4. Seeds: the workspace keeps exactly one authoritative seed,
+   `data/seed/entries.json`. The publish tree carries three
+   byte-identical copies of it — `src/core3/seed.json` (what the
+   installed package bundles), `tests/fixtures/seed.json`, and
+   `examples/seed/entries.json`. Regenerate all three from the workspace
+   seed whenever it changes:
+
+   ```powershell
+   Copy-Item data\seed\entries.json GITHUB2\src\core3\seed.json -Force
+   Copy-Item data\seed\entries.json GITHUB2\tests\fixtures\seed.json -Force
+   Copy-Item data\seed\entries.json GITHUB2\examples\seed\entries.json -Force
+   ```
+
+   Never create `core3\seed.json` in the *workspace*: `_resolve_seed_path`
+   checks the bundled path before `PACKAGE_SEED_PATH`, so that copy would
+   shadow `data/seed/entries.json` and break `test_work014`'s resolution
+   pin. `tests/test_audit_packaging.py` asserts both halves of this rule
+   (every publish copy identical; no workspace bundled copy).
 
 ## 6. Record new knowledge
 
@@ -288,8 +386,8 @@ addresses involved) and what you already tried.
   healthy path** — first attempt read the whole log per append and pushed
   `test_work016` from 3.9s to 4.9s, back onto the gate; peek at the last byte
   instead. `tests/test_work070.py` pins all of it.
-- **Reachability means every retained artifact, not just the live log.** A probe
-  nearly "fixed" a leak that did not exist: it counted `registry/blobs`
+- **Reachability means every retained artifact, not just the live log.** Round 49
+  nearly "fixed" a leak that did not exist: a probe counted `registry/blobs`
   against the **live** log only, saw 6 unreferenced blobs after `compact()`, and
   reported compaction as leaking. Wrong — `compact` archives the old log to
   `events.pre-compact.<n>.jsonl` and the store *deliberately* retains the newest
@@ -406,7 +504,7 @@ addresses involved) and what you already tried.
   not make a later unlocked read part of that unit.
 - **Fixed temp names collide under concurrency; sequences need one lock.**
   ``_write_bytes`` used ``.{name}.tmp`` for every writer, so two index runs
-  shared one temp file and collided on replace under concurrency. It now
+  shared one temp file and collided on replace (WinError 32, round 59). It now
   delegates to ``atomic_write_bytes`` (unique ``mkstemp`` names). And
   ``write_index`` ran fast-path check → generate → four artifact writes
   unlocked, letting runs interleave artifact sets; the whole sequence now
@@ -431,6 +529,81 @@ addresses involved) and what you already tried.
   Neither is production identity. Do not present either as such.
 - **Seed entries are provisional.** Bootstrap fills timestamps, knowledge hashes
   and signatures; do not add `content_hash` or timestamps by hand.
+- **A hand-copied audit document rots silently; measure it instead of trusting
+  it.** The repo-scale inspection in `work/` records evidence (`loc`,
+  `classes`, `test_files_referencing`) as a snapshot of the tree at writing
+  time. By the time WORK047 read it, 29 of 49 rows were BAD: `pointer.py` was
+  claimed at 1507 LOC against an actual 2523, and `cli.py` at 2900 against
+  3340 (WORK047). Nothing had *broken* -- the numbers simply stopped being
+  true, which is worse than a break because a reader cannot tell. Run
+  `python -m core3 inspect <doc> --summary` to re-measure every claim, and
+  `--repair` to refresh the measured values once the drift is understood.
+  Two cautions when auditing an audit: a reconciler that only ever prints
+  GOOD is theatre (prove it can say BAD with a doctored fixture), and it must
+  not manufacture failures -- `loc` has two defensible newline conventions one
+  apart, and a metric *key* like `test_files_referencing` is not a citation of
+  a test module. Do not rewrite `what_it_is`/`what_it_will_be`/`status` from a
+  tool: narrative and status are the author's judgement, only measurements are
+  mechanical.
+
+- **An overwrite that "succeeded" can have destroyed the only copy.** WORK050
+  rewrote `tests/test_work050.py` believing it was creating a file; the write
+  tool reported "Updated file", the agent read that as success, and the prior
+  module was gone -- no git, no backup, and its knowledge ref carried no
+  `sha256`, so `verify` stayed green over the loss. A green gate is not
+  evidence that nothing was destroyed. Two rules follow. First, a file that
+  is being replaced must have been READ in this session; "it probably says
+  what I want" is how content disappears. Second, use the guard so this is
+  mechanical rather than remembered:
+
+  ```powershell
+  python -m core3 guard check tests/test_x.py     # is it on the protected surface?
+  python -m core3 guard read  tests/test_x.py     # records a receipt
+  python -m core3 guard write tests/test_x.py --from new.py --expects update
+  ```
+
+  `core3/gateway.py` refuses a create-intent write to an existing path
+  outright, refuses an update without a receipt that still matches the bytes
+  on disk (so a concurrent edit is caught instead of clobbered), refuses to
+  replace a file with empty content by default, and refuses any write to
+  AGENTS.md / docs / tests / tools / core3 / registry / seed / the workblock
+  set without an explicit acknowledgement. Every decision is appended to
+  `work/.writeguard.jsonl` with before and after digests, so "did anything
+  get destroyed?" is answerable from evidence.
+- **A documented procedure that cannot work is worse than a missing one.**
+  The guard's published usage is `guard read X` then
+  `guard write X --expects update`, but receipts originally lived only in the
+  writer's memory and every CLI invocation builds a new writer, so the second
+  command always refused with "requires a prior rwork() receipt". Nothing
+  failed loudly: the docs, the CLI help and the module docstring all described
+  a procedure that could not be followed, and no test ran the two commands as
+  published. Receipts are now flushed to `work/.writeguard.jsonl` and replayed
+  on construction. Two rules follow: a control whose procedure spans
+  invocations must persist its state, and its pin must exercise the *published*
+  command sequence (call `main()` twice, as `tests/test_write_guard.py` now
+  does) instead of only the library calls behind it.
+- **Stability of the workspace is a pruning property, not a test property.**
+  WORK050's insight: a tree that is never pruned becomes unstable in a
+  measured way (near-cap tests flake because the gate measures wall time, and
+  the browse surface costs the next agent more than it saves), and pruning is
+  safe only when it is *reachability-checked*. `core3/prune.py` makes that an
+  operation: `plan_fixture_prune` enumerates candidates, resolves each and
+  asserts containment (a symlink/junction escape is rejected, not followed),
+  scans scannable workspace text for references, and keeps every referenced
+  candidate. Both `apply_prune` and `apply_archive_move` default to
+  `dry_run=True`, and a candidate that vanished between plan and apply is a
+  reported failure rather than a silent skip. **This pin catches its author:**
+  in the same block a re-pin script wrote 22 loose `repin-*.json` back into
+  `work/` and `test_work050` failed the sweep immediately. That is the
+  intended behaviour -- the rule is enforced, not documented.
+- **Timing measured during a large delete or move is invalid.** Deleting or
+  moving thousands of files evicts filesystem metadata caches and inflates
+  same-window wall time by multiples: WORK050 measured 1.21s before, 3.95s
+  immediately after deleting ~7,000 files, 1.37s once settled, on a module
+  whose real in-process work is ~1.10s. The owner reports the same effect at
+  ~260,000 files, so it scales with churn, not with code. Measure on a settled
+  tree, and when a before/after is contaminated, record the phenomenon and the
+  settled numbers -- never credit the delta to the change under test.
 
 ## 10. Done means
 

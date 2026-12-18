@@ -50,12 +50,18 @@ from ._version import __version__
 from .bootstrap import INDEX_JSON_NAME, INDEX_MD_NAME, bootstrap as bootstrap_registry, write_index
 from .canonical import canonical_bytes, canonical_json, estimate_tokens, sha256_hex, strict_loads, utc_now
 from .errors import Core3Error, IntegrityError, NotFoundError, ValidationError
+from .gateway import GuardedWriter, WriteGuardError, is_protected
+from .metrics import compare_configs as compare_challenger_configs
 from .metrics import measure as measure_records
 from .migrate import migrate_all, migrate_index, migrate_predictor, migrate_registry
 from .models import Entry
 from .pointer import (
+    LEGACY_POINTER_PACK_SCHEMA,
     POINTER_INDEX_NAME,
+    POINTER_PACK_SCHEMA,
+    SLICE_FIELDS,
     PointerTo,
+    apply_pointer_gc,
     build_pointer_index,
     deref_pointer,
     diff_pointer_indexes,
@@ -63,6 +69,9 @@ from .pointer import (
     gc_pointer_index,
     load_pointer_index,
     migrate_pointer_index,
+    pointer_pack_base,
+    pointer_pack_finalize,
+    pointer_pack_probe_capacity,
     verify_pointer,
     write_pointer_index,
 )
@@ -73,6 +82,11 @@ from .preconstruct import (
     write_preconstruct,
 )
 from .predictor import NeedPredictor
+
+#: Sentinel for "load the predictor once for this command" (WORK037):
+#: distinguishes an omitted predictor argument from an explicit cold
+#: ``None`` in :func:`_pointer_predictor_evidence`.
+_LOAD_ONCE = object()
 from .registry import ED25519_METHOD, HMAC_METHOD, KEY_FILE, Registry, generate_key, load_key, sign_entry
 from .store import RegistryStore, atomic_write_bytes
 from .workflow import describe_workflow, induce_workflow
@@ -186,6 +200,12 @@ def _load_key_if_present(root: pathlib.Path) -> bytes | None:
 #: ``None`` default means every non-REPL path is untouched.
 _REPL_REGISTRY: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "core3_repl_registry", default=None
+)
+
+#: Resolved ``--tier`` for the in-flight pointers pack (WORK045);
+#: ``None`` = no tier requested, pack meta stays byte-identical.
+_POINTER_TIER_META: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "core3_pointer_tier_meta", default=None
 )
 
 #: Files whose content decides whether a cached ``Registry`` is still valid.
@@ -525,6 +545,104 @@ def _knapsack_select(
     return sorted(selected)
 
 
+# WORK046 (UPG-12): above this many optional bytes the byte-exact DP is
+# O(n*C) and blows the 5-second rule, so the capacity is quantised and
+# the selection repaired back onto real bytes.
+KNAPSACK_EXACT_CAPACITY = 200_000
+KNAPSACK_QUANTUM = 16
+
+
+def _knapsack_select_scaled(
+    values: list[float],
+    costs: list[int],
+    *,
+    capacity: int,
+    mandatory: set[int],
+    quantum: int = KNAPSACK_QUANTUM,
+    exact_capacity: int = KNAPSACK_EXACT_CAPACITY,
+    meta: dict | None = None,
+) -> list[int]:
+    """Budget-honest 0/1 knapsack that stays fast for huge capacities.
+
+    Exact byte DP (``_knapsack_select``) is used whenever the remaining
+    optional capacity is at most ``exact_capacity`` -- small budgets keep
+    the historical optimum byte-for-byte.  Above it the budget is divided
+    by ``quantum`` and each optional cost is rounded **up** to whole
+    quanta, so a scaled-feasible set is always real-byte feasible and the
+    optimality gap is bounded by one quantum per selected item.
+
+    The scaled optimum is then repaired on **real** bytes: while the real
+    cost exceeds the capacity, the optional item with the lowest
+    value/cost is dropped (mandatory items are never dropped).  ``meta``,
+    when given, receives the honest solver report (``solver``, quantum,
+    selected bytes and the non-negative ``slack_bytes`` actually left).
+    """
+    mandatory = set(mandatory)
+    base_cost = sum(int(costs[i]) for i in mandatory)
+    if base_cost > capacity or capacity - base_cost <= exact_capacity:
+        selected = _knapsack_select(
+            values, costs, capacity=capacity, mandatory=mandatory
+        )
+        if meta is not None:
+            meta.update(
+                {
+                    "solver": "exact",
+                    "quantum": 1,
+                    "capacity_bytes": int(capacity),
+                    "selected_bytes": int(sum(int(costs[i]) for i in selected)),
+                }
+            )
+        return selected
+    q = max(1, int(quantum))
+    remaining = capacity - base_cost
+    scaled_capacity = remaining // q
+    free = {
+        i
+        for i in range(len(values))
+        if i not in mandatory and costs[i] <= 0 and values[i] > 0
+    }
+    selected = set(mandatory) | free
+    best = [0.0] * (scaled_capacity + 1)
+    choice: list[tuple[int, ...]] = [()] * (scaled_capacity + 1)
+    for i in range(len(values)):
+        if i in selected:
+            continue
+        c = int(costs[i])
+        v = float(values[i])
+        if c <= 0 or v <= 0:
+            continue
+        # Round the cost UP so scaled feasibility implies real feasibility.
+        cq = max(1, -(-c // q))
+        for b in range(scaled_capacity, cq - 1, -1):
+            candidate = best[b - cq] + v
+            if candidate > best[b] + 1e-12:
+                best[b] = candidate
+                choice[b] = choice[b - cq] + (i,)
+    selected.update(choice[scaled_capacity])
+    # Exact-shape repair on real bytes: quantum rounding can still leave
+    # the real sum above the capacity when many items collide on a bucket.
+    while True:
+        optional = [i for i in selected if i not in mandatory]
+        real = base_cost + sum(int(costs[i]) for i in optional)
+        if not optional or real <= capacity:
+            break
+        drop = min(optional, key=lambda i: (values[i] / max(1, costs[i]), -i))
+        selected.discard(drop)
+    ordered = sorted(selected)
+    if meta is not None:
+        selected_bytes = sum(int(costs[i]) for i in ordered)
+        meta.update(
+            {
+                "solver": "quantum",
+                "quantum": q,
+                "capacity_bytes": int(capacity),
+                "selected_bytes": int(selected_bytes),
+                "slack_bytes": int(capacity - selected_bytes),
+            }
+        )
+    return ordered
+
+
 def _fit_context_pack(
     need: str,
     briefs: list[dict],
@@ -700,7 +818,7 @@ def cmd_context(args: argparse.Namespace) -> int:
         include_pending=getattr(args, "include_pending", False),
         include_expired=getattr(args, "include_expired", False),
         min_text_score=_effective_min_text(args),
-        score_mode=getattr(args, "score_mode", "additive") or "additive",
+        score_mode=getattr(args, "score_mode", "gated") or "gated",
         scorer=getattr(args, "scorer", None) or None,
     )
     briefs = [
@@ -731,13 +849,39 @@ def cmd_context(args: argparse.Namespace) -> int:
     return 0
 
 
-def _pointer_predictor_evidence(root: pathlib.Path, address: str, tags: list[str]) -> dict[str, Any]:
-    """Load predictor evidence for one pointer target (cold = honest search)."""
+def _load_pointer_predictor(root: pathlib.Path) -> NeedPredictor | None:
+    """Load ``predictor.json`` once for a whole pointers command.
+
+    Returns ``None`` on a cold root (no predictor file) or any load
+    failure: evidence then stays the honest ``mode=search`` verdict
+    without creating files (WORK037, UPG-03).
+    """
     state_path = root / "predictor.json"
     if not state_path.exists():
+        return None
+    try:
+        return NeedPredictor.load(state_path)
+    except Exception:  # noqa: BLE001 - predictor is advisory evidence; never block pointers
+        return None
+
+
+def _pointer_predictor_evidence(
+    root: pathlib.Path,
+    address: str,
+    tags: list[str],
+    predictor: NeedPredictor | None = _LOAD_ONCE,
+) -> dict[str, Any]:
+    """Predictor evidence for one pointer target (cold = honest search).
+
+    ``predictor`` defaults to a single load per command: callers that
+    process many pointers pass the one loaded predictor (or ``None``
+    for a cold root) so ``predictor.json`` is read exactly once.
+    """
+    if predictor is _LOAD_ONCE:
+        predictor = _load_pointer_predictor(root)
+    if predictor is None:
         return {"support": 0, "confidence": 0.0, "mode": "search"}
     try:
-        predictor = NeedPredictor.load(state_path)
         prediction = predictor.predict(address, tags=tags, top_k=1)
     except Exception:  # noqa: BLE001 - predictor is advisory evidence; never block pointers
         return {"support": 0, "confidence": 0.0, "mode": "search"}
@@ -748,16 +892,40 @@ def _pointer_predictor_evidence(root: pathlib.Path, address: str, tags: list[str
     }
 
 
-def _pointer_with_evidence(root: pathlib.Path, pointer: PointerTo) -> PointerTo:
-    evidence = _pointer_predictor_evidence(root, pointer.address, [])
+def _pointer_with_evidence(
+    root: pathlib.Path,
+    pointer: PointerTo,
+    predictor: NeedPredictor | None = _LOAD_ONCE,
+) -> PointerTo:
+    evidence = _pointer_predictor_evidence(root, pointer.address, [], predictor=predictor)
     return dataclasses.replace(pointer, evidence=evidence)
 
 
-def _find_pointer(index, address: str) -> PointerTo:
+def _pointer_slices_arg(args: argparse.Namespace) -> list[str] | None:
+    """Resolve ``--slices`` into slice json_pointers (WORK038).
+
+    Unset keeps the legacy whole-entry-only shape; ``all`` expands to
+    :data:`SLICE_FIELDS`; otherwise a comma list is validated against
+    ``SLICE_FIELDS`` by ``build_pointer_index``.
+    """
+    raw = getattr(args, "slices", None)
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.lower() == "all":
+        return list(SLICE_FIELDS)
+    fields = [part.strip() for part in text.split(",") if part.strip()]
+    normalized = [field if field.startswith("/") else "/" + field for field in fields]
+    return normalized or None
+
+
+def _find_pointer(index, address: str, json_pointer: str = "/") -> PointerTo:
     for pointer in index.pointers:
-        if pointer.address == address:
+        if pointer.address == address and pointer.json_pointer == json_pointer:
             return pointer
-    raise NotFoundError(f"no pointer for address {address}")
+    raise NotFoundError(f"no pointer for address {address} {json_pointer}")
 
 
 def _load_or_build_pointer_index(args: argparse.Namespace, registry: Registry, mode_hint: str) -> Any:
@@ -778,26 +946,32 @@ def _load_or_build_pointer_index(args: argparse.Namespace, registry: Registry, m
         k=int(getattr(args, "k", 5) or 5),
         budget_tokens=int(getattr(args, "budget", 1500) or 1500),
         min_text_score=_effective_min_text(args),
-        score_mode=getattr(args, "score_mode", "additive") or "additive",
+        score_mode=getattr(args, "score_mode", "gated") or "gated",
         scorer=getattr(args, "scorer", None) or None,
         address_hints={needs[0]: address_hint} if address_hint else None,
         tag_hints={needs[0]: _parse_addresses(getattr(args, "tags", None))} if getattr(args, "tags", None) else None,
         include_pending=bool(getattr(args, "include_pending", False)),
         include_expired=bool(getattr(args, "include_expired", False)),
         calibrated_tokens=bool(getattr(args, "calibrated_tokens", False)),
+        slices=_pointer_slices_arg(args),
     )
 
 
 def _pointer_gc_or_diff(args: argparse.Namespace, root: pathlib.Path, registry: Registry, mode_hint: str, emit: Callable[[Any], None]) -> int | None:
     if getattr(args, "gc", False):
         index = _load_or_build_pointer_index(args, registry, mode_hint)
-        report = gc_pointer_index(
-            index,
-            registry,
-            now=getattr(args, "now", None),
-            dry_run=not bool(getattr(args, "apply", False)),
-        )
-        emit(report.to_dict())
+        if getattr(args, "apply", False):
+            # WORK042 (UPG-08): real collection under the store lock;
+            # classic dry-run (default) stays report-only.
+            emit(apply_pointer_gc(index, registry, root, now=getattr(args, "now", None)))
+        else:
+            report = gc_pointer_index(
+                index,
+                registry,
+                now=getattr(args, "now", None),
+                dry_run=True,
+            )
+            emit(report.to_dict())
         return 0
     if getattr(args, "diff", False):
         diff_args = list(getattr(args, "diff", []) or [])
@@ -814,7 +988,8 @@ def _pointer_explain_or_deref(args: argparse.Namespace, root: pathlib.Path, regi
     if getattr(args, "explain", False):
         address = str(getattr(args, "explain"))
         index = _load_or_build_pointer_index(args, registry, mode_hint)
-        pointer = _pointer_with_evidence(root, _find_pointer(index, address))
+        predictor = _load_pointer_predictor(root)
+        pointer = _pointer_with_evidence(root, _find_pointer(index, address), predictor=predictor)
         emit({
             "explanation": explain_pointer(pointer, need=getattr(args, "need", None)),
             "verdict": verify_pointer(pointer, registry, root=root, now=getattr(args, "now", None)),
@@ -824,12 +999,25 @@ def _pointer_explain_or_deref(args: argparse.Namespace, root: pathlib.Path, regi
         address = mode_hint
         if not address or address.startswith("--"):
             raise ValidationError("pointers --deref requires an address")
+        slice_pointer = str(getattr(args, "slice", "") or "")
+        if slice_pointer and getattr(args, "slices", None) is None:
+            # WORK038: --slice alone materializes that slice; build
+            # with it so the handle exists (and its span is verified).
+            args.slices = slice_pointer.lstrip("/")
         index = _load_or_build_pointer_index(args, registry, mode_hint)
-        pointer = _find_pointer(index, address)
+        pointer = _find_pointer(index, address, json_pointer=slice_pointer or "/")
         fields = None
-        if getattr(args, "fields", None):
+        if getattr(args, "fields", None) and not slice_pointer:
             fields = [part.strip() for part in str(args.fields).split(",") if part.strip()]
-        emit(deref_pointer(pointer, registry, root=root, fields=fields, allow_expired=bool(getattr(args, "allow_expired", False))))
+        emit(deref_pointer(
+            pointer,
+            registry,
+            root=root,
+            fields=fields,
+            allow_expired=bool(getattr(args, "allow_expired", False)),
+            echo=bool(getattr(args, "echo", False)),
+            mounts=bool(getattr(args, "mounts", False)),
+        ))
         return 0
     return None
 
@@ -847,10 +1035,29 @@ def _pointer_pack_inputs(
         raise ValidationError("pointers: a need is required (positional NEED or --need)")
     # Same explicit-None contract as ``context``: a supplied 0 must fail the
     # gate instead of being silently replaced by the 1500 default.
-    raw_budget = getattr(args, "budget", 1500)
-    budget_tokens = 1500 if raw_budget is None else int(raw_budget)
+    # WORK045: an explicit --tier (S/M/L/XL/auto) sets the budget unless
+    # --budget was given explicitly.  The parser default is ``None`` so an
+    # explicit ``--budget 1500`` stays distinguishable from the default and
+    # still wins over --tier (a value-equality test used to lose that edge).
+    tier = getattr(args, "tier", None)
+    raw_budget = getattr(args, "budget", None)
+    if tier is not None and raw_budget is None:
+        from .pointer import pointer_pack_budget
+
+        resolved = pointer_pack_budget(tier, need_count=len(needs))
+        budget_tokens = int(resolved["budget_tokens"])
+        args._tier_resolved = resolved
+    else:
+        budget_tokens = 1500 if raw_budget is None else int(raw_budget)
+        if tier is not None:
+            from .pointer import pointer_pack_budget
+
+            args._tier_resolved = pointer_pack_budget(tier, need_count=len(needs))
     if budget_tokens <= 0:
         raise ValidationError("pointers: --budget must be a positive token count")
+    # Only publish the tier once the budget is known-good, so a rejected
+    # invocation cannot leave a stale tier in the context var.
+    args._tier_token = _POINTER_TIER_META.set(getattr(args, "_tier_resolved", None))
     return needs, budget_tokens
 
 
@@ -868,16 +1075,18 @@ def _pointer_pack_index(
         k=int(getattr(args, "k", 5) or 5),
         budget_tokens=budget_tokens,
         min_text_score=_effective_min_text(args),
-        score_mode=getattr(args, "score_mode", "additive") or "additive",
+        score_mode=getattr(args, "score_mode", "gated") or "gated",
         scorer=getattr(args, "scorer", None) or None,
         address_hints={needs[0]: getattr(args, "address", None)} if getattr(args, "address", None) else None,
         tag_hints={needs[0]: _parse_addresses(getattr(args, "tags", None))} if getattr(args, "tags", None) else None,
         include_pending=bool(getattr(args, "include_pending", False)),
         include_expired=bool(getattr(args, "include_expired", False)),
         calibrated_tokens=bool(getattr(args, "calibrated_tokens", False)),
+        slices=_pointer_slices_arg(args),
     )
+    predictor = _load_pointer_predictor(root)
     for row in index.needs:
-        row["pointers"] = [_pointer_with_evidence(root, p) for p in row["pointers"]]
+        row["pointers"] = [_pointer_with_evidence(root, p, predictor=predictor) for p in row["pointers"]]
     return index
 
 
@@ -887,38 +1096,180 @@ def _pointer_pack_payload(
     budget_tokens: int,
     *,
     artifacts: dict | None = None,
+    legacy: bool = False,
+    calibrated_tokens: bool = False,
+    calibrator: Any = None,
 ) -> dict:
-    """Assemble the emit payload; written packs carry artifact metadata."""
-    stats = artifacts["index"]["stats"] if artifacts else index.stats()
-    meta = {
-        "budget_tokens": budget_tokens,
-        "bytes": stats["bytes"],
-        "est_tokens": stats["est_tokens"],
-        "returned": len(index.pointers),
-        "candidates": len(index.pointers),
-        "over_budget": False,
-    }
+    """Assemble the emit payload; written packs carry artifact metadata.
+
+    Default is ``core3.pointer-pack/2`` (UPG-01): each pointer row is
+    serialized exactly once, the index is referenced by ``index_ref``
+    ``{path, sha256, count}`` instead of embedded, and ``budget_tokens`` is
+    enforced by the shipped 0/1 knapsack with a conservative envelope probe,
+    mandatory top hit per need, and fixed-point meta measured on the FINAL
+    pack.  ``legacy=True`` emits the old ``core3.pointer-pack/1`` shape for
+    one release (embedded index, recorded-only budget).
+    """
+    if legacy:
+        stats = artifacts["index"]["stats"] if artifacts else index.stats()
+        meta = {
+            "budget_tokens": budget_tokens,
+            "bytes": stats["bytes"],
+            "est_tokens": stats["est_tokens"],
+            "returned": len(index.pointers),
+            "candidates": len(index.pointers),
+            "over_budget": False,
+        }
+        if artifacts:
+            meta["index_json"] = artifacts["json"]
+            meta["index_sha256"] = artifacts["sha256"]
+        return {
+            "schema": LEGACY_POINTER_PACK_SCHEMA,
+            "need": needs[0] if len(needs) == 1 else list(needs),
+            "pointers": [p.to_dict() for p in index.pointers],
+            "meta": meta,
+            "index": artifacts["index"] if artifacts else index.to_dict(),
+        }
+    budget_bytes = int(budget_tokens) * 4
+    rows = [p.to_dict() for p in index.pointers]
     if artifacts:
-        meta["index_json"] = artifacts["json"]
-        meta["index_sha256"] = artifacts["sha256"]
-    return {
-        "schema": "core3.pointer-pack/1",
-        "need": needs[0] if len(needs) == 1 else needs,
-        "pointers": [p.to_dict() for p in index.pointers],
-        "meta": meta,
-        "index": artifacts["index"] if artifacts else index.to_dict(),
+        index_ref = {
+            "path": artifacts["json"],
+            "sha256": artifacts["sha256"],
+            "count": artifacts["entries"],
+        }
+    else:
+        index_ref = {
+            "path": None,
+            "sha256": sha256_hex(canonical_bytes(index.to_dict())),
+            "count": len(rows),
+        }
+    values = [
+        float(p.score.get("total", 0.0) or 0.0) + float(p.score.get("weight", 0.0) or 0.0)
+        for p in index.pointers
+    ]
+    if calibrator is not None:
+        # WORK039 (UPG-05): calibrated selection costs.  r_eff prices
+        # each row's bytes through the learned per-class rates; the
+        # capacity is the same token budget in calibrated units.  The
+        # exact-shape guard / post-fill below still enforce the real
+        # byte budget, so calibrated selection can only be stricter.
+        costs = [
+            1 + calibrator.estimate(canonical_bytes(row))
+            for row in rows
+        ]
+    else:
+        costs = [1 + len(canonical_bytes(row)) for row in rows]
+    # WORK038: mandatory = whole-entry rank-1 row per need.  Slice
+    # handles of a rank-1 entry are optional (knapsacked); otherwise a
+    # tiny budget would be forced to carry every slice of the top hit.
+    mandatory = {
+        i
+        for i, p in enumerate(index.pointers)
+        if p.rank == 1 and p.json_pointer == "/"
+    } or {
+        i for i, p in enumerate(index.pointers) if p.rank == 1
     }
+    mandatory_rows = [rows[i] for i in sorted(mandatory)]
+    capacity = pointer_pack_probe_capacity(
+        needs=needs,
+        mandatory_rows=mandatory_rows,
+        budget_tokens=budget_tokens,
+        budget_bytes=budget_bytes,
+        candidates=len(rows),
+        index_ref=index_ref,
+        calibrated_tokens=calibrated_tokens,
+    )
+    # WORK046: XL-tier budgets can put the byte capacity past the exact
+    # DP's O(n*C) comfort zone; the scaled selector stays exact up to
+    # KNAPSACK_EXACT_CAPACITY and quantises above it.  Its solver report
+    # is published only for the scaled path, so small packs keep their
+    # byte-identical meta.
+    solver_meta: dict = {}
+    selected = _knapsack_select_scaled(
+        values, costs, capacity=capacity, mandatory=mandatory, meta=solver_meta
+    )
+    scaled_report = solver_meta if solver_meta.get("solver") == "quantum" else None
+
+    def assemble(indices) -> dict:
+        pack = pointer_pack_base(
+            schema=POINTER_PACK_SCHEMA,
+            needs=needs,
+            rows=[rows[i] for i in sorted(indices)],
+            budget_tokens=budget_tokens,
+            budget_bytes=budget_bytes,
+            candidates=len(rows),
+            index_ref=index_ref,
+            calibrated_tokens=calibrated_tokens,
+        )
+        if scaled_report is not None:
+            # WORK046: report the scaled solver honestly (quantum, real
+            # selected bytes and the slack actually left).  Inserted
+            # before finalize so meta.bytes stays measured on the pack.
+            pack["meta"]["knapsack"] = dict(scaled_report)
+        if calibrator is not None:
+            pack["meta"]["token_estimator"] = "calibrated"
+            pack["meta"]["r_hat"] = {
+                name: float(calibrator.rates[name])
+                for name in sorted(calibrator.rates)
+            }
+        return pointer_pack_finalize(
+            pack, budget_bytes=budget_bytes, calibrated_tokens=calibrated_tokens
+        )
+
+    kept = list(selected)
+    # Exact-shape guard: drop the lowest value/cost optional row until the
+    # measured final pack fits; mandatory top hits per need always stay.
+    while True:
+        optional = [i for i in kept if i not in mandatory]
+        if not optional or len(canonical_bytes(assemble(kept))) <= budget_bytes:
+            break
+        drop = min(optional, key=lambda i: (values[i] / max(1, costs[i]), -i))
+        kept.remove(drop)
+    # Post-fill: add back skipped rows in input order while the exact final
+    # shape admits them (recovers conservative-envelope slack).
+    kept_set = set(kept)
+    for i in range(len(rows)):
+        if i in kept_set:
+            continue
+        trial = sorted(kept_set | {i})
+        if len(canonical_bytes(assemble(trial))) <= budget_bytes:
+            kept_set.add(i)
+    pack = assemble(kept_set)
+    if artifacts:
+        pack["meta"]["index_json"] = artifacts["json"]
+        pack["meta"]["index_sha256"] = artifacts["sha256"]
+        pack = pointer_pack_finalize(
+            pack, budget_bytes=budget_bytes, calibrated_tokens=calibrated_tokens
+        )
+    tier = _POINTER_TIER_META.get()
+    if tier is not None:
+        pack["meta"]["tier"] = tier
+        pack = pointer_pack_finalize(
+            pack, budget_bytes=budget_bytes, calibrated_tokens=calibrated_tokens
+        )
+    return pack
 
 
 def _pointer_resolve_pack(args: argparse.Namespace, root: pathlib.Path, registry: Registry, positional: list[str], emit: Callable[[Any], None]) -> int:
     """Validate inputs, build the pack, then emit written or in-memory output."""
     needs, budget_tokens = _pointer_pack_inputs(args, positional)
     index = _pointer_pack_index(root, registry, args, needs, budget_tokens)
+    legacy = bool(getattr(args, "legacy_pack", False))
+    calibrated = bool(getattr(args, "calibrated_tokens", False))
+    calibrator = None
+    if calibrated and not legacy:
+        # WORK039: pack/2 selection prices rows through the learned
+        # calibrator sidecar (cold defaults when absent).  pack/1 is
+        # unchanged by construction.
+        from .token_calibrator import TOKEN_CALIBRATOR_NAME, TokenCalibrator
+
+        calibrator = TokenCalibrator.load(root / TOKEN_CALIBRATOR_NAME)
     if getattr(args, "write", False):
         artifacts = write_pointer_index(index, root)
-        emit(_pointer_pack_payload(index, needs, budget_tokens, artifacts=artifacts))
+        emit(_pointer_pack_payload(index, needs, budget_tokens, artifacts=artifacts, legacy=legacy, calibrated_tokens=calibrated, calibrator=calibrator))
     else:
-        emit(_pointer_pack_payload(index, needs, budget_tokens))
+        emit(_pointer_pack_payload(index, needs, budget_tokens, legacy=legacy, calibrated_tokens=calibrated, calibrator=calibrator))
     return 0
 
 
@@ -1201,7 +1552,22 @@ def cmd_measure(args: argparse.Namespace) -> int:
             raise Core3Error(f"measure: {path}: {exc}") from exc
         if not isinstance(data, list):
             raise Core3Error(f"measure: {path}: expected a JSON list of records")
-        result = measure_records(data)
+        challenger_file = getattr(args, "challenger", None)
+        if challenger_file:
+            ch_path = pathlib.Path(challenger_file)
+            try:
+                ch_raw = ch_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise Core3Error(f"measure: cannot read {ch_path}: {exc}") from exc
+            try:
+                ch_data = strict_loads(ch_raw)
+            except ValidationError as exc:
+                raise Core3Error(f"measure: {ch_path}: {exc}") from exc
+            if not isinstance(ch_data, list):
+                raise Core3Error(f"measure: {ch_path}: expected a JSON list of records")
+            result = compare_challenger_configs(data, ch_data)
+        else:
+            result = measure_records(data)
     else:
         if not args.predicted or not args.consumed:
             raise Core3Error(
@@ -1398,6 +1764,115 @@ def _doctor_index_freshness(root: pathlib.Path, registry, report: dict, warnings
     report["index"] = {"present": index_json.exists(), "fresh": index_fresh}
 
 
+def _latest_jsonl_head(raw: bytes) -> tuple[int, str] | None:
+    """Return ``(seq, head)`` from the last non-blank line of ``raw`` JSONL.
+
+    Scans backwards over complete lines from the tail (both the live log and
+    the archived ``events.jsonl`` member are ~10 MB; doctor must stay cheap).
+    ``None`` when the bytes carry no parseable event line.
+    """
+    for line in reversed(raw.split(b"\n")):
+        if not line.strip():
+            continue
+        try:
+            event = strict_loads(line.decode("utf-8", errors="replace").strip())
+        except ValidationError:
+            return None
+        if isinstance(event, dict) and isinstance(event.get("seq"), int) \
+                and not isinstance(event.get("seq"), bool) \
+                and isinstance(event.get("hash"), str):
+            return int(event["seq"]), str(event["hash"])
+        return None
+    return None
+
+
+def _doctor_backup_freshness(root: pathlib.Path, registry, report: dict, warnings: list) -> None:
+    """Newest ``backups/CORE3_REGISTRY_*.zip`` must restore the live registry.
+
+    A registry backup is only a backup if it still describes the registry it
+    claims to protect.  ``x.zip`` sat in this workspace for a day as a
+    17-entry, retired-key archive that no longer restored at all; nothing
+    complained, because no gate ever looked at backup currency.
+
+    Freshness has two halves, compared against the live side (a snapshot
+    hash alone was not enough):
+
+    * the archive's ``manifest.json`` ``snapshot_hash`` must equal the live
+      snapshot hash *and* the SHA-256 of its own ``registry/registry.json``
+      member (so a manifest-only doctor cannot be told a story);
+    * the archive's ``registry/events.jsonl`` must end at the live log head
+      ``(seq, hash)``.  ``Registry.snapshot_hash`` flushes the checkpoint
+      through ``flush_snapshot()`` (replay the tail under the writer lock)
+      before hashing, so the live checkpoint hash already names the log
+      head; the archived checkpoint can lag behind its own log, or its log
+      can be truncated below the checkpoint, and only the head comparison
+      catches both.  A truncated copy was proven to restore *nothing*
+      (``import`` refuses it) while a hash-only check reported it fresh.
+
+    Read-only and additive: an absent ``backups/`` directory is not a warning
+    (not every checkout carries archives), but a present-yet-stale archive is.
+    """
+    backups_dir = root / BACKUP_DIR_NAME
+    archives = sorted(backups_dir.glob(BACKUP_GLOB)) if backups_dir.is_dir() else []
+    if not archives:
+        report["backup"] = {"present": backups_dir.is_dir(), "archives": 0, "fresh": None}
+        return
+    newest = archives[-1]
+    live_hash = registry.snapshot_hash  # flushes the checkpoint (WORK016)
+    archived_hash: str | None = None
+    archive_member_hash: str | None = None
+    live_head = archived_head = None
+    problems: list[str] = []
+    try:
+        # The live log head: an O(1) tail scan (see RegistryStore._fingerprint).
+        live_raw = (root / "registry" / "events.jsonl").read_bytes()
+        live_head = _latest_jsonl_head(live_raw)
+        with zipfile.ZipFile(newest) as zf:
+            names = set(zf.namelist())
+            if BACKUP_MANIFEST_MEMBER in names:
+                manifest = strict_loads(zf.read(BACKUP_MANIFEST_MEMBER))
+                if isinstance(manifest, dict):
+                    archived_hash = manifest.get("snapshot_hash")
+            if "registry/registry.json" in names:
+                archive_member_hash = sha256_hex(zf.read("registry/registry.json"))
+            if "registry/events.jsonl" in names:
+                archived_head = _latest_jsonl_head(zf.read("registry/events.jsonl"))
+    except (OSError, ValueError, zipfile.BadZipFile, ValidationError):
+        problems.append("unreadable archive")
+    if not problems:
+        if archived_hash != live_hash:
+            problems.append(
+                f"archive snapshot {(archived_hash or 'unreadable')[:12]} "
+                f"!= live {live_hash[:12]}"
+            )
+        elif archive_member_hash != archived_hash:
+            problems.append(
+                f"archive registry.json sha {(archive_member_hash or 'unreadable')[:12]} "
+                f"!= manifest {archived_hash[:12]}"
+            )
+        if live_head is None or archived_head is None:
+            problems.append("log head unreadable (live or archive)")
+        elif archived_head != live_head:
+            problems.append(
+                f"archive log head seq {archived_head[0]} ({archived_head[1][:12]}) "
+                f"!= live seq {live_head[0]} ({live_head[1][:12]})"
+            )
+    fresh = not problems
+    if not fresh:
+        warnings.append(
+            f"{BACKUP_DIR_NAME}/{newest.name} is stale ({'; '.join(problems)}); "
+            f"run `core3 export --out {BACKUP_DIR_NAME}/CORE3_REGISTRY_<stamp>.zip`"
+        )
+    report["backup"] = {
+        "present": True,
+        "archives": len(archives),
+        "newest": newest.name,
+        "fresh": fresh,
+        "live_log_head": list(live_head) if live_head is not None else None,
+        "archive_log_head": list(archived_head) if archived_head is not None else None,
+    }
+
+
 def _doctor_missing_registry(report: dict, args: argparse.Namespace) -> int:
     """Emit the no-registry doctor verdict; return exit code 1."""
     report["checks"]["verify_ok"] = False
@@ -1464,6 +1939,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     # --- index freshness --------------------------------------------
     _doctor_index_freshness(root, registry, report, warnings)
+
+    # --- backup freshness -------------------------------------------
+    _doctor_backup_freshness(root, registry, report, warnings)
 
     report["warnings"] = warnings
     report["ok"] = bool(integrity["ok"])
@@ -1661,6 +2139,77 @@ def cmd_release(args: argparse.Namespace) -> int:
     return 0 if payload["ok"] else 1
 
 
+def cmd_inspect(args: argparse.Namespace) -> int:
+    """Reconcile an atomic-inspection document against the live tree (read-only).
+
+    An atomic inspection describes a repository as ``pointer[i]`` records whose
+    evidence is a hand-copied snapshot of the tree.  This verb re-measures that
+    evidence and reports every row as GOOD (honest and still accurate) or BAD
+    (a shipped row whose numbers no longer match), so the document cannot rot
+    silently.  Exit 0 iff no finding is BAD -- ``--summary`` collapses the
+    report to the strengths/weaknesses ledger.
+    """
+    from .inspect import reconcile_inspection, repair_evidence, summarize
+
+    root = _root_arg(args.root)
+    doc_path = pathlib.Path(args.inspection)
+    if not doc_path.is_absolute():
+        doc_path = root / doc_path
+    if not doc_path.is_file():
+        sys.stderr.write(f"error: inspection document not found: {doc_path}\n")
+        return 1
+    try:
+        doc = json.loads(doc_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"error: cannot read {doc_path}: {exc}\n")
+        return 1
+    if getattr(args, "repair", False):
+        # Refresh the measured numbers only; narrative and status are the
+        # author's, never the tool's.
+        try:
+            repaired, changes = repair_evidence(doc, root)
+        except Core3Error as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 1
+        text = json.dumps(repaired, indent=1, ensure_ascii=False) + "\n"
+        if getattr(args, "write", False):
+            try:
+                doc_path.write_text(text, encoding="utf-8")
+            except OSError as exc:
+                sys.stderr.write(f"error: cannot write {doc_path}: {exc}\n")
+                return 1
+            sys.stdout.write(f"repaired {doc_path} ({len(changes)} evidence value(s))\n")
+        else:
+            sys.stdout.write(text)
+        for change in changes:
+            sys.stderr.write(
+                f"change: [{change['pointer']}] {change['key']} "
+                f"{change['from']} -> {change['to']}\n"
+            )
+        return 0
+    report = reconcile_inspection(doc, root, now=getattr(args, "now", None))
+    payload = summarize(report) if getattr(args, "summary", False) else report
+    if args.json:
+        _print_json(payload)
+    else:
+        counts = report["counts"]
+        sys.stdout.write(
+            f"inspect: {'PASS' if report['ok'] else 'FAIL'} "
+            f"({report['pointer_count']} pointers, good={counts['good']} "
+            f"weak={counts['weak']} bad={counts['bad']})\n"
+        )
+        for finding in report["findings"]:
+            if finding["severity"] == "good":
+                continue
+            sys.stdout.write(
+                f"{finding['severity']}: [{finding['pointer']}] "
+                f"{finding['check']}: {finding['detail']}\n"
+            )
+        if report["ok"]:
+            sys.stdout.write("every measured claim still holds\n")
+    return 0 if report["ok"] else 1
+
+
 def cmd_stale(args: argparse.Namespace) -> int:
     """Print a read-only stale sweep (expired, pending, expiring entries)."""
     registry = _open_registry(_root_arg(args.root))
@@ -1753,6 +2302,13 @@ def cmd_put(args: argparse.Namespace) -> int:
 
 _EXPORT_SCHEMA = "core3.export/1"
 _EXPORT_REGISTRY_FILES = ("registry.json", "registry.json.sha256", "events.jsonl")
+
+# Registry backup archives live under ``backups/`` at the root (D3, MAINT-01).
+# ``export`` has always been able to write them; nothing told the next agent
+# to, or noticed when the newest one stopped describing the live registry.
+BACKUP_DIR_NAME = "backups"
+BACKUP_GLOB = "CORE3_REGISTRY_*.zip"
+BACKUP_MANIFEST_MEMBER = "manifest.json"
 
 #: Import archive caps (audit F-12): a legitimate export is a few registry
 #: files plus, for blob-mode registries (WORK060), one member per unique
@@ -2451,6 +3007,80 @@ def cmd_completion(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_guard(args: argparse.Namespace) -> int:
+    """Guarded workspace file I/O (WORK050 read-before-write).
+
+    ``read`` records a receipt; ``write`` refuses a create-intent write to an
+    existing path, an update without a matching receipt, and any write to the
+    protected surface without ``--protected``. Decisions are appended to
+    ``work/.writeguard.jsonl`` so destruction is answerable from evidence.
+    """
+    root = pathlib.Path(args.root or pathlib.Path.cwd())
+    writer = GuardedWriter(root)
+    verb = args.guard_command
+    as_json = bool(getattr(args, "json", False))
+
+    try:
+        if verb == "check":
+            rel = pathlib.Path(args.path).as_posix()
+            protected = is_protected(rel)
+            if as_json:
+                sys.stdout.write(json.dumps({"path": rel, "protected": protected}) + "\n")
+            else:
+                sys.stdout.write(f"{rel}: {'PROTECTED' if protected else 'unprotected'}\n")
+            return 0
+
+        if verb == "read":
+            data = writer.rwork(args.path)
+            # Persist the receipt: the write half of this procedure runs in a
+            # different process, and an in-memory-only receipt would make the
+            # documented ``guard read`` -> ``guard write --expects update``
+            # sequence always refuse.
+            writer.flush_ledger()
+            receipt = writer._receipts[pathlib.Path(args.path).as_posix()]
+            if as_json:
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "path": receipt.rel,
+                            "sha256": receipt.sha256,
+                            "size": receipt.size,
+                        }
+                    )
+                    + "\n"
+                )
+            else:
+                sys.stdout.buffer.write(data)
+                sys.stdout.flush()
+            return 0
+
+        if verb == "write":
+            if args.text is not None:
+                payload = args.text
+            else:
+                payload = pathlib.Path(args.source).read_bytes()
+            record = writer.wwork(
+                args.path,
+                payload,
+                expects=args.expects,
+                protected=args.protected,
+            )
+            writer.flush_ledger()
+            if as_json:
+                sys.stdout.write(json.dumps(record, sort_keys=True) + "\n")
+            else:
+                sys.stdout.write(
+                    f"{record['rel']}: {record['expects']} ok "
+                    f"({record['after_size']} bytes, sha256 {record['after_sha256'][:12]})\n"
+                )
+            return 0
+    except WriteGuardError as exc:
+        sys.stderr.write(f"refused: {exc}\n")
+        return 1
+
+    raise Core3Error(f"guard: unknown subcommand {verb!r}")  # pragma: no cover
+
+
 # --------------------------------------------------------------------------- #
 # Argument parsing
 # --------------------------------------------------------------------------- #
@@ -2472,6 +3102,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "doctor": cmd_doctor,
     "stale": cmd_stale,
     "release": cmd_release,
+    "inspect": cmd_inspect,
     "sign": cmd_sign,
     "put": cmd_put,
     "export": cmd_export,
@@ -2481,6 +3112,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "migrate": cmd_migrate,
     "repl": cmd_repl,
     "completion": cmd_completion,
+    "guard": cmd_guard,
 }
 
 
@@ -2581,7 +3213,7 @@ def _add_retrieval_verbs(sub) -> None:
     ctx_p.add_argument("--include-expired", action="store_true", help="include entries past their ttl")
     ctx_p.add_argument("--min-text", type=float, default=None, dest="min_text", help="floor on text score component (default 0.05; audit F-01/U-05)")
     ctx_p.add_argument("--allow-hint-only", action="store_true", help="legacy behaviour: floor 0.0, address/tag boosts alone may return a hit (audit F-01)")
-    ctx_p.add_argument("--score-mode", default="additive", choices=["additive", "gated", "multiplicative"], help="how boosts combine with text (WORK051)")
+    ctx_p.add_argument("--score-mode", default="gated", choices=["additive", "gated", "multiplicative"], help="how boosts combine with text (WORK051; gated default on agent surfaces, WORK041)")
     ctx_p.add_argument("--scorer", default=None, choices=["tfidf", "bm25", "hashing", "hybrid", "latent"], help="text scorer backend (default tfidf; latent = stdlib PMI expansion)")
     ctx_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
@@ -2612,6 +3244,7 @@ def _add_retrieval_verbs(sub) -> None:
         help="records JSON file (list of {predicted, consumed}); overrides "
         "--predicted/--consumed",
     )
+    meas_p.add_argument("--challenger", default=None, help="challenger records JSON file; paired verdict vs --records champion (WORK045)")
     meas_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 def _add_pointer_verbs(sub) -> None:
     ptr_p = sub.add_parser(
@@ -2628,26 +3261,32 @@ def _add_pointer_verbs(sub) -> None:
     _add_root(ptr_p)
     ptr_p.add_argument("--need", default=None, help="plain-language need (alternative to positional)")
     ptr_p.add_argument("--k", type=int, default=5, help="number of hits to return (default 5)")
-    ptr_p.add_argument("--budget", type=int, default=1500, help="token budget recorded in the pack/index")
+    ptr_p.add_argument("--budget", type=int, default=None, help="token budget enforced by the pack/2 knapsack (default 1500; legacy pack/1 only records it); explicit --budget wins over --tier")
+    ptr_p.add_argument("--tier", default=None, choices=["S", "M", "L", "XL", "auto"], help="complexity tier budget S=1500 M=3000 L=6000 XL=12000, or auto from need count (WORK045)")
     ptr_p.add_argument("--address", default=None, help="address hint for the first need")
     ptr_p.add_argument("--tags", default=None, help="comma list of tag addresses for the first need")
     ptr_p.add_argument("--include-pending", action="store_true", help="include entries still pending verification")
     ptr_p.add_argument("--include-expired", action="store_true", help="include entries past their ttl")
     ptr_p.add_argument("--min-text", type=float, default=None, dest="min_text", help="floor on text score component (default 0.05)")
     ptr_p.add_argument("--allow-hint-only", action="store_true", help="legacy floor 0.0 for pointer resolution")
-    ptr_p.add_argument("--score-mode", default="additive", choices=["additive", "gated", "multiplicative"], help="how boosts combine with text (WORK051)")
+    ptr_p.add_argument("--score-mode", default="gated", choices=["additive", "gated", "multiplicative"], help="how boosts combine with text (WORK051; gated default on agent surfaces, WORK041)")
     ptr_p.add_argument("--scorer", default=None, choices=["tfidf", "bm25", "hashing", "hybrid", "latent"], help="text scorer backend (default tfidf; latent = stdlib PMI expansion)")
     ptr_p.add_argument("--calibrated-tokens", action="store_true", help="calibrated token estimates in pointer costs")
     ptr_p.add_argument("--fields", default=None, help="comma list of entry fields to dereference")
     ptr_p.add_argument("--deref", action="store_true", help="materialize the pointer for the positional address")
+    ptr_p.add_argument("--slices", default=None, help="comma list of slice fields to emit (workflow,acceptance,tools,need_profile) or 'all' (WORK038); default: whole-entry only")
+    ptr_p.add_argument("--slice", default=None, help="with --deref: materialize this slice json_pointer (e.g. /workflow) instead of the whole entry")
+    ptr_p.add_argument("--echo", action="store_true", help="with --deref: include the full _pointer row (default: lean projection + 12-hex _pointer_id stamp)")
+    ptr_p.add_argument("--mounts", action="store_true", help="with --deref: include resolved _mounted_knowledge paths (default: omitted)")
     ptr_p.add_argument("--explain", default=None, metavar="ADDRESS", help="explain one pointer by address")
     ptr_p.add_argument("--diff", nargs=2, default=None, metavar=("OLD", "NEW"), help="diff two pointer-index files")
     ptr_p.add_argument("--gc", action="store_true", help="report expired/orphaned/superseded pointers")
     ptr_p.add_argument("--dry-run", action="store_true", help="with --gc: report only (default behaviour)")
-    ptr_p.add_argument("--apply", action="store_true", help="with --gc: mark the report as an apply run (never mutates registry)")
+    ptr_p.add_argument("--apply", action="store_true", help="with --gc: rebuild + write CORE3_PTR.json under the store lock with the GcReport as audit record (never mutates the registry chain; WORK042)")
     ptr_p.add_argument("--now", default=None, help="ISO timestamp for freshness/GC checks")
     ptr_p.add_argument("--index-file", default=None, help="existing CORE3_PTR.json to load for deref/explain/gc")
     ptr_p.add_argument("--write", action="store_true", help="also write CORE3_PTR.json beside the registry")
+    ptr_p.add_argument("--legacy-pack", action="store_true", help="emit legacy core3.pointer-pack/1 (embedded index, recorded-only budget) for one release")
     ptr_p.add_argument("--allow-expired", action="store_true", help="allow dereferencing an expired pointer")
     ptr_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
 
@@ -2718,6 +3357,37 @@ def _add_ops_verbs(sub) -> None:
     )
     rel_p.add_argument("--path", default=None, help="publish tree root (default: <cwd>/GITHUB2)")
     rel_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
+
+    insp_p = sub.add_parser(
+        "inspect",
+        help="reconcile an atomic-inspection document against the live tree (read-only)",
+        epilog="examples:\n"
+        "  python -m core3 inspect work/CORE_ATOMIC_INSPECTION.json --summary --json\n"
+        "  python -m core3 inspect MY_INSPECTION.json --root .   # exit 0 iff no claim drifted",
+    )
+    _add_root(insp_p)
+    insp_p.add_argument(
+        "inspection",
+        help="path to a core3.atomic-inspection/1 JSON document (relative to --root)",
+    )
+    insp_p.add_argument(
+        "--summary",
+        action="store_true",
+        help="collapse the report to the strengths/weaknesses ledger",
+    )
+    insp_p.add_argument(
+        "--repair",
+        action="store_true",
+        help="emit the document with measurable evidence refreshed from the tree (narrative untouched)",
+    )
+    insp_p.add_argument(
+        "--write",
+        action="store_true",
+        help="with --repair, rewrite the document in place instead of printing it",
+    )
+    insp_p.add_argument("--now", default=None, help="ISO timestamp to stamp on the report")
+    insp_p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of human text")
+
 
 def _add_entry_verbs(sub) -> None:
     """Entry write/read verbs (sign/put/export/import/workflow)."""
@@ -2828,7 +3498,7 @@ def _add_workflow_verbs(sub) -> None:
     repl_p.add_argument(
         "--allow-scripted",
         action="store_true",
-        help="allow non-TTY stdin (tests/CI); still read-only verbs only",
+        help="allow non-TTY stdin (tests/CI/swarm batching: one process serves many read-only verbs); still read-only verbs only (WORK044)",
     )
     repl_p.add_argument("--json", action="store_true", help="canonical JSON replies")
 def _add_meta_verbs(sub) -> None:
@@ -2851,6 +3521,42 @@ def _add_meta_verbs(sub) -> None:
     comp_p.add_argument("--json", action="store_true", help="accepted; completion always prints the script")
 
 
+def _add_guard_verbs(sub) -> None:
+    """Guarded work-file verbs (read-before-write, WORK050)."""
+    g = sub.add_parser(
+        "guard",
+        help="guarded read/write of workspace files (declared intent, receipts, protected surface)",
+        epilog="examples:\n"
+        "  python -m core3 guard read tests/test_x.py\n"
+        "  python -m core3 guard write tests/test_x.py --from new.py --expects update\n"
+        "  python -m core3 guard check tests/test_x.py",
+    )
+    _add_root(g)
+    gsub = g.add_subparsers(dest="guard_command", required=True)
+
+    r = gsub.add_parser("read", help="read a file and record a write receipt")
+    r.add_argument("path", help="workspace-relative path")
+    r.add_argument("--json", action="store_true", help="machine-readable receipt")
+
+    w = gsub.add_parser("write", help="write a file under a declared intent")
+    w.add_argument("path", help="workspace-relative path")
+    src = w.add_mutually_exclusive_group(required=True)
+    src.add_argument("--from", dest="source", help="read new content from this file")
+    src.add_argument("--text", help="new content given inline")
+    w.add_argument(
+        "--expects",
+        choices=["create", "update", "append", "overwrite"],
+        default="create",
+        help="declared intent (default: create -- refuses to clobber)",
+    )
+    w.add_argument("--protected", action="store_true", help="acknowledge writing the protected surface")
+    w.add_argument("--json", action="store_true", help="machine-readable receipt")
+
+    c = gsub.add_parser("check", help="report whether a path is on the protected surface")
+    c.add_argument("path", help="workspace-relative path")
+    c.add_argument("--json", action="store_true", help="machine-readable result")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``python -m core3`` argument parser."""
     parser = argparse.ArgumentParser(prog="core3", description="CORE3 registry/router CLI")
@@ -2868,6 +3574,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_entry_verbs(sub)
     _add_workflow_verbs(sub)
     _add_meta_verbs(sub)
+    _add_guard_verbs(sub)
 
     return parser
 
