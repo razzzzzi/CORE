@@ -16,11 +16,21 @@ from core3.clusters import _stability_inputs, _stability_rep_scores, stability
 from core3.errors import ValidationError
 from tests.helpers import live_or_seed_registry
 
+#: Stability is a stochastic resampling loop whose cost tracks the corpus size
+#: (measured on the live registry: 0.07s at 20 entries, 0.29s at 60, 1.97s at
+#: 214, and the module calls it four times).  Pinning it against the live
+#: registry makes the module's cost grow every time an entry is recorded, which
+#: is the documented 5-second-gate trap: it passed at 3.5s with 213 entries and
+#: breached the cap at 214 (WORK050).  The decomposition is size-independent,
+#: so assert it on a fixed slice instead -- deterministic, and it cannot drift
+#: with the registry.
+_CORPUS = 60
+
 
 class StabilityDecompositionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.entries = live_or_seed_registry()[0].entries
+        cls.entries = live_or_seed_registry()[0].entries[:_CORPUS]
 
     def test_orchestrator_delegates(self):
         src = textwrap.dedent(inspect.getsource(stability))

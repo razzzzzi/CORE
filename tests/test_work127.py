@@ -37,7 +37,10 @@ class LearnDecompositionTests(unittest.TestCase):
         report = weights.learn([_fb(predicted=["1.1.1"], consumed=["1.1.1"])], eta=0.1)
         self.assertEqual(report["updated_pointers"], 1)
         record = next(iter(weights.entries.values()))
-        # prob = 1/1 = 1.0, hit = 1.0 -> delta 0.
+        # WORK043 schema/2: score-normalized prob = 1.0, hit = 1.0, but
+        # the token-aware step scales by (0.5 + 0.5*r), r = d = 0.5,
+        # so delta = 0.075 * (1.0 - 1.0) = 0.0 still holds here; the
+        # rank-1 reinforcement pin lives in test_weight_dynamics.
         self.assertEqual(record["weight"], 0.0)
         self.assertEqual(record["support"], 1)
 
@@ -45,14 +48,16 @@ class LearnDecompositionTests(unittest.TestCase):
         weights = PointerWeights()
         weights.learn([_fb(predicted=["1.1.1"], consumed=[])], eta=0.1)
         record = next(iter(weights.entries.values()))
-        self.assertEqual(record["weight"], -0.1)
+        # WORK043: step = eta*(0.5+0.5*r), r = d = 0.5 -> 0.075 * (0-1).
+        self.assertAlmostEqual(record["weight"], -0.075)
         self.assertEqual(record["miss_streak"], 1)
 
     def test_consumed_not_predicted_positive(self):
         weights = PointerWeights()
         weights.learn([_fb(predicted=[], consumed=["1.1.1"])], eta=0.1)
         record = next(iter(weights.entries.values()))
-        self.assertEqual(record["weight"], 0.1)
+        # WORK043: step 0.075 * (1.0 - 0.0) = 0.075.
+        self.assertAlmostEqual(record["weight"], 0.075)
 
     def test_distinct_block_support(self):
         weights = PointerWeights()

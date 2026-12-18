@@ -3,7 +3,10 @@
 The 61-line function was split into ``_weighted_pointer`` (score.weight +
 learned support) and ``_rerank_weighted_pointers`` (sort + rank renumber).
 Canonical adjusted-index bytes for empty / miss / demotion feedback are
-pinned against the pre-split golden capture.
+pinned against the golden capture.  WORK043 (schema/2 dynamics) moved
+the miss / twelve_misses / demote goldens deliberately: decay + clamp +
+token-aware steps change the learned weights; the empty case is
+unchanged.  See ``tests/test_weight_dynamics.py`` for the new dynamics.
 """
 
 from __future__ import annotations
@@ -22,9 +25,9 @@ NEED = "semantic similarity ignores numeric adjacency"
 OTHER = "canonical JSON sorted keys sha256 pinning"
 SHAS = {
     "empty": "7cada81f266612d00701040a27867805eab18bfe498c98d71c534d4bb138fdd6",
-    "miss": "655ea696080e6ddad9d3e1709fa240f5f315ed7d73b8e66cfaf1be60cd5c431e",
-    "twelve_misses": "1a6c84db87aa6720ec401f4ec4f0f71ba2cf7a74612d4365d092924124d7c600",
-    "demote": "907744d889c55de2cc6f32ad475f9c4c9b2daa07ca8b1ee7132c3b2d0f3bd98c",
+    "miss": "135cad2b1132ed58499a63328f6cc3fa42f9ef0dda42d7fcd1b0737c78a192a5",
+    "twelve_misses": "4c2e28106499cc2eb110e60c40248503379cdc780a4ea936beeb915801e188f3",
+    "demote": "51cae73ac58e30a84727e6c6b009332c850159b39e7acae69535d9514d7375e8",
 }
 
 

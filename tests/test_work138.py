@@ -63,7 +63,9 @@ class ResolvePackDecompositionTests(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
 
     def test_representative_cli_payload_pinned(self):
-        rc, out, err = self._run(NEED, "--k", "2", "--budget", "600")
+        # WORK035 made core3.pointer-pack/2 the default; the legacy pack/1
+        # payload stays byte-identical behind --legacy-pack for one release.
+        rc, out, err = self._run(NEED, "--k", "2", "--budget", "600", "--legacy-pack")
         self.assertEqual(rc, 0, err)
         raw = canonical_json(_normalize(json.loads(out))).encode("utf-8")
         self.assertEqual(hashlib.sha256(raw).hexdigest(), REPRESENTATIVE_SHA)

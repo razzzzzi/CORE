@@ -57,7 +57,10 @@ class PointerTwinTests(unittest.TestCase):
     def test_deref_mounts_via_twin(self):
         index = build_pointer_index(self.registry, [NEED], k=1)
         pointer = index.pointers[0]
-        result = deref_pointer(pointer, self.registry, root=self.root)
+        # WORK037 (UPG-03): mounts are opt-in; the default stays lean.
+        lean = deref_pointer(pointer, self.registry, root=self.root)
+        self.assertNotIn("_mounted_knowledge", lean)
+        result = deref_pointer(pointer, self.registry, root=self.root, mounts=True)
         self.assertIn("src", result["_mounted_knowledge"]["core3/canonical.py"])
 
 

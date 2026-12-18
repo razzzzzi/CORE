@@ -29,7 +29,11 @@ class DerefPointerDecompositionTests(unittest.TestCase):
     def test_valid_full_deref(self):
         result = deref_pointer(self.base, self.registry, verify=False)
         self.assertEqual(result["address"], "1.2.1")
-        self.assertIn("_pointer", result)
+        # WORK037 (UPG-03): lean default carries the 12-hex stamp, not the row.
+        self.assertNotIn("_pointer", result)
+        self.assertEqual(result["_pointer_id"], self.base.content_hash[:12])
+        echoed = deref_pointer(self.base, self.registry, verify=False, echo=True)
+        self.assertEqual(echoed["_pointer"], self.base.to_dict())
 
     def test_field_projection(self):
         result = deref_pointer(self.base, self.registry, verify=False, fields=["title", "acceptance"])
